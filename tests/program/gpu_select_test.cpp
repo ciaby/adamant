@@ -1,25 +1,30 @@
-// tests/program/gpu_select_test.cpp - the gpu setting over fake card tables: parsing, the card choice, the roles.
+// tests/program/gpu_select_test.cpp - the gpu, gpu-mode and gpu-share settings over fake card tables: the parse, the
+// choice on Ada and Ampere cards, the refusals and the modes.
 #include "basalt/program/gpu_select.hpp"
-#include "basalt/cuda_target.hpp"
 
+#include "basalt/cuda_target.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <utility>
+#include <vector>
 
 using namespace basalt::program;
 
 static int g_fail = 0;
-#define CHECK(c)                                                              \
-    do {                                                                      \
-        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+#define CHECK(c)                                                                                      \
+    do {                                                                                              \
+        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; }              \
     } while (0)
-#define CHECK_STR(got, want)                                                                         \
-    do {                                                                                             \
-        const std::string g_ = (got);                                                                \
-        if (g_ != (want)) { std::printf("FAIL %s:%d: got \"%s\" want \"%s\"\n", __FILE__, __LINE__, g_.c_str(), want); ++g_fail; } \
+#define CHECK_STR(got, want)                                                                          \
+    do {                                                                                              \
+        const std::string g_ = (got);                                                                 \
+        if (g_ != (want)) {                                                                           \
+            std::printf("FAIL %s:%d: got \"%s\" want \"%s\"\n", __FILE__, __LINE__, g_.c_str(), (want)); \
+            ++g_fail;                                                                                 \
+        }                                                                                             \
     } while (0)
 
 static constexpr uint64_t G = 1ull << 30;
@@ -36,15 +41,21 @@ static GpuCard card(int smi, const char* name, int major, int minor, double gbps
     return c;
 }
 
-static GpuChoice pick(const std::string& text, const std::vector<GpuCard>& v, bool known = true) {
+static GpuChoice pick(const std::string& text, const std::vector<GpuCard>& v, const std::string& mode = "",
+                      const std::string& share = "", bool known = true) {
     GpuSpec s;
     std::string err;
+    GpuChoice c;
     if (!parse_gpu_spec(text, s, err)) {
-        GpuChoice c;
         c.error = err;
         return c;
     }
-    return choose_gpus(s, v, known);
+    GpuMode m = GpuMode::One;
+    if (!mode.empty() && !parse_gpu_mode(mode, m, err)) {
+        c.error = err;
+        return c;
+    }
+    return choose_gpus(s, m, share, v, known);
 }
 
 static std::string cards(const GpuChoice& c) {
@@ -53,111 +64,125 @@ static std::string cards(const GpuChoice& c) {
     return s;
 }
 
-static std::string roles(const std::vector<GpuCard>& v, const GpuChoice& c, int tiers) {
-    RoleInputs in;
-    for (int i : c.cards) in.cards.push_back(v[(size_t) i]);
-    in.max_expert_tiers = tiers;
-    std::string s;
-    for (GpuRole r : choose_roles(in)) s += (s.empty() ? "" : ",") + std::string(gpu_role_name(r));
-    return s;
-}
-
 int main() {
+    // The capability gate shared with the runtime.
+    static_assert(basalt::cuda_target::supports(8, 9));
+    static_assert(basalt::cuda_target::supports(8, 6));
+    static_assert(!basalt::cuda_target::supports(12, 0));
+
     // Parsing.
     {
         GpuSpec s;
         std::string err;
         CHECK(parse_gpu_spec("", s, err) && s.kind == GpuSpec::Kind::Unset);
         CHECK(parse_gpu_spec("auto", s, err) && s.kind == GpuSpec::Kind::Auto);
-        CHECK(parse_gpu_spec(" 1 , 0 ", s, err) && s.kind == GpuSpec::Kind::List && s.list.size() == 2 && s.list[0] == 1);
+        CHECK(parse_gpu_spec("all", s, err) && s.kind == GpuSpec::Kind::All);
+        CHECK(parse_gpu_spec(" 1 , 0 ", s, err) && s.kind == GpuSpec::Kind::List && s.list.size() == 2 &&
+              s.list[0] == 1 && s.list[1] == 0);
         CHECK(!parse_gpu_spec("0,0", s, err));
         CHECK_STR(err, "gpu 0,0: GPU 0 is listed twice");
         CHECK(!parse_gpu_spec("x", s, err));
-        CHECK(!parse_gpu_spec("0,", s, err));
         CHECK(!parse_gpu_spec("-1", s, err));
+        GpuMode m = GpuMode::One;
+        CHECK(parse_gpu_mode("", m, err) && m == GpuMode::One);
+        CHECK(parse_gpu_mode("peer", m, err) && m == GpuMode::Peer);
+        CHECK(parse_gpu_mode("split", m, err) && m == GpuMode::Split);
+        CHECK(parse_gpu_mode("tensor", m, err) && m == GpuMode::Tensor);
+        CHECK(!parse_gpu_mode("bogus", m, err));
     }
-    // Exact capability matching is shared with the runtime.
-    {
-        static_assert(basalt::cuda_target::supports(8, 9));
-        static_assert(basalt::cuda_target::supports(8, 6));
-        static_assert(!basalt::cuda_target::supports(8, 0));
-        static_assert(!basalt::cuda_target::supports(9, 0));
-        static_assert(!basalt::cuda_target::supports(12, 0));
-        CHECK(gpu_supported(card(0, "unknown", 0, 0, 0, 0)));
-        CHECK(!gpu_supported(card(0, "invalid", 0, 9, 0, 0)));
-        for (const auto& cc : {std::pair{8, 0}, std::pair{9, 0},
-                               std::pair{12, 0}, std::pair{13, 0}}) {
-            const std::vector<GpuCard> v = {card(0, "unsupported", cc.first, cc.second, 1, 1)};
-            CHECK(!pick("", v).error.empty());
-            CHECK(!pick("0", v).error.empty());
-            CHECK_STR(pick("auto", v).error, "gpu auto: no sm_89 or sm_86 GPU visible");
-        }
-        const std::vector<GpuCard> ampere = {card(0, "ampere", 8, 6, 448, 8)};
-        CHECK(pick("auto", ampere).error.empty());
-        CHECK(pick("0", ampere).error.empty());
-    }
-    // Explicit order, default warnings, role assignment and serialization.
-    {
-        const std::vector<GpuCard> v = {card(0, "fast", 8, 9, 1008, 24), card(1, "small", 8, 9, 504, 12)};
-        GpuChoice c = pick("", v);
-        CHECK_STR(cards(c), "0");
-        CHECK_STR(c.warning, "GPU 1 (small) unused; use gpu 0,1 or gpu auto");
-        c = pick("0,1", v);
-        CHECK_STR(cards(c), "0,1");
-        CHECK(c.warning.empty() && c.error.empty());
-        CHECK_STR(roles(v, c, 1), "main,expert tier");
-        CHECK_STR(cards(pick("1,0", v)), "1,0");
-        CHECK_STR(cards(pick("1", v)), "1");
-        CHECK(pick("1", v).warning.empty());
-        CHECK_STR(cards(pick("auto", v)), "0,1");
-        CHECK_STR(pick("2", v).error, "gpu 2: 2 GPUs are visible (0-1)");
-        CHECK_STR(pick("0,0", v).error, "gpu 0,0: GPU 0 is listed twice");
-        CHECK_STR(gpu_plan_json(v, pick("1,0", v)),
-                  "{\"devices\":\"1,0\",\"cards\":[{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"small\"},"
-                  "{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"fast\"}],\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
-    }
-    // Bandwidth precedes memory size; ties keep the lowest visible number.
+
+    // Main and peer cards are the build's target capabilities.
+    CHECK(gpu_main_supported(card(0, "ada", 8, 9, 0, 0)));
+    CHECK(gpu_main_supported(card(0, "ampere", 8, 6, 0, 0)));
+    CHECK(gpu_main_supported(card(0, "unknown", 0, 0, 0, 0)));
+    CHECK(!gpu_main_supported(card(0, "blackwell", 12, 0, 0, 0)));
+    CHECK(gpu_peer_supported(card(0, "ampere", 8, 6, 0, 0)));
+
+    // Two Ada cards: unset takes the first and names the other; a list keeps the user's order; auto sorts by bandwidth.
     {
         const std::vector<GpuCard> v = {card(0, "small", 8, 9, 504, 12), card(1, "fast", 8, 9, 1008, 24)};
-        CHECK_STR(cards(pick("auto", v)), "1,0");
-        CHECK_STR(cards(pick("", v)), "0");
-        const std::vector<GpuCard> w = {card(0, "small", 8, 9, 504, 12), card(1, "large", 8, 9, 504, 24)};
-        CHECK_STR(cards(pick("auto", w)), "1,0");
-        const std::vector<GpuCard> eq = {card(0, "equal", 8, 9, 1008, 24), card(1, "equal", 8, 9, 1008, 24)};
-        CHECK_STR(cards(pick("auto", eq)), "0,1");
-        CHECK(pick("auto", eq).notes.empty());
-        CHECK_STR(roles(eq, pick("auto", eq), 1), "main,expert tier");
-    }
-    // Automatic selection excludes unsupported devices, including newer ones.
-    {
-        const std::vector<GpuCard> v = {card(0, "middle", 8, 9, 672, 16), card(1, "other", 12, 0, 1792, 32),
-                                       card(2, "fast", 8, 9, 1008, 24), card(3, "small", 8, 9, 504, 12)};
-        GpuChoice c = pick("auto", v);
-        CHECK_STR(cards(c), "2,0,3");
-        CHECK(c.notes.size() == 1);
-        if (c.notes.size() == 1) CHECK_STR(c.notes[0], "gpu auto: GPU 1 (other) skipped, not sm_89 or sm_86");
-        CHECK_STR(roles(v, c, 1), "main,expert tier,idle");
-        CHECK_STR(roles(v, c, 3), "main,expert tier,expert tier");
-        c = pick("", v);
+        GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
-        CHECK_STR(c.warning, "GPU 2 (fast), GPU 3 (small) unused; use gpu 0,2,3 or gpu auto");
-        CHECK_STR(pick("1", v).error, "gpu: GPU 1 (other) is sm_120, not sm_89 or sm_86");
-        CHECK_STR(cards(pick("3,2,0", v)), "3,2,0");
-        const std::vector<GpuCard> first = {v[1], v[2]};
-        CHECK(!pick("", first).error.empty());
-        CHECK_STR(cards(pick("auto", first)), "1");
-        CHECK(pick("auto", first).notes.size() == 1);
+        CHECK_STR(c.warning, "GPU 1 (fast) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+        CHECK(c.mode == GpuMode::One && c.shares.empty() && c.error.empty());
+
+        c = pick("0,1", v, "peer");
+        CHECK_STR(cards(c), "0,1");
+        CHECK(c.warning.empty() && c.error.empty() && c.mode == GpuMode::Peer);
+
+        CHECK_STR(cards(pick("1,0", v, "split")), "1,0");
+        CHECK_STR(cards(pick("1", v)), "1");
+        CHECK_STR(cards(pick("auto", v, "split")), "1,0");   // auto picks both, so it needs a mode
+        CHECK_STR(pick("auto", v).error,
+                  "gpu auto names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(cards(pick("all", v, "tensor")), "0,1");
+        CHECK_STR(pick("2", v).error, "gpu 2: 2 GPUs are visible (0-1)");
+        CHECK_STR(pick("0,1", v).error,
+                  "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0", v, "peer").error, "gpu-mode peer: gpu names one card (gpu \"0\"); a mode needs two or more");
     }
-    // No card list (no management library, no CUDA_VISIBLE_DEVICES): numbers pass, auto cannot run.
+
+    // An Ampere card works as the main card and as a peer.
+    {
+        const std::vector<GpuCard> v = {card(0, "ampere", 8, 6, 936, 24), card(1, "ada", 8, 9, 1008, 16)};
+        CHECK_STR(cards(pick("0", v)), "0");
+        CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
+        CHECK_STR(cards(pick("auto", v, "peer")), "1,0");
+    }
+
+    // Cards this build cannot run: refused by name, skipped by auto, and a hidden first card is an error.
+    {
+        const std::vector<GpuCard> v = {card(0, "middle", 8, 9, 672, 16), card(1, "newer", 12, 0, 1792, 32),
+                                        card(2, "fast", 8, 9, 1008, 24)};
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (newer) is sm_120; the main card must be sm_89 or sm_86");
+        GpuChoice c = pick("auto", v, "split");
+        CHECK_STR(cards(c), "2,0");
+        CHECK(c.notes.size() == 1);
+        if (c.notes.size() == 1) CHECK_STR(c.notes[0], "gpu auto: GPU 1 (newer) skipped, not sm_89 or sm_86");
+        CHECK_STR(pick("all", v).error,
+                  "gpu all names 3 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("all", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (newer) is sm_120; peer runs on sm_89 or sm_86 cards");
+    }
+
+    // gpu-share normalizes to one.
+    {
+        const std::vector<GpuCard> v = {card(0, "a", 8, 9, 1008, 24), card(1, "b", 8, 9, 504, 12)};
+        GpuChoice c = pick("0,1", v, "split", "3,1");
+        CHECK(c.error.empty() && c.shares.size() == 2 && std::abs(c.shares[0] - 0.75) < 1e-9);
+        CHECK_STR(pick("0,1", v, "split", "1").error,
+                  "gpu-share \"1\": expected one positive number per card of gpu (2 cards), like 3,1");
+        CHECK_STR(pick("0", v, "", "3,1").error, "gpu-share: gpu names one card (gpu \"0\"); shares need two or more");
+    }
+
+    // A model's modes: peer on two Ada cards only when the peer kernels are built for it.
+    {
+        const std::vector<GpuCard> v = {card(0, "a", 8, 9, 1008, 24), card(1, "b", 8, 9, 504, 12)};
+        const GpuChoice c = pick("0,1", v, "peer");
+        GpuModes none{0, 0, 0, false};
+        GpuModes peer{2, 0, 0, false};
+        GpuModes peer_ada{2, 0, 0, true};
+        CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", none, v),
+                  "gpu-mode peer: Qwen3.8-Flash-Next does not run it; it runs ");
+        CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", peer, v),
+                  "gpu-mode peer: GPU 1 (b) is sm_89; Qwen3.8-Flash-Next runs peer on sm_89 or sm_86 cards");
+        CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", peer_ada, v), "");
+        GpuModes one{1, 0, 0, false};
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Qwen3.8-Flash-Next", one, v),
+                  "gpu-mode split: Qwen3.8-Flash-Next does not run it; it runs peer");
+    }
+
+    // No card list: numbers pass as given, all and auto cannot run.
     {
         const std::vector<GpuCard> none;
-        CHECK_STR(cards(pick("", none, false)), "0");
-        CHECK(pick("", none, false).warning.empty());
-        CHECK_STR(cards(pick("3,1", none, false)), "3,1");
-        CHECK(!pick("auto", none, false).error.empty());
-        CHECK_STR(pick("", none, true).error, "gpu: no GPU is visible");
+        CHECK_STR(cards(pick("", none, "", "", false)), "0");
+        CHECK(pick("", none, "", "", false).warning.empty());
+        CHECK(!pick("all", none, "", "", false).error.empty());
+        CHECK(!pick("auto", none, "", "", false).error.empty());
+        CHECK_STR(pick("", none, "", "", true).error, "gpu: no GPU is visible");
     }
-    // Under CUDA_VISIBLE_DEVICES the numbers count within its list, and the narrowed list keeps its tokens.
+
+    // CUDA_VISIBLE_DEVICES narrows the list and keeps its tokens; apply_gpus puts the choice first.
     {
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "1,0");
         bool known = false;
@@ -175,30 +200,7 @@ int main() {
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
     }
-    CHECK_STR(gpu_identity(3), "0,1,2");
-    // Expert placement over several tiers: equal cards alternate; bandwidth sets the share of the hot experts; a
-    // smaller card closes first and the others take the rest; a single tier takes the ranking in order.
-    {
-        const std::vector<uint64_t> eq(8, 10);
-        auto owners = [](const std::vector<int>& o) {
-            std::string s;
-            for (int x : o) s += x < 0 ? std::string("-") : std::to_string(x);
-            return s;
-        };
-        CHECK_STR(owners(spread_experts(eq, {{40, 448}, {40, 448}})), "01010101");
-        CHECK_STR(owners(spread_experts(eq, {{80, 1792}, {80, 896}})), "01001001");
-        CHECK_STR(owners(spread_experts(eq, {{20, 1792}, {100, 448}})), "01011111");
-        CHECK_STR(owners(spread_experts(eq, {{30, 448}})), "000-----");
-        CHECK_STR(owners(spread_experts(eq, {{0, 448}, {30, 448}})), "111-----");
-        // three and four tiers of mixed sizes and bandwidths: every expert placed while room lasts, none twice
-        const std::vector<uint64_t> mixed = {12, 12, 12, 8, 8, 8, 8, 8, 8, 8, 8, 8};
-        const std::vector<int> o3 = spread_experts(mixed, {{30, 1792}, {20, 896}, {60, 448}});
-        CHECK_STR(owners(o3), "012001222222");
-        const std::vector<int> o4 = spread_experts(mixed, {{16, 448}, {16, 448}, {16, 448}, {200, 1792}});
-        CHECK_STR(owners(o4), "012333333333");
-        CHECK_STR(owners(spread_experts(eq, {{0, 1}, {0, 1}, {0, 1}})), "--------");
-    }
-    if (g_fail) { std::printf("gpu_select_test: %d failures\n", g_fail); return 1; }
-    std::printf("gpu_select_test: ok\n");
-    return 0;
+
+    if (g_fail == 0) std::printf("gpu_select_test: all checks passed\n");
+    return g_fail == 0 ? 0 : 1;
 }

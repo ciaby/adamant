@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_request.hpp - a Flash-Next request: its state and its phases.
 #pragma once
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/request.hpp"
 #include "qfn_state.hpp"
@@ -18,6 +19,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return runtime_.S; }
+    int max_verify_window() const { return max_window(); }
     int draft_window();
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
     void fill_drafts(int T, bool from_sfx);
@@ -25,7 +27,7 @@ public:
     int32_t* history_stage() { return runtime_.hist_stage.data(); }
     void upload_history(int T) {
         const basalt::core::OnDevice on_h(runtime_.hist_dev);
-        cudaMemcpy(runtime_.d_hist, runtime_.hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+        basalt::core::device_copy(runtime_.d_hist, runtime_.hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
     }
     void mark_before_run() {
@@ -51,6 +53,7 @@ public:
     bool run_window(int T, int e0, int& TB);
     bool take_held(int T);
     bool window_failed() const { return runtime_.drive.d.failed; }
+    bool window_refused() const { return false; }
     const char* window_error() const {
         return runtime_.drive.d.failed && runtime_.drive.d.fail ? runtime_.drive.d.fail : runtime_.err.c_str();
     }
@@ -60,6 +63,9 @@ public:
         return cv->resample_row(row, pos, bias, tok, e);
     }
     bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
+    bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+        return cv->row_logprobs(row0, n, picks, top, out);
+    }
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);
     void stamp_before_commit() { basalt::core::decode_events().stamp(9); }
@@ -116,11 +122,12 @@ private:
     // decode for --read-decode-share of the time the chunk took, so a long prompt does not stop the others.  The
     // slots' windows then see the cache without the slots this prompt borrowed (marked missing: those experts
     // run on the CPU), never a prompt buffer.
+    bool beside_{};   ///< this part is read beside the decoding slots: lend() found a chunk worth sharing the card
     bool batch_fatal{};
     int64_t il_parts{};
     double il_ms{};
-    // ---- the prompt-time layer split: a long part of the prompt is read across the cards when its price there
-    // (split_price) beats the main card's alone; the chunk, its head chunk, the stage count and the cuts, or none
+    // ---- the prompt-time layer split: a part of the prompt longer than a chunk is read across the cards at the start's
+    // fixed cuts (split_part says when it cannot be); the chunk, its head chunk, the stage count and the cuts, or none
     struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
     bool relax_on{};
     bool in_call{};
@@ -179,6 +186,7 @@ private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
+    void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
     bool refill(std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);

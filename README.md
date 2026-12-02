@@ -23,6 +23,14 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 
 **Help wanted:** have some spare compute to lend for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
+Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+
+<p align="center">
+  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
+  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
+  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
+</p>
+
 ## Requirements
 
 - Linux x86-64 with AVX2 (AVX-512 is used when present), or Windows 10 1903+ x64 ([platforms](docs/platforms.md)).
@@ -35,15 +43,19 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 
 ```sh
 git clone <adamant remote> && cd adamant
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
+                                        # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
 
-The build targets sm_89 by default and also builds for sm_86; `-DCMAKE_CUDA_ARCHITECTURES`
-accepts `86`, `89` or `86;89`, and anything else is refused. The toolchain and test invocations
-used for the results below are in [Ada execution and validation](docs/precision/ada.md), which
+The build targets sm_89 by default; `-DCMAKE_CUDA_ARCHITECTURES` accepts `86`, `89` or `86;89`,
+and anything else is refused. `-DBASALT_MODELS=all` is Flash-Next alone on these cards: the other
+upstream models need a Blackwell build (`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
+The toolchain and test invocations used for the results below are in
+[Ada execution and validation](docs/precision/ada.md), which
 also lists what is still open on Ampere.
 
 The binary and file-format names stay `basalt` and `.basalt`: the packs are the
@@ -95,7 +107,13 @@ acceptance per content, not engine speed. No accuracy-reducing option is enabled
 | Guide | [guide](docs/models/qwen38-flash-next.md) |
 | Precision | [precision](docs/precision/qwen38-flash-next.md) |
 
-All models compared: [models](docs/models/index.md).
+Flash-Next reads documents (PDF, text), and its drafter is on by default.
+
+## Video
+
+Flash-Next reads video: a video is named like an image in a chat message and needs `--vision` and
+FFmpeg on the machine. It decodes frames on the GPU with NVDEC. How a request names a video, and
+the limits: [video](docs/running.md#video).
 
 On Ada the NVFP4 packs run through the integer MMQ path rather than native FP4
 tensor instructions, so their numerics differ from a Blackwell run; the IQ3_S,
@@ -108,11 +126,12 @@ quant the measurements above used, and the recommended starting point on a
 
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
+  [documents](docs/configuration/documents.md),
   [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/adding-a-model.md), [community runs](docs/community.md),
+- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
+- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
 ## Credits

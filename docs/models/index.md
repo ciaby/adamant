@@ -24,4 +24,4 @@ switch. Several entries can share one address ([router](../configuration/models.
 | Precision | [precision](../precision/qwen38-flash-next.md) |
 
 The adapter registry in `src/models/builtin.cpp` is the list of architectures the engine can run; a model's own code lives in
-`src/models/<model>` ([adding a model](../adding-a-model.md)).
+`src/models/<model>` ([adding a model](../architecture/adding-a-model.md)).

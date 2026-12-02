@@ -15,10 +15,11 @@ from pathlib import Path
 
 VERSION = 2
 # stays with the model: its identity, what it costs and how it answers
-ENTRY_KEYS = {"model", "alias", "gpu", "vision", "parallel", "slot-full-context", "max-context", "kv",
-              "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty",
-              "penalty-last-n", "seed", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar",
-              "fit-max-tokens"}
+ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "slot-full-context",
+              "max-context", "kv", "temperature", "top-p", "top-k", "min-p", "presence-penalty",
+              "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "reasoning-effort",
+              "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar", "fit-max-tokens",
+              "video-max-tokens"}
 # server options that apply per model and leave "server"
 MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib"}
 
@@ -31,9 +32,13 @@ def migrated(old) -> dict:
     """The v2 object for a v1 one; ValueError when `old` is not a v1 config that names its model."""
     if not isinstance(old, dict) or "models" in old:
         raise ValueError("not a v1 config: it already has \"models\"" if isinstance(old, dict) else "expected a JSON object")
-    extra = set(old) - {"v", "server", "engine"}
+    # a "version" key on the single-model shape (a v1 file marked 2 by hand) is what the server sends here too
+    extra = set(old) - {"v", "version", "server", "engine"}
     if extra:
         raise ValueError(f"not a v1 config: unexpected key {sorted(extra)[0]!r}")
+    for sec in ("server", "engine"):
+        if sec in old and not isinstance(old[sec], dict):
+            raise ValueError(f'not a v1 config: "{sec}" must be a JSON object')
     server, engine, entry, shared = {}, {}, {}, {}
     for key, value in old.get("server", {}).items():
         name = name_of(key)
@@ -68,6 +73,9 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as e:
         print(f"{a.config}: {e}", file=sys.stderr)
         return 2
+    if "parallel" in new["models"][0]:
+        print(f"{a.config}: \"parallel\" kept: a model whose slots come from its KV pool refuses it at start, so drop it "
+              "for such a model (\"max-running\" caps its slots)", file=sys.stderr)
     text = json.dumps(new, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     if not a.output:
         sys.stdout.write(text)

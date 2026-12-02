@@ -23,13 +23,15 @@ Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 
 
 ```sh
 git clone <adamant remote> && cd adamant
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/zh/platforms.md#在-windows-上构建))
+                                        # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/zh/building.md))
 pip install -r requirements.txt
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
 
-构建默认面向 sm_89，也支持 sm_86；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
+构建默认面向 sm_89；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。`-DBASALT_MODELS=all` 在这些卡上只构建 Flash-Next：其余上游模型需要 Blackwell 构建（`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`）。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
 
 二进制和文件格式的名称保持为 `basalt` 和 `.basalt`：这些 pack 仍然是 Basalt 读取的同一批文件，一个改名的分支会破坏所有现有模型。Adamant 是项目名，不是新格式。
 
@@ -70,7 +72,11 @@ bin/basalt serve --config basalt_config.json
 | 指南 | [指南](docs/zh/models/qwen38-flash-next.md) |
 | 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) |
 
-所有模型对比：[模型](docs/zh/models/index.md)。
+Flash-Next 读取文档（PDF、文本），其 drafter 默认开启。
+
+## 视频
+
+Flash-Next 支持视频：在聊天消息中像图像一样指定视频，并需要 `--vision` 和机器上的 FFmpeg。它使用 NVDEC 在 GPU 上解码帧。请求如何指定视频及其限制：[视频](docs/zh/running.md#视觉vision)。
 
 在 Ada 上，NVFP4 pack 经由整数 MMQ 路径运行，而不是原生 FP4 张量指令，因此其数值与 Blackwell 上的运行不同；IQ3_S、Q4_K 和 Q5_K 格式使用相同的 kernel。`Qwen3.8-FN-GSQ-RCO-IQ3_S` 是上述测量所用的量化，也是 24 GB 显卡的推荐起点。可以从 GGUF 在本地构建 pack，包括 drafter（[模型文件](docs/zh/model-file.md)、[Ada 上的精度](docs/zh/precision/ada.md)）。
 
@@ -82,7 +88,7 @@ bin/basalt serve --config basalt_config.json
 - **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。
-- **构建与开发：**[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/adding-a-model.md)、[社区实测](docs/zh/community.md)、
+- **构建与开发：**[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/architecture/adding-a-model.md)、[社区实测](docs/zh/community.md)、
   [更新日志](docs/zh/changelog/index.md)、[贡献指南](CONTRIBUTING.zh-CN.md)。
 
 ## 致谢

@@ -12,6 +12,7 @@ context are rejected with a 400, never truncated.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import threading
@@ -23,9 +24,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
-                          sampling_items, shared_line, slot_share, start_items, with_spec)
+                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
+                          sampling_defaults_from_config, sampling_items, shared_line, slots_text,
+                          start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
+from serve.engine import suspend  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
@@ -35,11 +38,13 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
                                  gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
-from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, exposed_without_key,  # noqa: E402
-                            lan_addresses, origins_of)
+from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
+                            exposed_without_key, lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
-from serve.service import Service  # noqa: E402
+from serve.service import Service, meminfo_mib  # noqa: E402
+from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
+from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
 from serve.util.console import LEGEND, tagged  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
@@ -74,6 +79,14 @@ def grammar_entry(on: bool, cli: list[str], used: list[str]) -> tuple[bool, str]
     return (on, origin) if origin else None
 
 
+def url_host(host: str) -> str:
+    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
+    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    if ":" in here and not (here.startswith("[") and here.endswith("]")):
+        return f"[{here}]"
+    return here
+
+
 def open_when_ready(svc, url, now=False, opener=None):
     """Open the page once, after the first weights load; at once when no load is under way (mock, lazy)."""
     if opener is None:
@@ -93,15 +106,41 @@ def open_when_ready(svc, url, now=False, opener=None):
     svc.on_loaded = loaded
 
 
+def model_file_problems(settings) -> list[str]:
+    """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
+    engine is given: relative ones are already resolved against the config file)."""
+    out = []
+    for i, (m, *_rest) in enumerate(settings):
+        if not m.model or not m.engine_bin or (m.mock_engine and m.config):
+            continue
+        if m.config:
+            who = f"model '{m.alias}'" if m.alias else f"models[{i}]"
+            where = f' (the "model" key in {Path(m.config).name})'
+        else:
+            who, where = "model", " (--model)"
+        if os.path.isdir(m.model):
+            why = f"{m.model} is a directory, not a model file"
+        elif not os.path.exists(m.model):
+            why = f"file not found: {m.model}"
+        else:
+            try:
+                with open(m.model, "rb"):
+                    continue
+            except OSError as e:
+                why = f"can't read {m.model}: {e.strerror or e}"
+        out.append(f"{who}: {why}{where}")
+    return out
+
+
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known) -> dict:
     """What one configured model's file and flags imply, by the engine's own rules and without loading anything; fail()
     for what stops the start."""
     cfg = {}                                            # what the model file implies
     lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
     try:
-        check_gpu(a.gpu)
-    except ValueError:
-        fail(f"--gpu {gpu_text(a.gpu)}: expected numbers like 0 or 0,1, or auto")
+        check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
+    except ValueError as e:
+        fail(str(e))
     if not a.mock_engine and not (a.model and a.engine_bin):
         fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
@@ -128,7 +167,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             try:
-                plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words))
+                plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words), a.gpu_mode, a.gpu_share)
             except ValueError as e:
                 fail(f"{a.model}: {e}")
             card = vision_card(mode)
@@ -141,18 +180,14 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
-            if getattr(a, "split_default", False) and plan.get("max_context"):
-                # the engine's default context, shared by the slots
-                a.shared_context = int(plan["max_context"])
-                part = ["--max-context", str(slot_share(a.shared_context, a.parallel))]
-                cfg["args"] += part
-                cli_engine += part
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
+            for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
+                if value:                                  # the engine checks them again on the cards it was given
+                    cfg["args"] += [flag, value]
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
-                               (a.shared_context, a.parallel) if getattr(a, "shared_context", None) else None,
                                grammar_entry(a.grammar, sys.argv[1:], used_argv), a.debug) if pack and not a.mock_engine else []
     cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
     if a.alias and not pack:
@@ -169,6 +204,31 @@ def drop_sidecar_vision(cfg: dict) -> None:
         return
     print(tagged("warning", "lazy loading drops a sidecar image encoder, vision off; --vision dynamic stays on"), flush=True)
     del cfg["vision"]
+
+
+def engine_echo(engine):
+    """The tail callback that repeats the engine log's warnings and errors (and the indented lines of an error's
+    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business."""
+    level = LevelReader()
+    in_err_block = False
+
+    def echo_engine_line(text: str, end_pos: int) -> None:
+        nonlocal in_err_block
+        lvl = level.read(text)
+        if lvl == ERR:
+            in_err_block = True
+            echo = True
+        elif in_err_block and text.startswith(("  ", "\t")) and text.strip():
+            echo = True
+        else:
+            in_err_block = False
+            echo = lvl == WARN
+        if echo and getattr(engine, "known_ctx", 0) > 0 and not engine.loading and end_pos > getattr(engine, "log_ready_pos", 0):
+            out = getattr(sys.stdout, "_stream", sys.stdout)
+            out.write(text.rstrip() + "\n")
+            out.flush()
+
+    return echo_engine_line
 
 
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
@@ -193,6 +253,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
         tok = ST.Tokenizer(tokens, merges, types, pre=pre)
     has_grammar = False
+    more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
@@ -209,29 +270,45 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             if mode == "dynamic":
                 vision = EngineVision(cfg["vision"])
             else:
-                vision = Vision(cfg["vision"], log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                env=vision_env(env, mode), start=not multi)
+                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
-        if cfg.get("log"):                              # follow the engine's log file
-            threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"), daemon=True).start()
-        else:
-            ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
         gwords = grammar_words(known)
+        if not more_samplers and more_samplers_on(sampling_defaults):
+            fail("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
+                 + " needs --more-samplers on")
+        if more_samplers and (known is None or "--more-samplers" not in known):
+            print(tagged("warning", "--more-samplers is on but this engine has no --more-samplers; a request that sets "
+                         "one is refused"), flush=True)
+            more_samplers = False
+        if more_samplers:
+            gwords += ["--more-samplers", "on"]
+        if gbnf_grammar and not has_grammar:
+            print(tagged("warning", "--gbnf-grammar is on but this engine has no --grammar; a grammar request gets a 400"),
+                  flush=True)
         cdir = flag_value(engine_args(cfg), "--conversation-cache-dir")
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], engine_args(cfg) + gwords, log=cfg.get("log"), env=env, lazy=True)
+        if cfg.get("log"):                              # follow the engine's log file
+            print(f"[server] engine log: {cfg['log']}", flush=True)
+            echo_engine_line = engine_echo(engine)
+            threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
+                             kwargs={"on_line": echo_engine_line,
+                                     "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
+        else:
+            ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         if isinstance(vision, EngineVision):
             vision.attach(engine)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
-            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
+            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or a.max_running or 0), None, dict(a.sampling_launch)
+        has_grammar = True
     # the model's exported template, else the bundled one
     dialect = dialect_for(cfg.get("arch"))
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
@@ -244,13 +321,15 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc = Service(engine, tok, dialect.template(template),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
-                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect)
+                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect, video_max_tokens=a.video_max_tokens,
+                  more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.answer_room = a.answer_room
+    svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
@@ -275,6 +354,36 @@ def check_models(services: list[Service]) -> None:
             fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
+RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked
+RAM_RESERVE_DEFAULT_MIB = 2048
+
+
+def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
+    """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
+    off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
+    engines' own RAM guard acts. A setting that cannot work stops the start."""
+    if a.model_cache_mib < 0:
+        fail(f"--model-cache-mib {a.model_cache_mib} must be 0 (off) or more")
+    if not a.model_cache_mib:
+        return 0, 0
+    if len(services) < 2:
+        fail("--model-cache-mib parks a model when the router switches to another: it needs two or more models in --config")
+    if a.mock_engine:
+        fail("--model-cache-mib needs the engine, not --mock-engine")
+    if not suspend.available():
+        fail("--model-cache-mib needs the driver's process suspend, which is Linux only: it parks a model as an engine "
+             "asleep in RAM (idle-sleep uses the same)")
+    reserve = max(int(flag_value(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") or RAM_RESERVE_DEFAULT_MIB)
+                  for s in services)
+    floor, total = reserve + RAM_FLOOR_BEAT_MIB, meminfo_mib("MemTotal")
+    if total is not None and a.model_cache_mib > total - floor:
+        fail(f"--model-cache-mib {a.model_cache_mib} is more than this machine can park: {total} MiB of RAM, "
+             f"{floor} MiB of it kept free (ram-reserve-mib {reserve})")
+    print(tagged("parking", f"up to {a.model_cache_mib} MiB of switched-away models, least recently used out first; "
+                            f"ends one when RAM available drops under {floor} MiB"), flush=True)
+    return a.model_cache_mib, floor
+
+
 def main() -> int:
     ap = build_parser()
     engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
@@ -290,6 +399,11 @@ def main() -> int:
     sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
+    problems = model_file_problems(settings)
+    for line in problems:
+        print(f"[server] error: {line}", file=sys.stderr)
+    if problems:
+        return 2
     known = engine_flags_of(a.engine_bin) if a.engine_bin else None
     cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
             for m, used_argv, file_engine, cli_engine in settings]
@@ -312,7 +426,7 @@ def main() -> int:
         c["shared_items"], c["name_width"] = shared, width
     services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
     check_models(services)
-    router = Router(services)
+    router = Router(services, *model_cache_plan(a, services))
     svc = router.front
     svc.image_sources = image_sources
     if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
@@ -328,6 +442,15 @@ def main() -> int:
     if a.max_payload_mib < 1:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
     svc.max_payload = a.max_payload_mib << 20
+    if a.api_key_file:
+        if a.api_key:
+            print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)
+            return 2
+        try:
+            a.api_key = api_key_from_file(a.api_key_file)
+        except ValueError as e:
+            print(f"[server] error: {e}", file=sys.stderr)
+            return 2
     try:
         svc.api_key = api_key_of(a.api_key)
     except ValueError as e:
@@ -345,11 +468,34 @@ def main() -> int:
         print(tagged("cors", ",".join(svc.cors_origins)), flush=True)
         if "*" in svc.cors_origins and not svc.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
+    from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
+    pricing_cli = getattr(a, "pricing_cli", set())
+    for s in services:
+        s.cost_input_per_million = a.cost_in
+        s.cost_output_per_million = a.cost_out
+        s.cost_cache_write_per_million = a.cost_cache_write
+        s.cost_cache_hit_per_million = a.cost_cache_hit
+    totals_owner: dict[str, str] = {}
+    for s in services:
+        tp = totals_path_of(a.totals_file, a.config)
+        if tp and multi:
+            tp = totals_path_for_model(tp, s.model)
+            if tp in totals_owner:
+                raise SystemExit(f"error: models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
+                                 "rename one of them")
+            totals_owner[tp] = s.model
+        if tp:
+            if a.totals_reset:
+                prev = totals_reset_file(tp)
+                if prev:
+                    print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
+            s.totals_path = tp
+            s.load_totals(pricing_cli)
     httpd = serve(router, host=a.host, port=a.port)
-    here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
+    here = url_host(a.host)
 
     def announcer(s: Service, m):
-        first_load = [True]
+        first_load, said_video = [True], [False]
 
         def announce():
             """After every weights load: the slot table once, then the weights line (no URL)."""
@@ -359,14 +505,23 @@ def main() -> int:
                 if not a.mock_engine:
                     warn_tight_ram(engine.info.get("arena_mib"))
                 if getattr(engine, "batch", 0):
-                    print(tagged("slots", f"par={engine.batch} ctx/slot={engine.max_context}"
-                                 + (" (slot-full-context)" if m.slot_full_context else "") + ", others queue"), flush=True)
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"),
+                          flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
+            # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once
+            video = s.vision.video_state() if s.vision is not None and hasattr(s.vision, "video_state") else None
+            if video and not said_video[0]:
+                said_video[0] = True
+                state, _, why = video.partition(" ")
+                print(tagged("video", f"{state}, {why}" if s.dialect.video_pad else "off, this model reads no video"),
+                      flush=True)
         return announce
 
+    if router.cache is not None:
+        router.start_guard()
     for s, m in zip(services, (x[0] for x in settings)):
-        s.start_idle_unload()
+        s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
         s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
         s.on_loaded = announcer(s, m)
 
@@ -380,7 +535,7 @@ def main() -> int:
         # reachable from other devices: print the addresses
         ips = lan_addresses()
         for ip in ips:
-            print(tagged("network", f"http://{ip}:{a.port}/v1"), flush=True)
+            print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
         if not ips:
             print(tagged("network", f"port={a.port}"), flush=True)
         if exposed_without_key(a.host, svc.api_key):
@@ -391,8 +546,7 @@ def main() -> int:
         else:
             svc.start_load()                            # the page and the API are up; requests wait for the load
     if a.open:
-        open_when_ready(svc, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
-                        now=bool(a.mock_engine or a.lazy))
+        open_when_ready(svc, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short

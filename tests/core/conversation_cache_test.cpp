@@ -1,5 +1,7 @@
 #include "basalt/core/conversation_cache.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -448,6 +450,39 @@ int main() {
         check(again.size() == big, "a reserved block is taken again");
     }
     {
+        // reserved blocks are page-locked through the HostPin given; one it refuses is used as ordinary memory; a locked
+        // block is handed out before an ordinary one of its size, and every lock is released when its block is freed
+        static std::vector<void*> locked;
+        static int pins = 0, unpins = 0;
+        const HostPin pin{[](void* p, size_t) { ++pins; if (pins % 2 == 0) return false; locked.push_back(p); return true; },
+                          [](void* p) { ++unpins; locked.erase(std::find(locked.begin(), locked.end(), p)); }};
+        const size_t big = (size_t(3) << 20) + 11;
+        (void) CheckpointBytes::allocator_type::release_pooled();
+        const size_t before = CheckpointBytes::allocator_type::locked_bytes();
+        check(CheckpointBytes::allocator_type::reserve(big, 4, &pin), "four pinned blocks reserved");
+        check(pins == 4 && locked.size() == 2, "the driver took two of the four");
+        check(CheckpointBytes::allocator_type::locked_bytes() == before + 2 * big, "the locked bytes are counted");
+        CheckpointBytes a, b;
+        a.resize(big);
+        b.resize(big);
+        check(std::find(locked.begin(), locked.end(), (void*) a.data()) != locked.end() &&
+              std::find(locked.begin(), locked.end(), (void*) b.data()) != locked.end(), "locked blocks are handed out first");
+        check((reinterpret_cast<uintptr_t>(a.data()) & 4095) == 0, "a large block starts on a page");
+        CheckpointBytes none;
+        none.resize(big);
+        a[0] = 5;
+        std::vector<CheckpointBytes> extra(8);
+        for (auto& e : extra) e.resize(big);   // past the reserved ones: ordinary blocks, never locked
+        check(pins == 4, "blocks beyond the reserved ones are not locked");
+        extra.clear();
+        none = CheckpointBytes();
+        a = CheckpointBytes();
+        b = CheckpointBytes();
+        (void) CheckpointBytes::allocator_type::release_pooled();
+        check(unpins == 0, "reserved locked blocks stay locked through a release");
+        check(CheckpointBytes::allocator_type::locked_bytes() == before + 2 * big, "and stay counted");
+    }
+    {
         // The bulk (memcmp) key compare against the element-wise reference: every divergence index, a full match, and
         // the lengths around a page boundary.  A key is int32; a prompt may be either width, and the prefix has to
         // answer the same for both.
@@ -479,6 +514,26 @@ int main() {
             std::vector<int32_t> exact = fill(len, 1);
             check(conversation_prefix(c, exact, {}) == 0, "a prompt as long as the key cannot consume its last token");
         }
+    }
+    {
+        // put_slot with keep == 0 must not insert into entries_ (evicts existing slots; spills incoming if spilling).
+        ConversationCache cache(1 << 20, 4);
+        cache.put_slot(image({1, 2, 3}), 2);
+        cache.put_slot(image({4, 5, 6}), 2);
+        check(cache.size() == 2 && cache.bytes() > 0, "put_slot(keep=2) stores two slot entries");
+        cache.put_slot(image({7, 8, 9}), 0);
+        check(cache.size() == 0 && cache.bytes() == 0 && cache.take_spilled().empty(),
+              "put_slot(keep=0) without spill drops existing slots and does not retain incoming");
+
+        cache.set_spill(true);
+        cache.put_slot(image({10, 11, 12}), 2);
+        check(cache.size() == 1, "put_slot(keep=2) stores one slot entry with spill enabled");
+        cache.put_slot(image({13, 14, 15}), 0);
+        auto spilled = cache.take_spilled();
+        check(cache.size() == 0 && cache.bytes() == 0 && spilled.size() == 2 &&
+              spilled[0].live.ids == std::vector<int32_t>{10, 11, 12} &&
+              spilled[1].live.ids == std::vector<int32_t>{13, 14, 15},
+              "put_slot(keep=0) with spill evicts existing slots and spills incoming image");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

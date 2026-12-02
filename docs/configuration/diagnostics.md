@@ -12,10 +12,10 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--tokens`, `--tokens-file` | CLI | required | The prompt as token ids. |
 | `--max-new` | CLI | 16 | Tokens to generate. |
 | `--greedy` | CLI | on | Argmax decoding. |
-| `--seed` | CLI | | Sample with this seed under `--top-k` 20, `--top-p` 0.95, `--temperature` 1.0. |
+| `--seed` | CLI | | Sample with this seed under `--top-k` 20, `--top-p` 0.95, `--temperature` 1.0; the same seed gives the same text on every model, and `--temperature 0` stays greedy. |
 | `--stop-eos` | CLI | off | Stop at an end-of-turn token. |
-| `--eos-ids` | engine | `248044,248046` | The end-of-turn tokens. |
-| `--gpu-plan` | engine | | Print the `--gpu` choice as JSON and exit. |
+| `--eos-ids` | engine | the pack's | The end-of-turn tokens. |
+| `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON and exit. |
 
 ## Timing and profiles
 
@@ -26,8 +26,8 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--no-capture` | CLI | Run layers directly, not as graphs. Needs `--no-pool`. |
 | `--stage-timing` | CLI | Per-stage shares by kernel count. Needs `--no-capture`. |
 | `--graph-only` | CLI | Time the per-layer `pre` graphs only. |
-| `--gpu-only-full` | CLI | Replay every graph and the head, no pool: the per-token GPU floor. Not with a layer split. |
-| `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with a layer split. |
+| `--gpu-only-full` | CLI | Replay every graph and the head, no pool: the per-token GPU floor. Not with `gpu-mode split`. |
+| `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with `gpu-mode split`. |
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
 | `--wait-stats` | serve | Host wait times in the decode loop. |
 | `--decode-timing` | serve | One line per request on where decode time went. |
@@ -61,15 +61,22 @@ are whichever of `IQ4_NL`, `Q5_0`, `Q8_0` or `BF16` the file has: 90 B, 110 B, 1
 | `--ple-inflight` | engine | integer, 256 | Outstanding reads. |
 | `--ple-delay-us` | engine | microseconds, 0 | Fault injection: each row read completes no earlier than this. |
 
-## Quality gate and bench
+## Quality suite, KLD gate and bench
 
 | Flag or key | Binary | Default | What it does |
 |---|---|---|---|
-| `--quality` | bench | 20 chunks | Run the PPL/KLD/top-1 gate through decode. [method](../precision/quality.md) |
-| `--kld-base FILE` | bench | | The llama.cpp KL-divergence base. |
-| `--quality-t N` | bench | 3 | Tokens per verify window in the gate. |
-| `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests, and where they write rows. |
-| `ppl=K`, `ppl_t=T` | request keys | | Score chunk K; window width T. |
+| `--quality FILE` | bench | | Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md) |
+| `--smoke` | bench | | Quality suite: deterministic smoke slice (every 20th conversation shorter than 5,000 tokens). |
+| `--quality-top K` | bench | 256 | Quality suite: top-K ids written per row (`score_top=K`, 1..256). |
+| `--quality-role R` | bench | `assistant` | Quality suite: rows to score (`assistant`, `other`, or `all`). |
+| `--quality-max-context N` | bench | 5120 | Quality suite: `--max-context N` for the engine (unless overridden after `--`) and skip longer conversations. |
+| `--quality-boot B` | bench | 2000 | Quality suite: conversation-level bootstrap resamples (fixed seed 0). |
+| `--kld [N]` | bench | 20 chunks | Run the wikitext PPL/KLD/top-1 gate through decode. [wikitext KLD](../precision/quality.md#wikitext-kld) |
+| `--kld-base FILE` | bench | | The llama.cpp KL-divergence base for `--kld`. |
+| `--kld-t N` | bench | 3 | Tokens per verify window in `--kld`. |
+| `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows. |
+| `ppl=K`, `ppl_t=T` | request keys | | Wikitext KLD gate: score chunk K; window width T. |
+| `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
 
 The request keys go on a `GEN` line of the engine's stdin protocol, before the token ids.
 
@@ -80,7 +87,7 @@ The request keys go on a `GEN` line of the engine's stdin protocol, before the t
 | `-r N` | 1 | Repetitions; above 1 the table shows mean and deviation. |
 | `--seed N` | | Seed every decode request. |
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
-| `--engine PATH`, `--fixtures DIR` | built engine, `data/bench` | Binary and fixtures. |
+| `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
 | `--power-label W` | read from the GPU | The power limit to print. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
@@ -96,6 +103,5 @@ build runs on it), `--link-rates` (one `pcie_h2d BUS_ID GB_PER_S` line per GPU, 
 `--exp NAME=VALUE[,...]` sets experiment switches. They carry no stability promise and go away with their experiment.
 
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
-- `concur5_digest=1`: batch slots print a state digest per window.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.

@@ -26,4 +26,4 @@
 | 精度 | [精度](../precision/qwen38-flash-next.md) |
 
 `src/models/builtin.cpp` 里的 adapter 注册表就是引擎能运行的架构清单；模型自己的代码放在 `src/models/<model>` 下
-（[新增模型](../adding-a-model.md)）。
+（[新增模型](../architecture/adding-a-model.md)）。
