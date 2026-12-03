@@ -2,7 +2,7 @@
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, and the
 // norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
-// Exit 77 without a GPU.
+// Exit 77 without a GPU, and in a build below sm_90 (dec_gdn_rec_seg needs thread-block clusters).
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
@@ -155,6 +155,10 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 }  // namespace
 
 int main() {
+#if BASALT_CUDA_CC < 90
+    std::printf("gdn_seg_split_parity: skipped, dec_gdn_rec_seg needs thread-block clusters (an sm_90+ build)\n");
+    return 77;
+#else
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
@@ -166,4 +170,5 @@ int main() {
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
+#endif
 }

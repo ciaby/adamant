@@ -4,6 +4,7 @@
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows (both tile shapes).
+//     These kernels are built for sm_90+ and the section is skipped below it.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
@@ -132,7 +133,7 @@ int main() {
         gate[e].scale = sg[e]; upm[e].scale = su[e]; dn[e].scale = sd[e];
     }
     uint8_t* dexp = up(hexperts);
-    const moe::Experts ex{dexp, blob, E, H, F};
+    [[maybe_unused]] const moe::Experts ex{dexp, blob, E, H, F};
 
     const int T = 12, P = T * K;
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -286,6 +287,9 @@ int main() {
 
     // ---- the tensor-core forms (W4A16, FP32 accumulation): against double precision, and a pair's rows the same at any width
     std::printf("tile gate_up and down (f16 activations, tensor cores):\n");
+#if BASALT_CUDA_CC < 90
+    std::printf("  skipped: the NVFP4 expert tile kernels are built for sm_90+\n");
+#else
     {
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
@@ -418,6 +422,7 @@ int main() {
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);
         cudaFree(tdst); cudaFree(ttok);
     }
+#endif
 
     // ---- microbench: microseconds a call and the weight bytes the pairs read a second
     std::printf("microbench (RTX power limit as set on the card), per call:\n");
