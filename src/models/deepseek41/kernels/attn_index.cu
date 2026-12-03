@@ -278,8 +278,9 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
     return warp_sum(acc);
 }
 
-// Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position. A cluster
-// of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
+// Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position.
+#if BASALT_CUDA_CC >= 90
+// A cluster of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
 __global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
@@ -320,6 +321,45 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
         put_idx(o, c, comp_ik, (size_t) row, packed);
     }
 }
+#else
+// No clusters below sm_90: one block per token, each warp takes rows o, o + nwarps, ... in turn.
+__global__ void __launch_bounds__(32 * kKeyRows)
+index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
+                 const int32_t* __restrict__ pos, int ratio, float eps,
+                 const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
+                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+    const int t = blockIdx.x;
+    const int row = row_of[t];
+    if (row < 0) return;
+    __shared__ float x[kLatent];
+    __shared__ float y[kIdxDim];
+    __shared__ float red[32];
+    for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = comp_pre[(size_t) t * kLatent + i];
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, nwarps = (int) (blockDim.x >> 5);
+    for (int o = warp; o < kIdxDim; o += nwarps) {
+        const float p = index_key_row(w, x, o);
+        if ((threadIdx.x & 31) == 0) y[o] = p;
+    }
+    __syncthreads();
+    const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
+    const float ss = block_sum(v * v, red);   // the threads past the key add zeros
+    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
+    if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x < kIdxDim) {
+        const int c = threadIdx.x;
+        float o = y[c];
+        if (c >= kIdxDim - kRopeDim) {
+            const int p = (c - (kIdxDim - kRopeDim)) >> 1;
+            float x0 = y[kIdxDim - kRopeDim + 2 * p], x1 = y[kIdxDim - kRopeDim + 2 * p + 1];
+            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[p]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_idx(o, c, comp_ik, (size_t) row, packed);
+    }
+}
+#endif
 
 // ---- indexer --------------------------------------------------------------------------------------------------
 
@@ -1621,9 +1661,15 @@ namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
                 cudaStream_t s) {
+#if BASALT_CUDA_CC >= 90
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                           a.idx_k_norm_w, a.rope_freq, a.comp_ik,
                                                                           a.format == CacheFormat::Fp8);
+#else
+    index_key_kernel<<<n_tokens, 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
+                                                        a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                                                        a.format == CacheFormat::Fp8);
+#endif
     check_launch("index_key");
 }
 }  // namespace

@@ -5,7 +5,7 @@
 # Every model that ships: the architecture ids, as `general.architecture` names them.
 set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next)
 # The models whose kernels run on Ada and Ampere; the rest need a Blackwell (sm_120) build.
-set(BASALT_ADA_MODELS qwen4exp)
+set(BASALT_ADA_MODELS qwen4exp deepseek41)
 
 # BASALT_MODELS is required, with no default: a configure that leaves it out stops and says how to set it. "all" follows
 # BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The cache keeps the word, not the list: a list
