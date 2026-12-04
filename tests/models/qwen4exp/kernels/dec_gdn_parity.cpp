@@ -864,6 +864,11 @@ void bench_seg(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 90
+    // dec_gdn_rec is one cluster of four blocks per value head, so this build has no kernel to check.
+    std::printf("dec_gdn_parity: skipped, dec_gdn_rec needs thread-block clusters (an sm_90+ build)\n");
+    return 77;
+#endif
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));

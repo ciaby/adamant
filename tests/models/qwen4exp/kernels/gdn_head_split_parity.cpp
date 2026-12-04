@@ -688,6 +688,11 @@ void bench(int ndev) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 90
+    // dec_gdn_rec is one cluster of four blocks per value head, so this build has no kernel to check.
+    std::printf("gdn_head_split_parity: skipped, dec_gdn_rec needs thread-block clusters (an sm_90+ build)\n");
+    return 77;
+#endif
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     int ndev = 0;
     CK(cudaGetDeviceCount(&ndev));
