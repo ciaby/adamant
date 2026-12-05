@@ -265,6 +265,7 @@ kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
     a.gamma = L.gamma;
     a.yq = b.x8;   // its q8_1 rows go unread
     a.y = b.y;
+    a.o = b.y;   // the raw output's relay: dec_gdn_rec's split form below sm_90 writes it, the norm reads it in place
     a.C = g.conv_channels();
     a.n_embd = H;
     a.h_k = g.gdn_k_heads;
@@ -985,8 +986,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, in
     cudaEventRecord(m.gate_join, m.gate_side);
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, b.rq}, {&L.z, b.z}}, rows, s);
     cudaStreamWaitEvent(s, m.gate_join, 0);
-    // the raw output in b.y, normed there in place when the out product reads fp32 rows
-    a.o = b.y;
+    // normed in place in b.y (the raw output's relay, gdn_args) when the out product reads fp32 rows
     if (on_wg(L.out.type)) { a.y16 = (uint16_t*) b.xq; a.y = nullptr; }
     // a block row a segment, its GDN rows straight into its session's store (the commit's)
     // in a graph the recurrence still starts early behind the product (its edge from the gates is programmatic too,

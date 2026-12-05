@@ -1,8 +1,9 @@
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
-// the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
+// the norm), against dec_gdn_rec_seg (a cluster per head; below sm_90 the segment's rows with the gates computed
+// inside each block, then the norm), bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, and the
 // norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
-// Exit 77 without a GPU, and in a build below sm_90 (dec_gdn_rec_seg needs thread-block clusters).
+// Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
@@ -119,9 +120,9 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     for (int p = 0; p < 2; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
-        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+        b.o = o[p].o;   // dec_gdn_rec_seg ignores it at sm_90 and above; below, it is split + norm on it
+        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[0]);
         else {
-            b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
             dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
         }
@@ -155,10 +156,6 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 }  // namespace
 
 int main() {
-#if BASALT_CUDA_CC < 90
-    std::printf("gdn_seg_split_parity: skipped, dec_gdn_rec_seg needs thread-block clusters (an sm_90+ build)\n");
-    return 77;
-#else
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
@@ -170,5 +167,4 @@ int main() {
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
-#endif
 }

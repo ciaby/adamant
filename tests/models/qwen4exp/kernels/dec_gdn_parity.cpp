@@ -470,6 +470,7 @@ bool parity_seg(cudaStream_t s) {
                 a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = d_z + r0 * ZV; a.gamma = L.gamma;
                 a.h = h_f1 + r0 * C; a.gate = g_f1 + r0 * HV; a.beta = b_f1 + r0 * HV; a.y = y_f1 + r0 * ZV;
                 a.yq = (char*) yq_r + r0 * (ZV / 32) * 36; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
+                a.o = a.y;   // the sub-sm_90 form's raw output, in place: read then written by one thread
                 dec_gdn_rec(a, T[k], s);
             }
             // the segment kernels
@@ -484,7 +485,8 @@ bool parity_seg(cudaStream_t s) {
                 a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt;
                 a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h_f; a.gate = g_f; a.beta = b_f; a.y = y_f;
                 a.yq = yq_f; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
-                dec_gdn_rec_seg(a, d_rows, layer * SF, R, tmax, s);
+                a.o = a.y;   // the sub-sm_90 form's raw output, in place
+                dec_gdn_rec_seg(a, d_rows, layer * SF, R, tmax, R, s);
             }
             CK(cudaStreamSynchronize(s));
             long long d = 0;
@@ -589,6 +591,7 @@ bool parity_wide(cudaStream_t s) {
         a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = d_z + (size_t) row0 * ZV; a.gamma = L.gamma;
         a.h = hh + (size_t) row0 * C; a.gate = gg + (size_t) row0 * HV; a.beta = bb + (size_t) row0 * HV;
         a.y = yy + (size_t) row0 * ZV; a.yq = yq; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
+        a.o = a.y;   // the sub-sm_90 form's raw output, in place
         dec_gdn_rec(a, T, s);
     };
     bool ok = true;
@@ -624,7 +627,8 @@ bool parity_wide(cudaStream_t s) {
         a.qkv = qkv2; a.conv_w = L.conv_w; a.x = x2; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a;
         a.z = z2; a.gamma = L.gamma; a.h = hs; a.gate = gs; a.beta = bs; a.y = ys; a.yq = yq; a.C = C; a.n_embd = N;
         a.h_k = HK; a.h_v = HV; a.eps = EPS;
-        dec_gdn_rec_seg(a, d_rows, 0, W + 5, W, s);
+        a.o = a.y;   // the sub-sm_90 form's raw output, in place
+        dec_gdn_rec_seg(a, d_rows, 0, W + 5, W, W + 5, s);
         rec(L.state, 0, 5, h1, g1, b1, y1);   // the 5-row segment alone (same state and inputs as rows 0..4)
         CK(cudaStreamSynchronize(s));
         d += cmp_f("seg wide h", h, hs, (size_t) W * C, ma) + cmp_f("seg wide y", y, ys, (size_t) W * ZV, ma);
@@ -824,7 +828,8 @@ void bench_seg(cudaStream_t s) {
                 a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt;
                 a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h; a.gate = g; a.beta = b; a.yq = yq; a.C = C;
                 a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
-                if (path == 3) { dec_gdn_rec_seg(a, d_rows, (size_t) l * SF, R, 1, s); return; }
+                a.o = y;   // the sub-sm_90 forms' raw output (a.y stays null, as on sm_90)
+                if (path == 3) { dec_gdn_rec_seg(a, d_rows, (size_t) l * SF, R, 1, R, s); return; }
                 for (int k = 0; k < R; ++k) {
                     DecRecArgs r = a;
                     r.state = st + ((size_t) k * NL + l) * SF; r.qkv += (size_t) k * C; r.x += (size_t) k * N;
@@ -864,11 +869,6 @@ void bench_seg(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if BASALT_CUDA_CC < 90
-    // dec_gdn_rec is one cluster of four blocks per value head, so this build has no kernel to check.
-    std::printf("dec_gdn_parity: skipped, dec_gdn_rec needs thread-block clusters (an sm_90+ build)\n");
-    return 77;
-#endif
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));

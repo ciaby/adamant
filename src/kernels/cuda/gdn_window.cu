@@ -378,29 +378,29 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
         }
     }
-    if constexpr (!SPLIT) {
-        if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
-            float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+    if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
+        float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
-            float* oh = a.state_out + (size_t) S * a.h_v * S;
-            const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
-                const int src = T + j;
-                float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
+        for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
+        float* oh = a.state_out + (size_t) S * a.h_v * S;
+        const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
+            const int src = T + j;
+            float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
 #pragma unroll
-                for (int t = 0; t < MAXT; ++t)
-                    if (src >= 3 && t == src - 3) v = x[t];
-                return v;
-            };
+            for (int t = 0; t < MAXT; ++t)
+                if (src >= 3 && t == src - 3) v = x[t];
+            return v;
+        };
 #pragma unroll
-            for (int j = 0; j < 3; ++j) {
-                if (rank == 0 && head < hm.nkl) {
-                    oh[cq * 3 + j] = last3(hq, xq, j);
-                    oh[ck * 3 + j] = last3(hk, xk, j);
-                }
-                if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
+        for (int j = 0; j < 3; ++j) {
+            if (rank == 0 && head < hm.nkl) {
+                oh[cq * 3 + j] = last3(hq, xq, j);
+                oh[ck * 3 + j] = last3(hk, xk, j);
             }
+            if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
         }
+    }
+    if constexpr (!SPLIT) {
 #if !DM_REC_NO_CLUSTERS
         // every rank's sums of squares, pushed into every rank's shared memory (every rank has started: the gates' barrier)
         // before one cluster barrier
@@ -499,6 +499,19 @@ __global__ void __launch_bounds__(S) rec_split_seg_kernel(const DecRecArgs a0, c
     rec_block<MAXT, NJ, true, false, true>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, ga, ga + (size_t) n_tok * a.h_v);
 }
 
+// dec_gdn_rec_seg's rows below sm_90 with the gates computed inside each block (dec_gdn_gates' sums; every rank
+// reads each row's activations), then dec_gdn_rec_norm closes the window
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_seg_internal_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
+                                                             const SegDst* dst, size_t off_c, size_t off_hv) {
+    const SegRow r = rows[blockIdx.y];
+    if (r.j != 0) return;
+    __shared__ RecSmem<NJ, rec_rows(MAXT), true, false> sm;
+    DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
+    a.single_in_place = false;   // the fused form leaves the state; single_in_place is dec_gdn_rec_seg_split's
+    rec_block<MAXT, NJ, true>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
+
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
 template<int NJ>
 __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_tok, float* gates) {
@@ -566,18 +579,21 @@ template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MA
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 #endif
 template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct SegInternalK { static constexpr auto f = rec_seg_internal_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 
-// The cluster kernels exist only for an sm_90+ target; a build below it runs the split forms (dec_gdn_gates, then
-// dec_gdn_rec_seg_split), whose kernels are built everywhere.
+// The cluster kernels exist only for an sm_90+ target; a build below it runs the same bits without them:
+// dec_gdn_rec as dec_gdn_rec_split + dec_gdn_rec_norm, dec_gdn_rec_seg with the gates computed inside each block
+// and then the norm.  a.o, the raw output's relay for the norm, is required below sm_90.
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
 #if BASALT_CUDA_CC < 90
-    if (n_tok < 1 || n_tok > kDecMaxT) {
+    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+        mapped_heads(a) < 1 || !a.o) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
-    basalt::log::error("basalt", "dec_gdn_rec: needs thread-block clusters (an sm_90+ build)");
-    std::exit(1);
+    dec_gdn_rec_split(a, n_tok, stream);
+    dec_gdn_rec_norm(a, n_tok, stream);
 #else
     if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
@@ -592,18 +608,24 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
 #endif
 }
 
-void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
-                     const SegDst* dst, size_t off_c, size_t off_hv) {
+void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                     void* stream, const SegDst* dst, size_t off_c, size_t off_hv) {
 #if BASALT_CUDA_CC < 90
-    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT) {
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows ||
+        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0 || !a.o) {
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
-    basalt::log::error("basalt", "dec_gdn_rec_seg: needs thread-block clusters (an sm_90+ build)");
-    std::exit(1);
+    const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
+    const cudaStream_t s = (cudaStream_t) stream;
+    by_width<SegInternalK>(a.n_embd, max_n,
+                           [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+    dec_gdn_rec_norm(a, n_tok, stream);
 #else
-    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
-        a.h_v % a.h_k != 0 || a.nk != 0) {
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows ||
+        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
