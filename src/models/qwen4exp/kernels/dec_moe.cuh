@@ -1624,7 +1624,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if BASALT_CUDA_CC >= 90  // the TMA kernel exists on this build
 template<int TG, int TD>
 int dm_vram_staged_blocks() {
     static int known[64] = {};
