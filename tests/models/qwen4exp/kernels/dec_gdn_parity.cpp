@@ -715,32 +715,43 @@ bool parity_wide(cudaStream_t s, bool timing) {
     }
     tree_split = false;
     CK(cudaFree(tree_parent));
-    parents.resize(StorageW);
-    parents[0] = -1;
-    for (int t = 1; t < StorageW; ++t) parents[t] = (t - 1) / 2;
-    tree_parent = upload(parents);
-    rec(L.state, 0, StorageW, h1, g1, b1, y1);
-    CK(cudaStreamSynchronize(s));
-    const auto full_y = down(y1, (size_t) StorageW * ZV);
-    const auto full_g = down(g1, (size_t) StorageW * HV), full_b = down(b1, (size_t) StorageW * HV);
-    double full_error = 0;
-    for (int t = 0; t < StorageW; ++t) {
-        std::vector<int> path;
-        for (int u = t; u >= 0; u = parents[u]) path.push_back(u);
-        std::reverse(path.begin(), path.end());
-        std::vector<float> pq, pz, pg, pb;
-        for (int u : path) {
-            pq.insert(pq.end(), qkv.begin() + (size_t) u * C, qkv.begin() + (size_t) (u + 1) * C);
-            pz.insert(pz.end(), z.begin() + (size_t) u * ZV, z.begin() + (size_t) (u + 1) * ZV);
-            pg.insert(pg.end(), full_g.begin() + (size_t) u * HV, full_g.begin() + (size_t) (u + 1) * HV);
-            pb.insert(pb.end(), full_b.begin() + (size_t) u * HV, full_b.begin() + (size_t) (u + 1) * HV);
-        }
-        const auto ref = cpu_seg(st0, pq, pz, cw, gam, pg, pb, (int) path.size());
-        full_error = std::max(full_error, max_err(full_y.data() + (size_t) t * ZV,
-                                               ref.y.data() + (path.size() - 1) * ZV, ZV));
+    tree_parent = nullptr;
+    int cc_major = 0;
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
     }
-    std::printf("tree 32 dense geometry CPU max relative error %.9g\n", full_error);
-    ok = ok && std::isfinite(full_error) && full_error < 1e-3;
+    if (cc_major >= 9) {   // a 32-row window is sm_90's wide-dense form; below it the kernels take 16 rows
+        parents.resize(StorageW);
+        parents[0] = -1;
+        for (int t = 1; t < StorageW; ++t) parents[t] = (t - 1) / 2;
+        tree_parent = upload(parents);
+        rec(L.state, 0, StorageW, h1, g1, b1, y1);
+        CK(cudaStreamSynchronize(s));
+        const auto full_y = down(y1, (size_t) StorageW * ZV);
+        const auto full_g = down(g1, (size_t) StorageW * HV), full_b = down(b1, (size_t) StorageW * HV);
+        double full_error = 0;
+        for (int t = 0; t < StorageW; ++t) {
+            std::vector<int> path;
+            for (int u = t; u >= 0; u = parents[u]) path.push_back(u);
+            std::reverse(path.begin(), path.end());
+            std::vector<float> pq, pz, pg, pb;
+            for (int u : path) {
+                pq.insert(pq.end(), qkv.begin() + (size_t) u * C, qkv.begin() + (size_t) (u + 1) * C);
+                pz.insert(pz.end(), z.begin() + (size_t) u * ZV, z.begin() + (size_t) (u + 1) * ZV);
+                pg.insert(pg.end(), full_g.begin() + (size_t) u * HV, full_g.begin() + (size_t) (u + 1) * HV);
+                pb.insert(pb.end(), full_b.begin() + (size_t) u * HV, full_b.begin() + (size_t) (u + 1) * HV);
+            }
+            const auto ref = cpu_seg(st0, pq, pz, cw, gam, pg, pb, (int) path.size());
+            full_error = std::max(full_error, max_err(full_y.data() + (size_t) t * ZV,
+                                                   ref.y.data() + (path.size() - 1) * ZV, ZV));
+        }
+        std::printf("tree 32 dense geometry CPU max relative error %.9g\n", full_error);
+        ok = ok && std::isfinite(full_error) && full_error < 1e-3;
+    } else {
+        std::printf("tree 32 dense geometry: skipped (a 32-row window needs compute capability 9.0+)\n");
+    }
     wa = L.wa; wb = L.wb; rec_x = d_x; embed_width = N;
     CK(cudaFree(d_wa)); CK(cudaFree(d_wb)); CK(cudaFree(d_wide_x));
     CK(cudaFree(tree_parent));

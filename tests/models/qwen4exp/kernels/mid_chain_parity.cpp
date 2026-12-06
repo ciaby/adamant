@@ -436,6 +436,16 @@ int main(int argc, char** argv) {
     K::hc_fused_init();
     K::mid_chain_init();
     if (!K::hc_fused_supported()) { std::printf("mid_chain_parity: no fused hc read on this device\n"); return 77; }
+    int cc_major = 0;
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+    }
+    if (cc_major < 9) {   // mid_chain's kernel and the state's tensor map are sm_90's; the engine runs the unfused kernels there
+        std::printf("mid_chain_parity: skipped (mid_chain needs compute capability 9.0+)\n");
+        return 77;
+    }
     std::mt19937 rng(17);
     std::normal_distribution<float> nd(0.f, 1.f);
     Bufs b{};
