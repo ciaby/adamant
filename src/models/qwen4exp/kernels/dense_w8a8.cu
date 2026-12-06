@@ -61,15 +61,28 @@ struct Plane {
     float* f = nullptr;   // float rows a producer may write beside
     int n_in = 0, ncols = 0;
 };
-Plane& scratch_of(const void* key) {
+
+// The tiled product (more tokens than the few-token form's) is sm_90's.  A card below it has no consumer for a
+// wide plane, so its producers leave the planes and the quantizations alone and its wide consumers stop here.
+bool wide_card() {
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev < 0 ? 0 : dev);
+    return major >= 9;
+}
+
+// The plane of a key, made on first use unless `make` is false: a consumer finds what a quantize left.
+// The first call may come inside a graph capture.
+Plane& scratch_of(const void* key, bool make = true) {
     static std::mutex mu;
     static std::map<std::pair<int, const void*>, Plane> all;
     int dev = 0;
     cudaGetDevice(&dev);
     std::lock_guard<std::mutex> lk(mu);
     Plane& pl = all[{dev, key}];
+    if (pl.p != nullptr || !make) return pl;
     uint8_t*& p = pl.p;
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
     cudaThreadExchangeStreamCaptureMode(&mode);
     const bool fail = (!p && cudaMalloc(&p, basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn)) != cudaSuccess) ||
                       (!pl.f && cudaMalloc(&pl.f, (size_t) kMaxTok * kMaxIn * sizeof(float)) != cudaSuccess);
@@ -96,7 +109,7 @@ bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const voi
 void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
                 int ncols, void* stream) {
     namespace i8 = basalt::prefill::i8;
-    Plane& pl = scratch_of(x_q8_1);
+    Plane& pl = scratch_of(x_q8_1, false);
     if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
         basalt::log::error("basalt", "dense_w8a8: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
@@ -114,9 +127,10 @@ void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1
     }
 }
 
-float* w8a8_rows(const void* key) { return scratch_of(key).f; }
+float* w8a8_rows(const void* key) { return wide_card() ? scratch_of(key).f : nullptr; }
 
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream) {
+    if (ncols > basalt::prefill::i8::kGemvMaxT && !wide_card()) return;   // below sm_90 no product reads a wide plane
     namespace i8 = basalt::prefill::i8;
     const auto s = (cudaStream_t) stream;
     Plane& pl = scratch_of(key);
@@ -131,7 +145,7 @@ std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return basalt::prefill
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
                     float* y, void* stream) {
     namespace i8 = basalt::prefill::i8;
-    Plane& pl = scratch_of(x_q8_1);
+    Plane& pl = scratch_of(x_q8_1, false);
     if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
         basalt::log::error("basalt", "w8a8_head_rows: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)",
                            n_in, ncols);
@@ -144,7 +158,11 @@ void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, 
 
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
     namespace i8 = basalt::prefill::i8;
-    Plane& pl = scratch_of(x_q8_1);
+    if (ncols > i8::kGemvMaxT && !wide_card()) {
+        basalt::log::error("basalt", "i8 gemm: the tiled product is sm_90's (%lld tokens)", (long long) ncols);
+        std::exit(1);
+    }
+    Plane& pl = scratch_of(x_q8_1, false);
     if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
         basalt::log::error("basalt", "w8a8_head: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
