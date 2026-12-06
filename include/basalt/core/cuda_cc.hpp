@@ -1,8 +1,9 @@
-// include/basalt/core/cuda_cc.hpp - the one compute capability this build's kernels are compiled for.
+// include/basalt/core/cuda_cc.hpp - the compute capability this build's kernels are compiled for.
 //
 // 12.0 is a discrete Blackwell card; 12.1 is the integrated Blackwell GPU of a system-on-chip. The
 // build sets BASALT_CUDA_CC (cmake/target_arch.cmake) from CMAKE_CUDA_ARCHITECTURES; every "is this card ours" check
-// reads these names, so no file spells the number.
+// reads these names, so no file spells the number. A mixed 86;89 build sets BASALT_CUDA_MIXED: its binaries carry
+// both Ada's and Ampere's code, and nothing below 9.0 tells the two cards apart in the source.
 #pragma once
 
 #include <string>
@@ -17,8 +18,15 @@ inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121
 inline constexpr int kCudaCCMajor = kCudaCC / 10;
 inline constexpr int kCudaCCMinor = kCudaCC % 10;
 
-/// Whether a card of compute capability major.minor runs this build's main kernels.
-inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
+/// Whether a card of compute capability major.minor runs this build's main kernels: the build's one capability, or,
+/// in a mixed 86;89 build, either of the two.
+inline constexpr bool cuda_cc_is_ours(int major, int minor) {
+#ifdef BASALT_CUDA_MIXED
+    return major == 8 && (minor == 6 || minor == 9);
+#else
+    return major == kCudaCCMajor && minor == kCudaCCMinor;
+#endif
+}
 
 /// "sm_120" / "sm_121", for messages.
 inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }

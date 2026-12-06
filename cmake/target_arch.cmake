@@ -1,9 +1,11 @@
-# cmake/target_arch.cmake - the two things a build is for: a CPU architecture and one GPU compute capability.
+# cmake/target_arch.cmake - the two things a build is for: a CPU architecture and the GPU compute capability
+# (8.6 and 8.9 may be named together; 12.0 stands alone).
 # Included right after project() by the root project and by the standalone tools/vision configuration.
 #
 #   BASALT_ARM64    ON when the target is Arm64: the CPU kernels are NEON. OFF on x86-64 (AVX2 / AVX-512).
 #   BASALT_CUDA_CC  89 (Ada) or 86 (Ampere); 120 only with BASALT_BLACKWELL=ON. It follows
-#                   CMAKE_CUDA_ARCHITECTURES, which defaults to 89.
+#                   CMAKE_CUDA_ARCHITECTURES, which defaults to 89; a mixed 86;89 build takes the Ada name,
+#                   since nothing below 9.0 tells the two apart in the code.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" MATCHES "^ARM64")
   set(BASALT_ARM64 ON)
 else()
@@ -17,21 +19,39 @@ if(_basalt_cuda_arch_default)
 endif()
 
 set(BASALT_CUDA_CC "")
+set(_basalt_arch_bases "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 89-real / 89a are still 89
-  if(NOT _base MATCHES "^(86|89|120)$" OR (NOT BASALT_BLACKWELL AND _base STREQUAL "120") OR
-     (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+  if(NOT _base MATCHES "^(86|89|120)$" OR (NOT BASALT_BLACKWELL AND _base STREQUAL "120"))
     message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': Adamant builds for compute capability 8.9 or 8.6 only (add -DBASALT_BLACKWELL=ON for a 12.0 build of the upstream models)")
   endif()
-  set(BASALT_CUDA_CC ${_base})
+  if(NOT _base IN_LIST _basalt_arch_bases)
+    list(APPEND _basalt_arch_bases "${_base}")
+  endif()
+  if(NOT BASALT_CUDA_CC)
+    set(BASALT_CUDA_CC ${_base})
+  elseif(NOT _base STREQUAL BASALT_CUDA_CC AND NOT "${BASALT_CUDA_CC}${_base}" MATCHES "^(8689|8986)$")
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': one build carries one compute capability; 8.6 and 8.9 may be named together, 12.0 stands alone")
+  endif()
 endforeach()
+# nothing below 9.0 tells 8.6 and 8.9 apart in the code, so a mixed build takes the Ada name
+if(NOT BASALT_CUDA_CC STREQUAL "120" AND "89" IN_LIST _basalt_arch_bases)
+  set(BASALT_CUDA_CC 89)
+endif()
 # the architecture of the targets that use the arch-specific instruction variants (Ada and Ampere have none)
 if(BASALT_CUDA_CC STREQUAL "120")
   set(BASALT_CUDA_ARCH_A "120a-real")
 else()
-  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
+  set(BASALT_CUDA_ARCH_A "")
+  foreach(_base IN LISTS _basalt_arch_bases)
+    list(APPEND BASALT_CUDA_ARCH_A "${_base}-real")
+  endforeach()
 endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+# a mixed build's binaries carry both cards' code, so a device check accepts either (include/basalt/core/cuda_cc.hpp)
+if("86" IN_LIST _basalt_arch_bases AND "89" IN_LIST _basalt_arch_bases)
+  add_compile_definitions(BASALT_CUDA_MIXED=1)
+endif()
 if(BASALT_ARM64)
   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)
   basalt_arm64_global_flags()
