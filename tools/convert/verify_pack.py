@@ -97,6 +97,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
+    # the source's next-n blocks the build dropped (qwen4exp packs): their tensors are nowhere in the pack, by design
+    dropped = set(conv.get("nextn_dropped", ()))
+
+    def layer_of(name):
+        m = re.match(r"blk\.(\d+)\.", name)
+        return int(m.group(1)) if m else None
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
     file_map = np.memmap(pack, dtype=np.uint8, mode="r")
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
@@ -176,7 +182,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    missing = [n for n in src.where if n not in where and layer_of(n) not in dropped]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 

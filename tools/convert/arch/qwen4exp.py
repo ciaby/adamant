@@ -42,6 +42,25 @@ class Qwen4Exp(Arch):
     # the PLE table comes from the `gguf` section, never the dense pool
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
+    # the engine's MTP drafter reads the checkpoint's own mtp.* module; llama.cpp's next-n block is a different module
+    mtp_from_gguf = False
+
+    def mtp_layers(self, kv):
+        """llama.cpp's converter stores the checkpoint's next-n (MTP) module as the last blocks when it has one. The
+        engine's MTP drafter reads the checkpoint's mtp.* tensors, which these are not, so the converter drops them
+        instead of packing them; the model's layers are the ones before them (pack_kv)."""
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        return list(range(n - k, n)) if 0 < k <= n else []
+
+    def pack_kv(self, kv, mtp_ids):
+        """block_count names the pack's layers: llama.cpp counts the next-n block among them, the engine's layers do not
+        include it."""
+        if not mtp_ids:
+            return kv
+        kv = dict(kv)
+        kv["qwen4exp.block_count"] = min(mtp_ids)
+        return kv
 
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)

@@ -777,16 +777,25 @@ def convert(a) -> None:
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
+        kv = arch.pack_kv(kv, mtp_ids)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
         mtp_gguf = None
         if mtp_ids:
-            # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
-            # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
-            # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
-            tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
+            if not arch.mtp_from_gguf:
+                # the source's next-n block is not the engine's MTP module: it leaves the pack, and the engine's layers
+                # are the ones before it (pack_kv named them)
+                print(f"note: the GGUF's next-n block ({', '.join(f'blk.{l}' for l in mtp_ids)}) is not the engine's MTP "
+                      f"drafter's; dropped, block_count is now {min(mtp_ids)}", flush=True)
+                tensors = [x for x in tensors if not in_mtp(x[0])]
+            else:
+                # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
+                # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
+                # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
+                tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
-            mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
+            if arch.mtp_from_gguf:
+                mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
@@ -931,7 +940,8 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
                                for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records,
+                                **({"nextn_dropped": mtp_ids} if mtp_ids and not arch.mtp_from_gguf else {})},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),

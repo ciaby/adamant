@@ -56,6 +56,14 @@ class Arch:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
         return []
 
+    # whether the engine reads the drafter's layers from the mtp/* sections the converter writes from the source's
+    # next-n block; False when the source's block is not the engine's MTP module and the converter drops it instead
+    mtp_from_gguf = True
+
+    def pack_kv(self, kv: dict, mtp_ids: list[int]) -> dict:
+        """The kv the engine reads as the pack's geometry, the drafter's layers (mtp_ids) out of the main ones."""
+        return kv
+
     def hf_meta(self, hf_dir) -> dict:
         """Meta keys read from the Hugging Face directory (--hf-dir): the license text and the config."""
         return {}

@@ -1,9 +1,12 @@
 """The GGUF -> pack path for the GGUFs llama.cpp's converter writes for Qwen4 (Qwen4-MoE and dense Qwen4 are both arch `qwen4exp`;
-a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section.
+a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section, and the source's
+next-n block leaves the pack (the engine's MTP reads the checkpoint's mtp.* module, not llama.cpp's next-n tensors).
 
     python3 -m unittest discover -s tools/convert -p 'test_convert_qwen4exp_gguf.py'
     BASALT_QWEN4_GGUF_DIR=<dir with moe/moe.gguf, nople/nople.gguf, dense/dense.gguf> ...   # also converts the real tiny GGUFs
     (those come from ~/poc/qwen4/mk_gguf.py: tiny transformers checkpoints through llama.cpp's convert_hf_to_gguf.py at 74e7f4465)"""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -17,8 +20,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arch as A  # noqa: E402
+import convert  # noqa: E402
 import model_sections as S  # noqa: E402
+import verify_pack  # noqa: E402
 from gguf_reader import TensorInfo  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
 KV = {"qwen4exp.ssm.state_size": 8, "qwen4exp.ssm.group_count": 2, "qwen4exp.ssm.time_step_rank": 4,
@@ -97,6 +103,105 @@ class TinyGgufTest(unittest.TestCase):
         self.assertLessEqual({"blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.3.ffn_down.weight"}, tensors)
         self.assertEqual(meta["gguf_kv"]["general.architecture"], "qwen4exp")
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
+
+
+class NextnTest(unittest.TestCase):
+    """llama.cpp's converter stores the checkpoint's next-n module as the last blocks; the engine's MTP drafter reads
+    the checkpoint's mtp.* tensors, so those blocks leave the pack and block_count names the model's layers."""
+
+    def arch(self):
+        return A.for_architecture("qwen4exp")
+
+    def test_the_last_blocks_are_the_drafter_s(self):
+        kv = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1}
+        self.assertEqual(self.arch().mtp_layers(kv), [40])
+        kv = {"qwen4exp.block_count": 6, "qwen4exp.nextn_predict_layers": 2}
+        self.assertEqual(self.arch().mtp_layers(kv), [4, 5])
+
+    def test_a_gguf_without_a_next_n_block_has_no_drafter_layers(self):
+        self.assertEqual(self.arch().mtp_layers({"qwen4exp.block_count": 40}), [])
+        self.assertEqual(self.arch().mtp_layers({"qwen4exp.block_count": 40, "qwen4exp.nextn_predict_layers": 0}), [])
+        self.assertEqual(self.arch().mtp_layers({}), [])   # the dense Qwen GGUFs name no qwen4exp keys
+
+    def test_block_count_names_the_pack_s_layers(self):
+        kv = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1}
+        ids = self.arch().mtp_layers(kv)
+        self.assertEqual(self.arch().pack_kv(kv, ids)["qwen4exp.block_count"], 40)
+        self.assertEqual(kv["qwen4exp.block_count"], 41)   # the source's kv is not touched
+        self.assertEqual(self.arch().pack_kv(kv, [])["qwen4exp.block_count"], 41)
+
+    def test_only_qwen4exp_drops_its_gguf_next_n(self):
+        self.assertFalse(self.arch().mtp_from_gguf)
+        self.assertTrue(A.Arch.mtp_from_gguf)              # hy4flash and glm5next pack theirs as mtp/* sections
+
+
+class NextnDropTest(unittest.TestCase):
+    """A Qwen4 GGUF whose converter stored the next-n module as the last block: the pack holds the model's layers only,
+    block_count names them, and --verify agrees the drafter's tensors are gone by design."""
+
+    TOKENS = ["a", "b", "c", "d", "e", "f"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.t = t
+        rng = np.random.default_rng(0)
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add("qwen4exp.block_count", 3, "u32")            # two model layers and the next-n block
+        g.add("qwen4exp.nextn_predict_layers", 1, "u32")
+        g.add("tokenizer.ggml.tokens", self.TOKENS)
+        g.add("tokenizer.chat_template", "{{ x }}")
+        router = rng.integers(-8, 9, size=(8, 4)).astype(np.float32)
+        attn = rng.standard_normal((3, 8)).astype(np.float32)
+        embd = rng.standard_normal((5, 8)).astype(np.float32)
+        ple = rng.standard_normal((2, 6)).astype(np.float32)
+        hc_down = rng.integers(-8, 9, size=(64, 2)).astype(np.float32) / 4   # GGUF order: ne0 (columns) first
+        hc_up = rng.integers(-8, 9, size=(32, 64)).astype(np.float32) / 8
+        g.add_f32("token_embd.weight", embd)
+        g.add_f32("per_layer_token_embd.weight", ple)
+        for l in range(3):
+            g.add_f32(f"blk.{l}.ffn_gate_inp.weight", router)
+            g.add_f32(f"blk.{l}.attn_q.weight", attn)
+            for role, shape in (("gate", (3, 2, 4)), ("up", (3, 2, 4)), ("down", (2, 3, 4))):
+                g.add_f32(f"blk.{l}.ffn_{role}_exps.weight", rng.standard_normal(shape).astype(np.float32))
+        g.add_f32("blk.1.hc_attn_down.weight", hc_down)
+        g.add_f32("output_hc_up.weight", hc_up)
+        g.add_f32("blk.2.nextn.eh_proj.weight", rng.standard_normal((4, 8)).astype(np.float32))
+        self.gguf = g.write(t / "m-00001-of-00001.gguf")
+        vocab = json.dumps({k: i for i, k in enumerate(self.TOKENS)})
+        self.tok = {"tokenizer.json": b"{}", "vocab.json": vocab.encode(), "merges.txt": b"a b\n",
+                    "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
+        self._orig = convert.export_tokenizer
+
+        def tokenizer_files(first, out_dir):
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            for k, v in self.tok.items():
+                (d / k).write_bytes(v)
+            return sorted(d.iterdir())
+        convert.export_tokenizer = tokenizer_files
+
+    def tearDown(self):
+        convert.export_tokenizer = self._orig
+        self.tmp.cleanup()
+
+    def test_the_next_n_block_leaves_the_pack(self):
+        args = type("A", (), dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
+                                  mtp_dense=None, draft_vocab=None, name="Tiny", compat_bf16=False, no_vision=True,
+                                  force=False, sections_from=None))()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            convert.convert(args)
+        self.assertIn("next-n block", out.getvalue())
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        self.assertEqual(meta["gguf_kv"]["qwen4exp.block_count"], 2)
+        self.assertEqual(meta["conversions"]["nextn_dropped"], [2])
+        self.assertFalse([n for n in m.names() if n.startswith("mtp/")])
+        index = {line.split()[0] for line in m.read("dense.index").decode().splitlines() if line and not line.startswith("#")}
+        self.assertFalse([n for n in index | set(meta["tensors"]) if n.startswith("blk.2.")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
 
 
 if __name__ == "__main__":
