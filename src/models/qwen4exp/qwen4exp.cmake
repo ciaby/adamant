@@ -62,14 +62,14 @@ add_library(model_qwen4exp_kernels STATIC
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant; Blackwell's, and
 # a pack whose rows are FP8 only is refused at load elsewhere - hc8.cpp)
 if(BASALT_BLACKWELL)
-add_library(model_qwen4exp_hc_nf STATIC src/models/qwen4exp/kernels/hc_nf.cu)
-set_target_properties(model_qwen4exp_hc_nf PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
-target_include_directories(model_qwen4exp_hc_nf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model_qwen4exp_hc_nf PUBLIC fp8_nf $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
+add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
+set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 endif()
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu prefill_i8)
 if(BASALT_BLACKWELL)
-target_link_libraries(model_qwen4exp_kernels PUBLIC model_qwen4exp_hc_nf)
+target_link_libraries(model_qwen4exp_kernels PUBLIC model_qwen4exp_hc_fp8_mix)
 endif()
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.

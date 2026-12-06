@@ -94,7 +94,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             fg.tokens = (int) T;
             basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
 #else
-            // The row-scaled E4M3 product is Blackwell's (fp8_nf builds there only), and below it the table holds
+            // The row-scaled E4M3 product is Blackwell's (fp8_tma builds there only), and below it the table holds
             // no FP8 rows (hc8 does not register them), so this branch does not run.
             err = "prefill: " + v.name(sd.c_str()) + " is FP8 rows, which this build does not read";
             return false;

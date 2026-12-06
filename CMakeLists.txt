@@ -2455,11 +2455,11 @@ if(BUILD_TESTING)
   set_tests_properties(bf16_chunk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # NInfer's row-scaled E4M3 W8A8 GEMM (the block-scaled FP8 mma needs the a-variant of the architecture); its device
-# templates are include/basalt/kernels/nf/*.cuh
-add_library(fp8_nf STATIC src/kernels/cuda/fp8_gemm.cu)
-set_target_properties(fp8_nf PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
-target_include_directories(fp8_nf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(fp8_nf PUBLIC ${_gpu_runtime_target})
+# templates are include/basalt/kernels/fp8_tma/*.cuh
+add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
+set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
