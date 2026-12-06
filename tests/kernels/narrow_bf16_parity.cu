@@ -1,8 +1,10 @@
 // tests/kernels/narrow_bf16_parity.cu - the FP8 E4M3 and FP4 E2M1 conversions to bf16x2 (basalt/kernels/narrow_bf16.cuh)
-// against the f16 route the header takes before CUDA 13.2 and against the host's values: every pair of E4M3 bytes, and
-// every E2M1 byte at every UE4M3 scale byte in each byte of the word, bit for bit, NaNs included (their bits against the
-// other route; the host only says NaN).  Built with CUDA 13.2 or later this checks the direct instruction against the
-// fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Exit 77 without a GPU.
+// against the other routes and the host's values: every pair of E4M3 bytes, and every E2M1 byte at every UE4M3 scale byte
+// in each byte of the word, bit for bit, NaNs included (their bits against the other routes; the host only says NaN).
+// The dispatcher picks a route per card: the direct cvt (CUDA 13.2+ and compute capability 12.0), the f16 route (8.9+),
+// the integer decode (earlier).  Each card compares the routes it can run -- 12.0+ checks the direct cvt against the f16
+// route and the integer decode, 8.9 the f16 route against the integer decode, earlier cards the integer decode against
+// the host.  E2M1's cvts exist on 12.0 alone, so its section runs there only.  Exit 77 without a GPU.
 #include "basalt/kernels/narrow_bf16.cuh"
 
 #include <cuda_fp8.h>
@@ -19,11 +21,14 @@ namespace {
 
 constexpr int kN = 1 << 16;
 
-// i: two E4M3 bytes
-__global__ void e4m3(unsigned* got, unsigned* alt) {
+// i: two E4M3 bytes; the dispatcher's route and the integer decode always, the f16 route on 8.9+
+__global__ void e4m3(unsigned* got, unsigned* scalar, unsigned* alt) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     got[i] = bk::e4m3x2_bf16x2(i);
+    scalar[i] = bk::e4m3x2_bf16x2_scalar(i);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     alt[i] = bk::e4m3x2_bf16x2_via_f16(i);
+#endif
 }
 
 // the word for i: byte k is the low byte of i plus 37 k, so every byte position sees all 256 values; the high byte of i
@@ -35,6 +40,7 @@ __host__ __device__ unsigned e2m1_word(unsigned i) {
 }
 
 __global__ void e2m1(unsigned* got, unsigned* alt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned s = i >> 8;
     const unsigned sc = bk::e4m3x2_bf16x2(s | (s << 8));
@@ -47,6 +53,7 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }
+#endif
 }
 
 float e4m3f(unsigned b) {
@@ -68,13 +75,14 @@ unsigned bf16_of(float v) {
 }
 
 int fails = 0;
-// one half: the two routes' bits equal, and the host's value (a NaN only as a NaN)
-void check(const char* what, unsigned in, int half, unsigned got, unsigned alt, float want) {
-    const unsigned g = (got >> (16 * half)) & 0xffffu, a = (alt >> (16 * half)) & 0xffffu;
-    const bool ok = g == a && (want != want ? bf16_nan(g) : g == bf16_of(want));
+// one half: every route's bits equal, and the host's value (a NaN only as a NaN)
+void check(const char* what, unsigned in, int half, unsigned got, unsigned scalar, unsigned alt, float want) {
+    const unsigned g = (got >> (16 * half)) & 0xffffu, s = (scalar >> (16 * half)) & 0xffffu,
+                   a = (alt >> (16 * half)) & 0xffffu;
+    const bool ok = g == s && g == a && (want != want ? bf16_nan(g) : g == bf16_of(want));
     if (!ok && fails++ < 8)
-        std::printf("FAIL %s input 0x%x half %d: direct 0x%04x, via f16 0x%04x, host 0x%04x\n", what, in, half, g, a,
-                    bf16_of(want));
+        std::printf("FAIL %s input 0x%x half %d: dispatcher 0x%04x, integer 0x%04x, f16 0x%04x, host 0x%04x\n", what, in,
+                    half, g, s, a, bf16_of(want));
 }
 
 }  // namespace
@@ -82,38 +90,58 @@ void check(const char* what, unsigned in, int half, unsigned got, unsigned alt, 
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
-    unsigned *got, *alt;
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess)
+        return 77;
+    const int cc = major * 10 + minor;
+    unsigned *got, *scalar, *alt;
     if (cudaMalloc(&got, 4 * kN * sizeof(unsigned)) != cudaSuccess ||
+        cudaMalloc(&scalar, 4 * kN * sizeof(unsigned)) != cudaSuccess ||
         cudaMalloc(&alt, 4 * kN * sizeof(unsigned)) != cudaSuccess)
         return 77;
-    std::vector<unsigned> g(4 * kN), a(4 * kN);
+    std::vector<unsigned> g(4 * kN), s(4 * kN), a(4 * kN);
 
-    e4m3<<<kN / 256, 256>>>(got, alt);
+    e4m3<<<kN / 256, 256>>>(got, scalar, alt);
     if (cudaMemcpy(g.data(), got, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaMemcpy(s.data(), scalar, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::printf("FAIL: e4m3 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    // below 8.9 the f16 route does not exist: the card never writes alt, and the comparison passes it the dispatcher's
+    const bool f16_route = cc >= 89;
+    if (f16_route && cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
         std::printf("FAIL: e4m3 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
     for (unsigned i = 0; i < kN; ++i)
-        for (int half = 0; half < 2; ++half) check("e4m3x2", i, half, g[i], a[i], e4m3f(i >> (8 * half)));
+        for (int half = 0; half < 2; ++half)
+            check("e4m3x2", i, half, g[i], s[i], f16_route ? a[i] : g[i], e4m3f(i >> (8 * half)));
     std::printf("e4m3x2: NaN 0x7f -> 0x%04x, 0xff -> 0x%04x\n", g[0x7f] & 0xffffu, g[0xff] & 0xffffu);
 
-    e2m1<<<kN / 256, 256>>>(got, alt);
-    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(a.data(), alt, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        std::printf("FAIL: e2m1 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return 1;
-    }
-    for (unsigned i = 0; i < kN; ++i) {
-        const float sc = e4m3f(i >> 8);
-        const unsigned w = e2m1_word(i);
-        for (int k = 0; k < 4; ++k)
-            for (int half = 0; half < 2; ++half)
-                check("e2m1x8 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(w >> (8 * k + 4 * half)) * sc);
+    if (cc >= 120) {
+        e2m1<<<kN / 256, 256>>>(got, alt);
+        if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(a.data(), alt, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::printf("FAIL: e2m1 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+        for (unsigned i = 0; i < kN; ++i) {
+            const float sc = e4m3f(i >> 8);
+            const unsigned w = e2m1_word(i);
+            for (int k = 0; k < 4; ++k)
+                for (int half = 0; half < 2; ++half)
+                    check("e2m1x8 scaled", i, half, g[4 * i + k], g[4 * i + k], a[4 * i + k],
+                          e2m1f(w >> (8 * k + 4 * half)) * sc);
+        }
+    } else {
+        std::printf("e2m1x8: skipped, the E2M1 cvts are compute capability 12.0's (this is %d.%d)\n", major, minor);
     }
 
-    std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
-                BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",
+    std::printf("%s (cc %d.%d, %s): %d failures\n", fails ? "FAIL" : "OK", major, minor,
+                BASALT_CVT_BF16X2_NARROW && cc >= 120 ? "the direct cvt against the f16 and integer routes"
+                : cc >= 89                            ? "the f16 route against the integer route"
+                                                      : "the integer route against the host",
                 fails);
     return fails ? 1 : 0;
 }
