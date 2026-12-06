@@ -1557,9 +1557,17 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         return;
     }
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
-    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
-        dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
-                      std::min(kMaxCols, ncols - c0), stream);
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols) {
+        const int tc = std::min(kMaxCols, ncols - c0);
+        // An int8-row tile whose shape dense_sk takes runs as dense_sk's here too: a row's bits then do not depend on
+        // the window's width, which the mma tiles' order does not promise on every card (the wide kernels are sm_90's).
+        if (type == kNativeI8Row && dense_sk_supported(n_in, tc, n_out, 0, w, nullptr, x)) {
+            dense_sk(w, y + (size_t) c0 * n_out, n_out, nullptr, nullptr, 0, (const uint8_t*) x + (size_t) c0 * xrow,
+                     n_in, tc, stream);
+            continue;
+        }
+        dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out, tc, stream);
+    }
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
