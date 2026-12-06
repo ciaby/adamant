@@ -100,7 +100,9 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     return d;
 #else
     // mul.bf16x2 needs compute capability 9.0.  A product of two bf16 values is exact in f32, so below it the
-    // halves multiply there and round to bf16x2 once, which gives the same product.
+    // halves multiply there and round to bf16x2 once, which gives the same product for every finite pair and
+    // every infinity.  A NaN pair -- only a corrupted plane's scales carry one here -- may keep a different
+    // NaN payload than the instruction's; both routes give a NaN.
     const float ah = __int_as_float((int) (a & 0xffff0000u));
     const float al = __int_as_float((int) (a << 16));
     const float bh = __int_as_float((int) (b & 0xffff0000u));
