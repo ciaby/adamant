@@ -13,7 +13,8 @@ Adamant 的 Ada 实现尚处于开发早期。Linux sm_89 Release 构建已在 C
 Ampere 卡；显式指定的其他能力的卡会终止启动。任何 kernel 都不使用 FP8 或 FP4 tensor 指令
 （NVFP4 走整数 MMQ），因此按设计没有任何 weight pack 或 KV 格式在 8.6 上被排除。
 
-Ampere 尚未经过验证。sm_86 构建可以编译；Ampere 硬件上仍未完成的有：
+Ampere 尚未经过验证。sm_86 与混合 `86;89` 构建可以编译（整棵树，警告视为错误）；
+Ampere 硬件上仍未完成的有：
 
 - 对照当前与 CPU 参考 kernel 的一致性测试。
 - 针对 BF16 参考的 decode 路径 PPL/KLD（`basalt-bench --quality`）。

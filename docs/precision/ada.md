@@ -15,7 +15,8 @@ configure error. `gpu "auto"` selects every visible Ada or Ampere card; an expli
 another capability stops the start. No kernel uses FP8 or FP4 tensor instructions (NVFP4 runs
 as integer MMQ), so no weight pack or KV format is excluded on 8.6 by design.
 
-Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hardware:
+Ampere is not yet validated. The sm_86 and mixed `86;89` builds compile (the whole tree,
+warnings as errors); still open on Ampere hardware:
 
 - Kernel parity tests against the current and CPU reference kernels.
 - Decode-path PPL/KLD against the BF16 reference (`basalt-bench --quality`).
