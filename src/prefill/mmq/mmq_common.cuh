@@ -25,8 +25,21 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != (BASALT_CUDA_CC * 10)
+// The architectures this build carries these kernels for: a single-arch build's one compute capability,
+// both cards' codes of a mixed 8.6+8.9 build, and under PEER_ADA the 12.0 main with the Ada peer's code
+// the mmq sources append.
+#if defined(__CUDA_ARCH__)
+#if defined(BASALT_CUDA_MIXED)
+#if __CUDA_ARCH__ != 860 && __CUDA_ARCH__ != 890
+#error "the MMQ kernels are built for this build's compute capabilities only"
+#endif
+#elif defined(BASALT_PEER_ADA)
+#if __CUDA_ARCH__ != 890 && __CUDA_ARCH__ != 1200
+#error "the MMQ kernels are built for this build's compute capabilities only"
+#endif
+#elif __CUDA_ARCH__ != (BASALT_CUDA_CC * 10)
 #error "the MMQ kernels are built for this build's one compute capability only"
+#endif
 #endif
 
 #define WARP_SIZE 32
