@@ -11,7 +11,7 @@ from serve.service import Service
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None,
-                     live=None):
+                     live=None, pin_session: bool = False):
     mid = live.id if live else "msg_" + uuid.uuid4().hex[:24]
 
     def start():
@@ -43,6 +43,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                           pin_session=pin_session,
                            stream_tools=bool(req.get("stream"))):
         if not started and (kind != "ping" or tokens_known(ids)):
             started = True
@@ -94,7 +95,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
+                {"stop": "end_turn", "length": "max_tokens"}.get(x["finish"], "end_turn")   # cancel, error, disconnect
             # the final counts (message_start could only say the whole prompt): what was read now stays for the
             # next request, a cache write; input_tokens keeps the last token, as 0 makes clients count the prompt twice
             reused = max(0, min(x.get("reused") or 0, len(ids) - 1))

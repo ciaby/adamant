@@ -9,9 +9,9 @@
   "version": 2,
   "engine": { "conversation-cache-disk-mib": 32768, "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
-    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "auto", "kv": "int8", "max-context": 262144, "parallel": 4,
-      "slot-full-context": true, "vision": "dynamic" },
-    { "alias": "Flash-Next-Q8", "model": "flash-next-q8.basalt", "gpu": "0,1", "kv": "fp16", "max-context": 65536 }
+    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "max-running": 4,
+      "vision": "dynamic" },
+    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic" }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
@@ -21,8 +21,8 @@
 - `engine`：对所有接受它的模型生效。条目自己的值优先。
 - `server`：整个服务器共享：`host`、`port`、`allowed-host`、`cors-origin`、`image-url-host`、`image-dir`、
   `image-remote-only`、`lazy`、`open`、`debug`、`request-lines`。
-- 条目接受引擎标志以及这些服务器选项：`gpu`、`vision`、`parallel`、`slot-full-context`、`idle-sleep`、
-  `idle-unload`、`min-free-vram-mib`、`fit-max-tokens`、`grammar`、推理相关设置和采样默认值。
+- 条目接受引擎标志以及这些服务器选项：`gpu`、`vision`、`max-running`、`kv-pool`、`idle-sleep`、
+  `idle-unload`、`min-free-vram-mib`、`fit-max-tokens`、`grammar`、`video-max-tokens`、推理相关设置和采样默认值。
 - `version` 是 `2`。旧形状的文件（没有 `models`）会被拒绝。
 - 命令行对每个模型都优先。
 
@@ -38,6 +38,13 @@
 
 `kv` 取模型自己的取值（`fp16`、`int8`、`q4_0`、`k8v4`）；其他取值会停止启动。两个相同的 alias，或两个条目共用同一个缓存
 目录，也会停止启动。
+
+仅凭设置就能判断的（格式错误的文件、缺失的模型文件、被占用的端口）最先检查，一有就立即退出。然后服务器开始监听，
+需要询问引擎的检查在后台进行，所有模型同时。在某个模型检查完之前，`/v1/models` 按配置列出它，状态为 `starting`；
+`/v1/status` 带一个 `startup` 对象（`state`、`total`、`checked`、`failed`），页面显示已检查的模型数。发给尚未检查完
+的模型的请求会等它，最多一分钟，然后得到带 `Retry-After` 的 503。检查失败的模型被排除在外：日志点名它，并以
+`failed` 加原因列出，发给它的请求得到带该原因的 503，其余模型照常服务。只有没有任何模型通过时，服务器才以状态 2
+退出。上表说明哪些检查会阻止一个模型。
 
 ## 请求与轮次
 

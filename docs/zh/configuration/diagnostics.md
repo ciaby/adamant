@@ -42,9 +42,15 @@
 | `--spec-oracle FILE` | CLI | pack 没有 drafter 时配合 `--spec N`：从预期的续写生成 draft。校验精确性测试。 |
 | `--prefill-until P` | CLI | 把前 P 个提示词位置按批处理；其余以 teacher-forced 方式运行。 |
 | `--spec-corrupt N` | CLI | 把每第 N 个 draft 换成错误的 token，用于测试拒绝。 |
-| `--diag-teacher` | CLI | 配合 `--spec-oracle`：teacher-force 文件里的 token 并统计不同的选择。 |
-| `--diag-tier-frozen` | CLI, serve | 固定放置：VRAM 层保持它持有的东西，不做搬运或提升。 |
-| `--diag-drafter-gpu DEV` | CLI, serve | drafter 运行在哪张卡上。 |
+| `--diag-batch-check` | CLI | 有 N 个会话（2 个或以上：`--max-running N`）和一个提示词时：每个会话的窗口单独运行，对比同样窗口按批运行，逐位一致（[批量解码](../../architecture/batching.md)）。 |
+| `--diag-gpu-check` | CLI | 配合 `--tokens-file`、`--max-new N` 和两块或更多卡：提示词和 N 个贪心步，每步的 logits 被记录（`--diag-gpu-trace FILE`）或与参考运行的对比（`--diag-gpu-ref FILE`，它喂入参考的选择，让每一步看到相同的上下文）：逐位步骤、贪心一致性、KLD（平均与最差步）、top-1（[多块 GPU](../../architecture/multi-gpu.md)）。 |
+| `--diag-gpu-cut L` | CLI, serve | 配合 `gpu-mode split`：第二张卡的第一层，取代份额决定的切点。所有模型一个标志。 |
+| `--diag-gpu-same` | serve | Flash-Next 配合 `gpu-mode split` 和 `--diag-gpu-cut L`：切分的两个阶段都在 GPU 0 上运行，作为切分的参考。 |
+| `--diag-main-card-bits` | CLI, serve | Flash-Next：其他卡的阶段用主卡的 cuBLAS 算法、按它的 SM 数规划，于是对等卡的提示词阶段和切分与主卡逐位一致（并配合 `--diag-gpu-same`）。正常运行的每张卡用自己的算法，没有代价，并保持 BF16 KLD 水平；这个标志花费一点 prefill 速度。 |
+| `--diag-fixed-experts` | CLI, serve | Flash-Next：一个提示词的专家全部在 GPU 上运行，窗口的校验器在 VRAM 里看不到专家，于是 CPU 池计算每个窗口行；同一批专家的两种放置（一种切分和它的 `--diag-gpu-same` 参考）随后计算相同的行。 |
+| `--diag-teacher` | CLI | DeepSeek 配合 `--spec-oracle`：teacher-force 文件里的 token 并统计不同的选择。 |
+| `--diag-tier-frozen` | CLI, serve | 专家层：不做总线取数、不做提升，于是加载后哪些专家在卡上运行不再改变。这是复现或二分一次运行的可复现性旋钮，不是装下更多或跑得更快的手段。所有模型一个标志。 |
+| `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek：drafter 运行在哪张卡上。 |
 | `--force-zero-doorbell` | serve | 在装不下每个专家的卡上做调度测试。输出按设计就是错的。 |
 
 ## 专家与 n-gram 表

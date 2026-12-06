@@ -11,7 +11,7 @@ Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelac
 | --- | --- | --- |
 | 操作系统 | x86-64，AVX2（有 AVX-512 时也会使用） | Windows 10 1903+ x64 |
 | 编译器、构建 | GCC 13+、CMake 3.24+ | MSVC 19.44（VS 2022）、CMake 3.24+、Ninja |
-| CUDA、Python | 13、3.10+ | 13、3.10+ |
+| CUDA、Python | 13、3.12+ | 13、3.12+ |
 | GPU | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） |
 
 ## 发布归档
@@ -23,7 +23,7 @@ Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelac
 - R580 分支或更新的 NVIDIA 驱动。归档用 CUDA 13.0.2 构建，其 Linux 最低版本是 580.95.05；NVIDIA 自 13.0 起不再给出
   Windows 最低版本，所以在 Windows 上请用较新的驱动。
 - 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。
-- Python 3.10+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/basalt serve` 在它存在时会使用它：
+- Python 3.12+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/basalt serve` 在它存在时会使用它：
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it

@@ -41,3 +41,7 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --
 ```
 
 `--mtp-dense FILE`（官方 NVFP4、UD-IQ1_M、UD-IQ2_XS 或 UD-IQ3_XXS pack 的 `mtp/dense` 字节）会换入一个调校过的 drafter 层；转换器把它记录在 `meta.mtp.dense` 中。输出约 122 GiB（8-bit 变体为 123 GiB）。基础词表必须是 NVIDIA 的。
+
+## Qwen4-35B-A3B pack
+
+Sections、调校过的专家与 int8 稠密副本：[Qwen4-35B-A3B pack](../model-file/qwen4-35b-a3b.md)。

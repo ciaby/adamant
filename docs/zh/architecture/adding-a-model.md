@@ -30,9 +30,28 @@
 
 随后路由只需要一条配置条目。服务器里没有任何地方点名某个模型。
 
-它在 [models.json](../../models/models.json) 中的条目声明它支持什么，名称取自其 adapter 的 `model_name` 返回值：
+它在 [models.json](../../models/models.json) 中的条目声明它支持什么，名称是它注册表条目的名字（见下）：
 `type`（`moe` 或 `dense`）、`maxContext`（训练长度）、`input`（`text`、`image`、`video`、`audio`）、`maxGpus`
 （任何 `gpu-mode` 最多使用的卡数）、`expertsInRam`、`pack`（Hugging Face URL，或 `null`）以及 `guide`。
+
+## 模型注册表
+
+`src/models/registry_table.cpp` 是每一个受支持模型的唯一列表，`src/program/model_registry.cpp` 拿 pack 与它比对
+并读出它的量化。pack 的显示名在任何地方都不被读取。表放在 `src/models/` 下，因为共享代码不得点名模型；它只是
+数据，不管构建有没有它都列出每一个模型，所以单模型的构建读别的模型的 pack 也一样。新模型需要：
+
+- 表中一行：社区各行所用的模型名、它的架构（`general.architecture`，以及转换后的 pack 保留源文件写法时的第二种
+  拼写）、它 `gguf_kv` 的键前缀，以及形状指纹（层数、宽度与路由专家数，没有则为 `0`），都取自 release，由它的
+  adapter 与 loader 核对。同一架构的两个模型以形状区分。不匹配任何一行的 pack 是 "Unknown"：什么都不猜。
+- 模型不接受 int8 时社区各行传入的 KV 格式，写在同一行（如果有）。
+- 量化什么都不写。它从 pack 的 tensor 格式读出：`experts.layout` 中路由专家 gate/up 类型里字节最多的那个，
+  否则是量化稠密类型里字节最多的那个。新 tensor 类型只有当它的 ggml 名字与格式的通常写法不同时才需要在
+  `format_label` 里有标签。
+- `tests/program/model_registry_test.cpp` 中的一条测试条目（形状，以及任何新量化规则的一个用例）。
+- `tools/check_benchmarks.py` 的 `MODELS` 里与 [models.json](../../models/models.json) 里的名字；两者任一与表
+  不同，`tools/test_model_registry.py` 与 `tools/test_model_metadata.py` 就会失败。
+
+用 `model_registry_test PACK` 核对一个真实的 pack，它打印读出的模型与量化。
 
 ## Fixture、标志与加载
 
@@ -54,7 +73,9 @@
 - 多 GPU：`ModelAdapter::gpu_modes()` 声明每种 `gpu-mode` 最多使用几张卡（0：不运行；共享代码会在加载前拒绝它，
   并列出模型支持的模式）。模式是一个 hook 类，加载后的模型从它派生，就像批处理一样：`model::PeerHooks`
   （peer 持有什么、它的空间、模型如何处理共享分配）和 `model::SplitHooks`（每层需要什么、每张卡有什么；共享驱动按份额切割）。
-  模型在其 `LoadRequest` 中接收 `GpuCards`，并写入启动行中每张卡的部分；它绝不为模式定价或选择切割。用 `--diag-gpu-check` 和
+  模型在其 `LoadRequest` 中接收 `GpuCards`，并写入启动行中每张卡的部分；它绝不为模式定价或选择切割。模型可以在
+  给它的模式内为第二张卡的提示词份额定价——共享的 `peer_take` 价格，不是一个标志；布局门决定哪些层根本合格。
+  专家散布在每一层的模型没有连续的 peer 块。用 `--diag-gpu-check` 和
   `tools/gpu_identity.py` 对单卡检查它（[多 GPU](../../architecture/multi-gpu.md)）。
 - 一次穿过权重时的多个槽位：从 `model::BatchSession` 派生 session，写它的 hook 并运行批处理检查，见
   [批处理解码](../../architecture/batching.md#adding-batching-to-a-model)；然后从 KV pool 支撑缓存，并从 `ModelAdapter::pool_slots`

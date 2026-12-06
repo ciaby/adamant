@@ -58,12 +58,16 @@ a BF16 table reads there too; a BF16 row widens to f32 exactly, so the gather is
 
 GPU experts run the same kernels on every tier, so an expert gives the same bits on either card. CPU experts quantize activations with
 ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
-which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks.
+which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks, or run both sides with
+`--reproducible`: it keeps the adaptive placement but takes its decisions from fixed costs, so greedy requests replayed one at a time
+place their experts the same way. It changes which path computes an expert, not the arithmetic of either path.
 
 ### Prefill
 
 Prefill is a different computation from decode: fp16 and BF16 GEMMs and int8 MMQ. The gate scores the decode path. NVFP4 prompt
-experts run integer MMQ at every chunk size ([Ada](ada.md)).
+experts run integer MMQ at every chunk size ([Ada](ada.md)). A solo request reads a part of up to `--short-read` tokens (64)
+through decode windows; a batch slot reads every part batched, so a short prompt rounds differently solo and in a slot (about
+1e-3 relative in the GDN state). Decode rows themselves have the same bits solo and batched ([greedy identity](quality.md#greedy-identity)).
 
 | Path | Format | Rounding |
 |---|---|---|

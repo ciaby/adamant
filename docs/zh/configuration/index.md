@@ -82,20 +82,22 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
-| `gpu` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"0"`、`"0,1"`、`"auto"` | 仅 GPU 0 | 按 `nvidia-smi` 编号的卡。第一张是主卡。`auto` 取每一块 Ada（sm_89）或 Ampere（sm_86）卡，并把最快的一张作为主卡。[GPU](gpus.md) |
+| `gpu` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"0"`、`"0,1"`、`"auto"`、`"all"` | 仅 GPU 0 | 按 `nvidia-smi` 编号的卡。第一张是主卡；`auto` 取每一块可见的 Ada（sm_89）或 Ampere（sm_86）卡并把带宽最高的一张作为主卡，`all` 按顺序取每一块可见的卡。未设置且可见多张卡时：启动时一条警告。[GPU](gpus.md) |
+| `gpu-mode` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"peer"`、`"split"`、`"tensor"`、`"pool"`（仅服务器） | 无 | 几张卡一起做什么。`gpu` 列出两张或更多卡时必需；只列一张时是错误。[GPU](gpus.md#多张卡一起做什么) |
+| `gpu-share` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"3,1"` | 按模式 | 相对份额，每张卡一个正数，按 `gpu` 的顺序。[GPU](gpus.md) |
 | `peer-reserve-mib` | engine | MiB | 600 | 第二张卡在其专家和提示词缓冲之外保留的空闲 VRAM。启动信息提示对等卡缓冲放不下时调高它。[GPU](gpus.md#两张-16-gb-卡) |
 
 ## 上下文与 KV 缓存
 
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
-| `max-context` | engine | token | 8192 | 最长上下文。由 `parallel` 个槽位共享。KV 缓存随它增长。 |
-| `kv` | engine | `fp16`、`int8`、`q4_0`、`k8v4` | `fp16` | 仅 Flash-Next。KV 存储。`int8` 让 VRAM 减半。`q4_0` 是旋转后的 4-bit；`k8v4` 让 K 用 int8、V 用 4-bit（每个 cell 816 字节，`int8` 是 1,056）。不与 `kv-resident` 同用。其他取值会被拒绝。 |
-| `kv-resident` | engine | cell（至少 20,480）或 `0` | 0 | 仅 Flash-Next。在 VRAM 中保留 N 个 cell 的 KV，其余放在 pinned RAM。配合 `parallel` 且 `kv` 为 `int8` 时，每个槽位都这样流送自己的 K/V。 |
-| `rope-scaling` | engine | `none`、`linear`、`yarn` | 模型的，否则 `none` | 仅 Flash-Next。超出训练长度扩展上下文。运行期间固定。 |
-| `rope-scale` | engine | 数字 | 模型的，否则 1 | 仅 Flash-Next。`linear` 与 `yarn` 的倍数。 |
-| `rope-freq-base`、`rope-freq-scale` | engine | 数字 | 0（用模型自己的） | 仅 Flash-Next。原始 RoPE 值。除非了解含义，保持 0。 |
-| `yarn-orig-ctx`、`yarn-ext-factor`、`yarn-attn-factor`、`yarn-beta-fast`、`yarn-beta-slow` | engine | 数字 | 0（262144）、auto、1、32、1 | 仅 Flash-Next。与 llama.cpp 相同的 YaRN 参数。 |
+| `max-context` | engine | token | 8192 | 最长上下文。每个槽位都达到它。KV 缓存随它增长。 |
+| `kv` | engine | Flash-Next：`fp16`、`int8`、`q4_0`、`k8v4`、`k8v5`（实验性）；DeepSeek：`fp8`、`fp16`；Qwen3.8-27B：`fp16`、`int8`、`nvfp4`、`k8v5`（实验性）；Qwen3.6-35B-A3B：`fp16`、`int8`、`nvfp4`、`k8v5`（实验性）；Hy4-flash：`fp16`、`fp8`；Inkling 2 Mini：`fp16`、`fp8`、`int8`、`nvfp4`；ERNIE-5.5-Flash：`fp8`、`fp16` | Flash-Next `fp16`、DeepSeek `fp8`、Qwen3.8-27B `fp16`、Hy4-flash `fp16`、Inkling 2 Mini `fp16`、ERNIE-5.5-Flash `fp8` | KV 存储。Qwen3.8-27B：单卡上 `int8` 每个位置约占 `fp16` 内存的一半，`nvfp4` 约四分之一，且不与 `kv-resident` 同用（[指南](../../models/qwen38-27b.md#memory)）。Flash-Next：`int8` 让 VRAM 减半；`q4_0` 是旋转后的 4-bit；`k8v4` 让 K 用 int8、V 用 4-bit（每个 cell 816 字节，`int8` 是 1,056）；`k8v5` 旋转两侧并把 K 打包为 Q8_0、V 打包为 Q5_1（Flash-Next 每个 cell 928 字节，为 fp16 的 45.3%；Qwen3.8-27B 每个位置 29 KiB，`int8` 是 33；Qwen3.6-35B-A3B 9.1 KiB，对 10.3）；这三者都不与 `kv-resident` 同用，且 `k8v5` 把每个 cell 都留在一张卡上。DeepSeek：`fp8` 按模型的参考方式舍入（FP8 窗口行、FP4 压缩行和索引键，每个位置 920 字节）；`fp16` 保留未舍入的值（每个位置 3,200 字节）。Inkling 2 Mini：`fp8` 让全注意力缓存减半（E4M3，单位缩放），`int8` 存带符号 8-bit 码、每 64 通道一个 fp16 缩放（每个位置 18 KiB），`nvfp4` 在 8 个全注意力 visit 上存 E2M1 码、每 16 通道一个 E4M3 缩放（每个位置 10 KiB；固定的滑窗环保持 FP8；[指南](../../models/inkling2.md#memory)）。ERNIE-5.5-Flash：`fp8` 存压缩的 HCA 行（128:1）、FP8 MLA-DSA 潜行和 MXFP4 索引键（每个位置约 4.5 KB，`fp16` 约 8.7 KB；[指南](../../models/ernie55.md#memory)）。模型拒绝其他模型的取值。 |
+| `kv-resident` | engine | cell（Flash-Next：至少 20,480）或 `0` | 0 | Flash-Next 和 Qwen3.8-27B。在 VRAM 中保留 N 个 cell 的 KV，其余放在 pinned RAM。Flash-Next：每个槽位都这样流送自己的 K/V。Qwen3.8-27B：每个注意力层把前 N 个位置留在卡上，每个解码 token 都经总线读取其余部分，于是解码随每个 token 变慢（[指南](../../models/qwen38-27b.md#memory)）；输出不变。 |
+| `rope-scaling` | engine | `none`、`linear`、`yarn` | 模型的，否则 `none` | Flash-Next 和 Qwen3.8-27B。超出训练长度扩展上下文（Qwen3.8-27B：`--max-context` 最高到 262,144 x `rope-scale`）。运行期间固定，且它改变每个位置的旋转，短提示也不例外（[精度](../../precision/qwen38-27b.md#context-past-262144)）。 |
+| `rope-scale` | engine | 数字 | 模型的，否则 1 | Flash-Next 和 Qwen3.8-27B。`linear` 与 `yarn` 的倍数。 |
+| `rope-freq-base`、`rope-freq-scale` | engine | 数字 | 0（用模型自己的） | Flash-Next 和 Qwen3.8-27B。原始 RoPE 值。除非了解含义，保持 0。 |
+| `yarn-orig-ctx`、`yarn-ext-factor`、`yarn-attn-factor`、`yarn-beta-fast`、`yarn-beta-slow` | engine | 数字 | 0（模型的 262144）、auto、1、32、1 | Flash-Next 和 Qwen3.8-27B。与 llama.cpp 相同的 YaRN 参数。 |
 
 ## 专家缓存与内存
 

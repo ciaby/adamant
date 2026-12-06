@@ -2,17 +2,19 @@
 
 [English](../../configuration/gpus.md)
 
-一个设置决定用哪些卡：`gpu`。它在服务器里（配置文件 `server` 段的 `"gpu"`，或 `--gpu`）、在 `basalt` 本身、在 `basalt-bench` 和 `basalt-probe` 中含义相同。
+一个设置决定用哪些卡：`gpu`。它在服务器里（模型条目的 `"gpu"`、`"gpu-mode"` 和 `"gpu-share"`，或 `--gpu`、`--gpu-mode`、
+`--gpu-share`）、在 `basalt` 本身、在 `basalt-bench` 和 `basalt-probe` 中含义相同。服务器还支持 `gpu-mode pool`。
 
-| 取值 | 使用的卡 | 主卡 |
+| 设置 | 取值 | 默认 |
 | --- | --- | --- |
-| 未设置 | 仅 GPU 0；启动时一条警告指出其他可见的卡 | GPU 0 |
-| `"0,1"`、`"1,0"` 等 | 正好是这些卡，按此顺序 | 列出的第一张 |
-| `"auto"` | 每一块可见的 Ada（sm_89）或 Ampere（sm_86）卡；其他卡被跳过并用一行指出 | 内存带宽最高的那张，然后 VRAM 最多的那张 |
+| `gpu` | 一个编号（`0`）、一个列表（`0,1`、`1,0,2`）、`auto` 或 `all` | 仅 GPU 0；`gpu` 未设置时，启动时一条警告指出其他可见的卡 |
+| `gpu-mode` | `peer`、`split`、`tensor`、`pool`（仅服务器） | 无；`gpu` 列出两张或更多卡时必需，只列一张时是错误 |
+| `gpu-share` | 每张卡一个正数，按 `gpu` 的顺序（`3,1`） | 按模式（[份额](#shares)）；只列一张卡时是错误 |
 
 卡的编号与 `nvidia-smi` 一致。设置 `CUDA_VISIBLE_DEVICES` 时，编号在它的列表内计数（`CUDA_VISIBLE_DEVICES=1,0` 使 `gpu 0`
 成为 `nvidia-smi` 称为 1 的那张卡），它的编号也按 `nvidia-smi` 读。编号超出可见卡、同一张卡列了两次、或者某张卡既不是 Ada
-（sm_89）也不是 Ampere（sm_86），都会以错误停止启动。
+（sm_89）也不是 Ampere（sm_86），都会以错误停止启动。`auto` 使用每一块可见的 Ada 或 Ampere 卡，其他卡被跳过并用一行指出，
+并把内存带宽最高（然后 VRAM 最多）的那张作为主卡；`all` 按顺序使用每一块可见的卡，GPU 0 在前。
 
 主卡持有稠密权重、KV 缓存、drafter 和它自己的专家缓存。引擎决定其他卡做什么，并在启动时打印一行，例如
 `gpus: RTX 5090 (nvidia-smi 0) main, RTX 5060 Ti (nvidia-smi 1) expert tier`：

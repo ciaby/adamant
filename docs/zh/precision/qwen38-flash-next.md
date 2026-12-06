@@ -50,7 +50,9 @@ GPU 专家在每个层级上运行同样的 kernel，所以同一个专家在任
 ### Prefill
 
 prefill 与 decode 是不同的计算：fp16 与 BF16 GEMM，以及 int8 MMQ。门槛给 decode 路径打分。NVFP4 prompt 专家在任何
-chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
+chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--short-read` 个 token（64）的一部分经 decode 窗口读取；
+批处理槽位把每一部分都按批读取，所以短提示词在单独和槽位里舍入不同（GDN 状态里约 1e-3 的相对差）。decode 行本身
+在单独和按批时是同样的位（[贪心一致性](quality.md#贪心一致性)）。
 
 | 路径 | 格式 | 舍入 |
 |---|---|---|

@@ -6,12 +6,14 @@
 // Runs only on the one compute capability the kernels are built for (basalt/cuda_target.hpp), random GGUF blocks (fp16
 // scales rewritten as normal values) and normal activations, one q8_1 quantization shared by both paths, at the
 // model's projection shapes.  Checks, per case:
-//   - every column of a T-column dense_tc call is bitwise equal to the same column of the 8-column call (T = 1..8);
+//   - every column of a T-column dense_tc call is bitwise equal to the same column of the widest call (T = 1..40:
+//     more columns than one mma takes, so the wide launches' column groups), and the widest call's columns to the
+//     one-column calls (the batch identity);
 //   - against native_mmvq's single-column outputs (the current numerics): max |diff|, max |diff| / max |ref| and the
 //     RMS of the diff over the RMS of ref; it fails above 1e-3 RMS or on any non-finite value;
 //   - against the plain CPU reference of the operation, every format: the row dequantized by the project's validated
 //     scalar dequantizers (artifact/dequant.hpp, ggml's own conversion for IQ3_S), then the dot products with the q8_1
-//     columns accumulated in double; max |diff|, max |diff| / max |ref| and the RMS, over the 8-column call and over
+//     columns accumulated in double; max |diff|, max |diff| / max |ref| and the RMS, over the widest call and over
 //     every T's columns;
 //   - the output is neither the untouched buffer nor all zeros, so a kernel that wrote nothing cannot pass;
 //   - once per format, the two reference dequantizers agree on a random row (ref cross-check lines).
@@ -82,6 +84,12 @@ const Case CASES[] = {
     {"tail Q8_0", 8, 1024, 1000, 34, {0, -1}},
     {"tail2 Q8_0", 8, 1536, 999, 34, {0, -1}},
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
+    // the int8-row form (codes, then a float scale a row): Qwen4-35B-A3B's attention q, k/v and output, GDN qkv / z
+    {"q I8ROW", 1001, 2048, 8192, 32, {-1, -1}},
+    {"kv I8ROW", 1001, 2048, 512, 32, {-1, -1}},
+    {"out I8ROW", 1001, 4096, 2048, 32, {-1, -1}},
+    {"qkv I8ROW", 1001, 2048, 8192, 32, {-1, -1}},
+    {"z I8ROW", 1001, 2048, 4096, 32, {-1, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -99,6 +107,14 @@ std::vector<uint8_t> make_weights(const Case& c, std::mt19937& rng) {
     const std::size_t wbytes = basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
     std::vector<uint8_t> w(wbytes);
     for (auto& b : w) b = (uint8_t) (rng() & 0xff);
+    if (c.type == 1001) {   // the row scales: normal floats
+        std::normal_distribution<float> sd(0.01f, 0.002f);
+        for (int r = 0; r < c.n_out; ++r) {
+            const float v = sd(rng);
+            std::memcpy(&w[(std::size_t) c.n_out * c.n_in + (std::size_t) r * 4], &v, 4);
+        }
+        return w;
+    }
     const std::size_t nb = wbytes / (std::size_t) c.block_bytes;
     for (std::size_t k = 0; k < nb; ++k)
         for (int at : c.scale_at)
@@ -155,6 +171,12 @@ void artifact_row(int type, const uint8_t* row, int n_in, float* out) {
     case 23:
         for (int b = 0; b < n_in / 256; ++b) basalt::dequantize_iq4_xs(row + (std::size_t) b * 136, out + 256 * b);
         break;
+    case 1001: {   // the int8-row form: n_in codes, then the row's one FP32 scale
+        float sc = 0.0f;
+        std::memcpy(&sc, row + (std::size_t) n_in, 4);
+        for (int i = 0; i < n_in; ++i) out[i] = (float) (int8_t) row[i] * sc;
+        break;
+    }
     default:
         break;
     }
@@ -192,6 +214,11 @@ bool ref_cross_check(const Case& c, std::mt19937& rng) {
                     c.name, c.n_in);
         return true;
     }
+    if (c.type == 1001) {   // ggml has no int8-row type: the codes' own scale is the only reference
+        std::printf("ref cross-check %-10s %5d values: the project's dequantizer only (ggml has no type 1001)\n",
+                    c.name, c.n_in);
+        return true;
+    }
     const std::vector<uint8_t> row = make_row(c, rng);
     std::vector<float> a((std::size_t) c.n_in), b((std::size_t) c.n_in);
     artifact_row(c.type, row.data(), c.n_in, a.data());
@@ -223,7 +250,16 @@ std::vector<double> cpu_ref(const Case& c, const std::vector<uint8_t>& w, const 
     std::vector<double> y((std::size_t) cols * c.n_out), row((std::size_t) c.n_in);
     std::vector<float> rowf((std::size_t) c.n_in);
     for (int r = 0; r < c.n_out; ++r) {
-        const uint8_t* rp = &w[(std::size_t) r * row_bytes];
+        std::vector<uint8_t> i8row;
+        const uint8_t* rp;
+        if (c.type == 1001) {   // the int8-row form is planar: every row's codes, then every row's scale
+            i8row.resize((std::size_t) c.n_in + 4);
+            std::memcpy(i8row.data(), &w[(std::size_t) r * c.n_in], (std::size_t) c.n_in);
+            std::memcpy(i8row.data() + c.n_in, &w[(std::size_t) c.n_out * c.n_in + (std::size_t) r * 4], 4);
+            rp = i8row.data();
+        } else {
+            rp = &w[(std::size_t) r * row_bytes];
+        }
         if (c.type == 21) ggml_row(c.type, rp, c.n_in, rowf.data());
         else artifact_row(c.type, rp, c.n_in, rowf.data());
         for (int i = 0; i < c.n_in; ++i) row[(std::size_t) i] = (double) rowf[(std::size_t) i];
@@ -242,7 +278,7 @@ std::vector<double> cpu_ref(const Case& c, const std::vector<uint8_t>& w, const 
 }
 
 bool parity(const Case& c, cudaStream_t s) {
-    constexpr int TM = 8;
+    constexpr int TM = 40;
     std::mt19937 rng(777u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     const std::vector<uint8_t> w = make_weights(c, rng);
     std::vector<float> x((std::size_t) TM * c.n_in);
@@ -272,12 +308,20 @@ bool parity(const Case& c, cudaStream_t s) {
     cudaMemsetAsync(yt, 0xff, ybytes * (TM + 1), s);
     for (int T = 1; T <= TM; ++T)
         basalt::kernels::dense_tc(c.type, dw, xq, yt + (std::size_t) T * TM * c.n_out, c.n_in, c.n_out, T, s);
+    // each column alone (into the unused row 0 of yt, a column at a time)
+    std::vector<float> one((std::size_t) TM * c.n_out);
+    for (int j = 0; j < TM; ++j) {
+        basalt::kernels::dense_tc(c.type, dw, (const uint8_t*) xq + j * qcol, yt, c.n_in, c.n_out, 1, s);
+        cudaMemcpyAsync(one.data() + (std::size_t) j * c.n_out, yt, (std::size_t) c.n_out * 4, cudaMemcpyDeviceToHost, s);
+    }
     if (!ck(cudaStreamSynchronize(s), "run")) return false;
     std::vector<float> ref((std::size_t) TM * c.n_out), got((std::size_t) (TM + 1) * TM * c.n_out);
     cudaMemcpy(ref.data(), yref, ybytes, cudaMemcpyDeviceToHost);
     cudaMemcpy(got.data(), yt, got.size() * 4, cudaMemcpyDeviceToHost);
-    long long bits = 0, nonfinite_t = 0;
+    long long bits = 0, nonfinite_t = 0, alone = 0;
     const float* g8 = got.data() + (std::size_t) TM * TM * c.n_out;
+    for (std::size_t i = 0; i < one.size(); ++i) alone += std::memcmp(&one[i], &g8[i], 4) != 0;
+    bits += alone;
     for (int T = 1; T <= TM; ++T)
         for (int j = 0; j < T; ++j)
             for (int r = 0; r < c.n_out; ++r) {
@@ -331,7 +375,7 @@ bool parity(const Case& c, cudaStream_t s) {
 // dense_tc_pair of a qkv and a z case: each output's T columns bitwise equal to the 8-column call, and its error
 // against native_mmvq
 bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
-    constexpr int TM = 8;
+    constexpr int TM = 40;
     std::mt19937 rng(4242u + (unsigned) a.type * 7u + (unsigned) b.type);
     const std::vector<uint8_t> wa = make_weights(a, rng), wb = make_weights(b, rng);
     std::vector<float> x((std::size_t) TM * a.n_in);
@@ -461,26 +505,33 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
         float *dx = nullptr, *y = nullptr;
         cudaMalloc(&dw, wb * NL);
         for (int l = 0; l < (warm ? 1 : NL); ++l) cudaMemcpy(dw + wb * l, w.data(), wb, cudaMemcpyHostToDevice);
-        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(c->n_in, 8));
-        cudaMalloc(&dx, (std::size_t) 8 * c->n_in * 4);
-        cudaMalloc(&y, (std::size_t) 8 * c->n_out * 4);
-        std::vector<float> x((std::size_t) 8 * c->n_in);
+        constexpr int TB = 224;   // the widest window timed
+        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(c->n_in, TB));
+        cudaMalloc(&dx, (std::size_t) TB * c->n_in * 4);
+        cudaMalloc(&y, (std::size_t) TB * c->n_out * 4);
+        std::vector<float> x((std::size_t) TB * c->n_in);
         std::normal_distribution<float> nd(0.f, 1.f);
         for (auto& v : x) v = nd(rng);
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
-        basalt::kernels::native_quantize_q8_1(dx, xq, c->n_in, 8, s);
+        basalt::kernels::native_quantize_q8_1(dx, xq, c->n_in, TB, s);
         std::printf("%-12s %5d x %5d  %.1f MB  floor %.2f us at 1.79 TB/s\n", c->name, c->n_in, c->n_out, wb / 1e6,
                     wb / 1.79e6);
-        std::printf("   T   native us   GB/s   dtc us   GB/s   speedup\n");
-        for (int T = 1; T <= 8; ++T) {
+        std::printf("   T   native us   GB/s   dtc us   GB/s   speedup   dtc as 8-column launches us\n");
+        const std::size_t qcol = basalt::kernels::native_q8_1_bytes(c->n_in, 1);
+        for (const int T : {1, 2, 4, 8, 16, 32, 64, 128, TB}) {
             const double tn = time_graph([&](int l) {
                 basalt::kernels::native_mmvq(c->type, dw + wb * (warm ? 0 : l), xq, y, c->n_in, c->n_out, T, s);
             }, NL, s);
             const double td = time_graph([&](int l) {
                 basalt::kernels::dense_tc(c->type, dw + wb * (warm ? 0 : l), xq, y, c->n_in, c->n_out, T, s);
             }, NL, s);
-            std::printf("  %2d  %8.2f %7.0f %8.2f %7.0f   %.2fx\n", T, tn, wb / tn / 1e3, td, wb / td / 1e3, tn / td);
+            const double t8 = time_graph([&](int l) {
+                for (int c0 = 0; c0 < T; c0 += 8)
+                    basalt::kernels::dense_tc(c->type, dw + wb * (warm ? 0 : l), (const uint8_t*) xq + c0 * qcol,
+                                              y + (std::size_t) c0 * c->n_out, c->n_in, c->n_out, std::min(8, T - c0), s);
+            }, NL, s);
+            std::printf("  %3d  %8.2f %7.0f %8.2f %7.0f   %.2fx   %8.2f\n", T, tn, wb / tn / 1e3, td, wb / td / 1e3, tn / td, t8);
         }
         cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(y);
     }
@@ -538,6 +589,60 @@ void bench_pair(cudaStream_t s, bool warm) {
 
 }  // namespace
 
+// The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) against the unfused
+// native_swiglu_quantize_q8_1 + native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column
+// has the same bits at every window width.
+bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
+    constexpr int TM = 32;
+    std::mt19937 rng(99u + (unsigned) n_ff);
+    std::vector<uint8_t> w(basalt::kernels::native_mmvq_weight_bytes(1001, n_ff, n_embd));
+    for (auto& b : w) b = (uint8_t) (rng() & 0xff);
+    std::normal_distribution<float> sd(0.01f, 0.002f), nd(0.f, 2.f);
+    for (int r = 0; r < n_embd; ++r) {
+        const float v = sd(rng);
+        std::memcpy(&w[(std::size_t) n_embd * n_ff + (std::size_t) r * 4], &v, 4);
+    }
+    std::vector<float> gate((std::size_t) TM * n_ff), up(gate.size());
+    for (auto& v : gate) v = nd(rng);
+    for (auto& v : up) v = nd(rng);
+    uint8_t* dw = nullptr;
+    uint8_t* xq = nullptr;
+    float *dg = nullptr, *du = nullptr, *y = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(n_ff, TM));
+    cudaMalloc(&dg, gate.size() * 4);
+    cudaMalloc(&du, up.size() * 4);
+    cudaMalloc(&y, (std::size_t) TM * n_embd * 4);
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice);
+    std::vector<float> ref((std::size_t) TM * n_embd), got((std::size_t) 3 * n_embd);
+    long long diff = 0;
+    for (const int T : {32, 1, 3, 4, 8}) {   // the unfused window, the widest first
+        basalt::kernels::native_swiglu_quantize_q8_1(dg, du, xq, n_ff, T, s);
+        basalt::kernels::native_mmvq(1001, dw, xq, y, n_ff, n_embd, T, s);
+        cudaStreamSynchronize(s);
+        std::vector<float> win((std::size_t) T * n_embd);
+        cudaMemcpy(win.data(), y, win.size() * 4, cudaMemcpyDeviceToHost);
+        if (T == 32) ref = win;
+        else
+            for (int j = 0; j < T; ++j)
+                diff += std::memcmp(&win[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
+    }
+    // the fused launch's columns against the same rows of the widest window
+    for (const int T : {1, 2, 3}) {
+        basalt::kernels::native_i8row_swiglu_down(dg, du, dw, y, n_ff, n_embd, T, s);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(got.data(), y, (std::size_t) T * n_embd * 4, cudaMemcpyDeviceToHost);
+        for (int j = 0; j < T; ++j)
+            diff += std::memcmp(&got[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
+    }
+    cudaFree(dw); cudaFree(xq); cudaFree(dg); cudaFree(du); cudaFree(y);
+    std::printf("swiglu-down %d -> %d  fused T=1..3 and unfused T=1,3,4,8 vs the T=32 window: %lld columns differ  %s\n", n_ff,
+                n_embd, diff, diff == 0 ? "PASS" : "FAIL");
+    return diff == 0;
+}
+
 int main(int argc, char** argv) {
     int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
@@ -579,8 +684,10 @@ int main(int argc, char** argv) {
         if (!pair_only)
             for (const Case& c : CASES) ok = parity(c, s) && ok;   // parity() skips a shape the path rejects
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        ok = swiglu_down_identity(512, 2048, s) && ok;
+        ok = swiglu_down_identity(1024, 4096, s) && ok;
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);

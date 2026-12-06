@@ -37,7 +37,7 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 - An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU with CUDA 13. Ampere is not
   yet validated: the sm_86 build compiles, but parity, quality and performance on Ampere are still
   to be measured.
-- CMake 3.24 or newer, GCC 13 or newer (Linux), Python 3.10 or newer, and enough system RAM for the experts that do not fit in VRAM.
+- CMake 3.24 or newer, GCC 13 or newer (Linux), Python 3.12 or newer, and enough system RAM for the experts that do not fit in VRAM.
 
 ## Quick start
 

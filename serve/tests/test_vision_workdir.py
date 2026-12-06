@@ -19,7 +19,7 @@ class WorkDir(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir = dir
         v.lock = threading.Lock()
-        v.cache: dict[str, tuple[Path, int, int]] = {}
+        v.cache: dict[str, tuple[Path, int, int, str]] = {}
         v.cache_bytes = 0
         v.pinned: dict[str, int] = {}
         return v
@@ -27,7 +27,8 @@ class WorkDir(unittest.TestCase):
     def test_a_removed_folder_is_made_again_and_its_stale_cache_drops(self):
         with tempfile.TemporaryDirectory() as tmp:
             v = self._bare(Path(tmp) / "vision-gone")
-            v.cache = {"k": (v.dir / "k.sve", 4, 40)}
+            stale = b"e" * 40
+            v.cache = {"k": (v.dir / "k.sve", 4, 40, hashlib.sha256(stale).hexdigest())}
             v.cache_bytes = 40
             key = hashlib.sha256(b"data").hexdigest()[:32]
 
@@ -38,17 +39,18 @@ class WorkDir(unittest.TestCase):
 
             v._enc = fake_enc
             pins: list[str] = []
-            _, n, size = v._encode_one(b"data", pins)
+            blob, n = v._encode_one(b"data", pins)
             self.assertTrue(v.dir.is_dir())
             self.assertEqual(n, 7)
+            self.assertEqual(blob, b"e" * 12)
             self.assertEqual(pins, [key])
             self.assertEqual(set(v.cache), {key})        # the stale entry is gone, the fresh one took its place
-            self.assertEqual(v.cache_bytes, size)
+            self.assertEqual(v.cache_bytes, 12)
 
     def test_an_existing_folder_and_its_cache_are_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             v = self._bare(Path(tmp))
-            v.cache = {"k": (Path(tmp, "k.sve"), 4, 4)}
+            v.cache = {"k": (Path(tmp, "k.sve"), 4, 4, "d")}
             v.cache_bytes = 4
             v._ensure_dir()
             self.assertEqual(len(v.cache), 1)

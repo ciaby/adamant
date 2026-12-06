@@ -40,7 +40,7 @@ int main() {
                                u32("qwen4exp.block_count", (uint32_t) def.n_layers),
                                u32("qwen4exp.embedding_length", (uint32_t) def.n_embd),
                                u32("qwen4exp.expert_count", (uint32_t) def.n_expert),
-                               u32("qwen4exp.expert_used_count", 12),
+                               u32("qwen4exp.expert_used_count", 8),
                                u32("qwen4exp.attention.head_count", (uint32_t) def.n_head),
                                u32("qwen4exp.attention.head_count_kv", (uint32_t) def.n_head_kv)};
     write(dir / "full.gguf", q, {});
@@ -51,7 +51,7 @@ int main() {
     check(a != nullptr && std::string(a->arch()) == "qwen4exp", "adapter_for picks qwen4exp");
     if (a) {
         const model::ModelDesc d = a->describe(g);
-        check(d.n_layers == def.n_layers && d.n_embd == def.n_embd && d.n_expert == def.n_expert && d.n_expert_used == 12 &&
+        check(d.n_layers == def.n_layers && d.n_embd == def.n_embd && d.n_expert == def.n_expert && d.n_expert_used == 8 &&
                   d.n_ff_exp == def.n_ff,
               "describe() reads the geometry from the metadata");
     }

@@ -23,6 +23,8 @@
 - 服务器测试：先 `pip install -r requirements-test.txt`，再运行 `python -m unittest discover -s serve/tests -t .`。
 - 分词器一致性：用 `-DBASALT_TOKENIZER_DIR=<pack 的 tokenizer/ 目录>` 注册 `tokenizer_parity`。
 
+尾部越界读是读到张量最后一个字节之外的读取，而驱动按 slab 分配显存，所以普通的 `compute-sanitizer --tool memcheck` 会漏掉落在相邻分配字节里的那一种。`tools/run_sanitizer.sh` 在 `--tool memcheck --padding 65536` 下运行一致性测试——这会在每次分配后放上保护带——并先运行两个植入越界读、且必须触发错误的对照：没有它们，一次绿灯运行证明不了任何事。sanitizer 返回目标进程自己的退出状态，所以该门禁还会读取 sanitizer 打印的错误计数：一个触发了越界读却仍以 0 退出的目标不算通过。
+
 用全部标志运行已构建引擎的那个测试需要 `bin/basalt`。两个分词器测试读取 pack 的词表，没有 pack 时跳过；同样的检查会在同一文件里用合成词表运行。
 
 引擎自己完成请求文本的分词（`GENT`）。`tokenizer_test` 在合成词表上检查 C++ 分词器；`tokenizer_parity` 在一个语料库上把它产生的 id 与 `tools/tokenizer.py` 比较（需要 python3 和 `regex` 包；`-DBASALT_TOKENIZER_BIG` 给语料库加上 `--big FILE...`）。`tokenizer_bench DIR FILE...` 对一次冷编码和一次热编码计时。

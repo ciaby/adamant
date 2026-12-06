@@ -62,6 +62,17 @@ bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N -
 `READY` 之后，stdin 上的 `GEN 256 temperature=0 ID,ID,...` 返回 `T ID` 行，并以 `DONE` 结束；`QUIT` 结束会话。
 stderr 上的 `LH` 行是哈希行。按位置比较，并按位置匹配行。
 
+批处理槽位与单独请求，同一个构建：每个 fixture 提示词单独跑一次、在每个槽位里单独跑一次，再把全部提示词以轮转的
+提示词到槽位顺序放在一起跑，与单独运行的结果逐 token 比较（关闭 drafting）：
+
+```sh
+python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --expert-cache N --kv int8
+```
+
+一行的位不取决于它在哪个槽位、它在窗口里的位置或窗口的宽度，也不取决于单独还是批处理。可能不同的是提示词的读取：
+单独请求经解码窗口读取至多 `--short-read` 个 token 的一部分，槽位则把它按批处理读取，两者是不同的计算
+（[prefill](qwen38-flash-next.md#prefill)）。所以这项检查带着 `--short-read 0` 运行。
+
 ## 复现参考基准
 
 Flash-Next 基准（模型放不进 RAM 与 VRAM，所以专家从磁盘流式读取）：
