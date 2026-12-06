@@ -1,6 +1,6 @@
 // tests/kernels/q8_wide_window_test.cpp - the window gemm on Q8 planes at a routed-expert model's shapes: a window of more than 16 rows
 // (batched sessions) must give each row the same bits as the same rows in windows of 16 or fewer.  Single matrices, the groups
-// a layer runs together, and the BF16 residual add.
+// a layer runs together, and the BF16 residual add.  Exit 77 without a GPU.
 #include "basalt/kernels/window_gemm.hpp"
 
 #include <cuda_bf16.h>
@@ -132,6 +132,8 @@ void run(const char* name, std::vector<int64_t> rows, int64_t K, bool add_bf16, 
 }  // namespace
 
 int main() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     for (int T : {20, 24, 32}) {
         run("gate_shexp 512 x2048", {512}, 2048, false, T);
         run("down_shexp 2048 x512", {2048}, 512, false, T);

@@ -1364,14 +1364,17 @@ target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(narrow_bf16_parity PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)
 set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-if(BASALT_BLACKWELL)
+# the Q8 wide-window test is Q8-only and the parity test's NVFP4 sections skip below 12.0 themselves, so both run on
+# every card; window_gemm_two_gpu stays with the Blackwell block
 add_executable(q8_wide_window_test tests/kernels/q8_wide_window_test.cpp)
 target_link_libraries(q8_wide_window_test PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q8_wide_window_test COMMAND q8_wide_window_test)
+set_tests_properties(q8_wide_window_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(window_gemm_parity tests/kernels/window_gemm_parity.cpp)
 target_link_libraries(window_gemm_parity PRIVATE window_gemm kernels core ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_parity COMMAND window_gemm_parity)
 set_tests_properties(window_gemm_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+if(BASALT_BLACKWELL)
 # a second card planned as the main card gives its window products bit for bit (two GPUs; skipped without)
 add_executable(window_gemm_two_gpu tests/kernels/window_gemm_two_gpu.cpp)
 target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_runtime_target})

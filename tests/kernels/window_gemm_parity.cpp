@@ -6,7 +6,8 @@
 // at load (Q8_0 to Q8 planes, and on to NVFP4 planes) at the Qwen4 DFlash 2 widths, against the BF16 product, and its
 // rounded feed-forward chain (SwiGLU bf16 rows into down) against the double chain.
 // --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2 (--bench-dflash2: the
-// Qwen4 DFlash 2 drafter's products in each format).  Exit 77 without a GPU.
+// Qwen4 DFlash 2 drafter's products in each format).  The NVFP4 sections skip on a card below 12.0, where the codes
+// have no convert.  Exit 77 without a GPU.
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -793,6 +794,10 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+    const bool fp4 = major >= 12;   // the NVFP4 codes convert with the 12.0 instructions
     if (argc > 1 && std::strcmp(argv[1], "--bench27") == 0) {
         bench_call("FP4 GDN qkv 10240x5120", wg::Format::Nvfp4, 10240, 5120, false);
         bench_call("FP4 out 5120x6144", wg::Format::Nvfp4, 5120, 6144, false);
@@ -822,14 +827,26 @@ int main(int argc, char** argv) {
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
         return 0;
     }
-    for (const Shape& sh : kShapes) parity(sh);
-    parity_swiglu(17408, 5120);
+    for (const Shape& sh : kShapes) {
+        if (sh.fmt == wg::Format::Nvfp4 && !fp4) {
+            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", sh.name, major, minor);
+            continue;
+        }
+        parity(sh);
+    }
+    if (fp4)
+        parity_swiglu(17408, 5120);
+    else
+        std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 gate+up SwiGLU", major, minor);
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
-    parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
-    parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
-    parity_drafter_ffn(2048, 6144);
+    if (fp4) {
+        parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
+        parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
+        parity_drafter_ffn(2048, 6144);
+    } else
+        std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "drafter rounding, FFN", major, minor);
     parity_packs();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
