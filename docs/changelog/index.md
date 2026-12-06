@@ -6,6 +6,17 @@ Releases, newest first. Entries up to the fork point are Basalt's; Adamant start
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [0.7.0](0.7.0.md) | 2026-12-05 | Qwen4-35B-A3B joins with a calibrated NVFP4 pack; continuous batching on the shared engine for six more models; `basalt serve` answers in a fraction of a second; `--batch`, `--slots` and `parallel` are gone; a UBTree drafter for the 27B; EXL3 experts on Flash-Next. |
+| [0.6.2](0.6.2.md) | 2026-12-02 | One fix: DeepSeek-V4.1-Flash no longer answers text that was never sent (Engram staging race, #1134). |
+| [0.6.1](0.6.1.md) | 2026-12-01 | Qwen3.6-35B-A3B and GLM-5.3-Flash join; `--gpu-mode split` with a 2-stage pipeline for DeepSeek, ERNIE and Hy4-flash; three or more cards on the 27B; raw text completions and the KoboldCpp API. |
+| [0.6.0](0.6.0.md) | 2026-11-28 | Gemma 4 and ERNIE-5.5-Flash join; Inkling 2 Mini serves 64 requests at once; the quality suite (`basalt-bench --quality`); Arm64 and the DGX Spark; `-DBASALT_MODELS` is required. |
+| [0.5.7](0.5.7.md) | 2026-11-23 | Three settings replace the multi-GPU pricing (`gpu`, `gpu-mode`, `gpu-share`); `gpu: auto` is gone; one shared multi-GPU layer for every model. |
+| [0.5.6](0.5.6.md) | 2026-11-23 | Inkling 2 Mini runs on small cards and two-card splits and reads prompts 21-25% faster; parallel slots decode together on every model; the Hy4-flash Engram epsilon fix. |
+| [0.5.5](0.5.5.md) | 2026-11-21 | Inkling 2 Mini joins: a looped mixture of experts on one card, with a DSpark drafter. |
+| [0.5.0](0.5.0.md) | 2026-11-19 | Hy4-flash joins: a million-token mixture of experts with Engram tables and MLA attention; per-layer peer copies; bounded lend. |
+| [0.4.1](0.4.1.md) | 2026-11-16 | The 27B gets a second card (prompt line, layer split) and a context past 262,144; `--kv-resident`; the Flash-Next RAM plan leaves 2 GiB. |
+| [0.4.0](0.4.0.md) | 2026-11-14 | Qwen3.8-27B joins: the first dense model, NVFP4 on FP4 tensor cores, exact speculative sampling; the shared dense stack. |
+| [0.3.3](0.3.3.md) | 2026-11-12 | `POST /v1/answer_now`, logprobs, document and video input, session affinity; faster Flash-Next long-prompt reads; DeepSeek decode changes. |
 | [0.3.2](0.3.2.md) | 2026-11-08 | A faster clean build, `tools/package_release.py` for Linux and Windows x64 archives, an install that finds its files beside `bin/`, a RAM tier that keeps the file cache its floor, Q6_K short-row and AVX-512 exact-row kernels. |
 | [0.3.1](0.3.1.md) | 2026-11-08 | Experts on the SSD are said in the log, the console and the stats page; drafting in every slot; a shared peer-card prompt path; faster decode kernels; new packs; one RAM reserve and guard for every model (`--ram-reserve-mib`); default context 8,192. |
 | [0.3.0](0.3.0.md) | 2026-11-05 | A model adapter registry, a router that swaps between configured entries, and the config file's v2 shape. |
