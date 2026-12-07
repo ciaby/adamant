@@ -61,10 +61,12 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
 ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
     Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 
-# 1. the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+# 1. the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower;
+#    --compat-bf16 lifts this GGUF's Q8_0 hyper-connections to BF16
 python3 tools/convert/convert.py \
     --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
     --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --compat-bf16 \
     --out Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
 
 # 2. DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
@@ -78,6 +80,7 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
 
 路由专家保持 GGUF 存储的 IQ3_S 形式，n-gram 表保持发布时的 BF16，它是文件的大部分，像 NVFP4 pack 的表一样从 SSD
 读取（`--ple-io ram` 把它锁进 RAM）。投影与头保持 GSQ-RCO 配方给每个 tensor 的量化（头是 Q6_K），范数是 BF16 或
-F32；超连接是 int8（`hc8`）。没有 `mtp/` section：GGUF 路线丢掉 llama.cpp 的 next-n 块，所以 drafter 是 DFlash 2，
+F32；超连接是 int8（`hc8`）。GGUF 把这些投影存为 Q8_0，因此构建传 `--compat-bf16`：它先以 round-to-nearest-even
+把它们提升到 BF16，并在 `meta.conversions` 中记录每次提升。没有 `mtp/` section：GGUF 路线丢掉 llama.cpp 的 next-n 块，所以 drafter 是 DFlash 2，
 单卡上的默认。`--draft-vocab data/draft-vocab/qwen4-mtp.txt` 给它一个 draft 词表，它的 head 就对这个列表里的行打分，
 而不是整个 248,320 行的 head。转换器用 GGUF 自己的名字给 pack 取名（`Qwen4 35B A3B GSQ-RCO`）；传 `--name` 记录别的名字。

@@ -74,10 +74,12 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
 ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
     Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 
-# 1. the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+# 1. the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower;
+#    --compat-bf16 lifts this GGUF's Q8_0 hyper-connections to BF16
 python3 tools/convert/convert.py \
     --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
     --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --compat-bf16 \
     --out Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
 
 # 2. DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
@@ -92,7 +94,9 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
 The routed experts stay in the IQ3_S form the GGUF stores, and the n-gram table stays BF16 as released, most of the
 file, read from the SSD like the NVFP4 pack's table (`--ple-io ram` locks it in RAM). The projections and the head keep
 the quantizations the GSQ-RCO recipe gives each tensor (the head is Q6_K), the norms are BF16 or F32; the
-hyper-connections are int8 (`hc8`). There is no `mtp/` section: the GGUF route leaves llama.cpp's next-n block out, so
+hyper-connections are int8 (`hc8`). The GGUF stores those projections as Q8_0, so the build passes
+`--compat-bf16`: it lifts them to BF16 first, round-to-nearest-even, and records each lift in `meta.conversions`.
+There is no `mtp/` section: the GGUF route leaves llama.cpp's next-n block out, so
 DFlash 2 is the drafter, the default on one card. `--draft-vocab data/draft-vocab/qwen4-mtp.txt` gives it a draft
 vocabulary, so its head scores that list's rows instead of the whole 248,320-row head. The converter names the pack
 from the GGUF's own name (`Qwen4 35B A3B GSQ-RCO`); `--name` records another.

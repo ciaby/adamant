@@ -62,10 +62,12 @@ ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
     Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 mkdir -p models
 
-# the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+# the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower;
+# --compat-bf16 lifts this GGUF's Q8_0 hyper-connections to BF16
 python3 tools/convert/convert.py \
     --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
     --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --compat-bf16 \
     --out models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
 
 # DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
