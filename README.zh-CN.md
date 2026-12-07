@@ -31,7 +31,7 @@ pip install -r requirements.txt
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
 
-构建默认面向 sm_89；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。`-DBASALT_MODELS=all` 在这些卡上只构建 Flash-Next：其余上游模型需要 Blackwell 构建（`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`）。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
+构建默认面向 sm_89；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。`-DBASALT_MODELS=all` 在这些卡上构建 Flash-Next 与 DeepSeek-V4.1：其余上游模型需要 Blackwell 构建（`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`）。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
 
 二进制和文件格式的名称保持为 `basalt` 和 `.basalt`：这些 pack 仍然是 Basalt 读取的同一批文件，一个改名的分支会破坏所有现有模型。Adamant 是项目名，不是新格式。
 

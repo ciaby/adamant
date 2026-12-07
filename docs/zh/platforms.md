@@ -3,7 +3,7 @@
 [English](../platforms.md)
 
 Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelace（sm_89）与 Ampere（sm_86）。Linux 是 engine 测试与跑
-基准的平台。CI 两个平台都构建，并各跑 CPU 测试。GPU 测试与质量门槛在带卡的机器上运行。sm_86 构建可以编译；Ampere 上的一致性、质量与性能仍待测量。
+基准的平台。GPU 测试与质量门槛在带卡的机器上运行。sm_86 构建可以编译；Ampere 上的一致性、质量与性能仍待测量。
 
 ## 系统要求
 

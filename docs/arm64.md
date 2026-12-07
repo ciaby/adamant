@@ -82,7 +82,7 @@ experts are not bit-identical to an x86 build.
 
 ## Limits
 
-- Windows on Arm has no release archive or CI, and its quality is not measured. `basalt-bench --community` writes no row there:
+- Windows on Arm has no release archive, and its quality is not measured. `basalt-bench --community` writes no row there:
   NVML gives the N1X a memory size, so the bench takes it for a discrete card, whose power limit NVML cannot read.
 - Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
   running engine stalls. Keep the display on while Basalt serves.

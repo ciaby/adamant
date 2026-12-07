@@ -15,11 +15,11 @@ Clone, requirements and the build commands are in the [README](../README.md); Wi
 The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantization formats, CPU dot products, MMQ) are in `src/` and
 `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
-`-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
+`-DWERROR=ON` makes project warnings errors.
 
 ## Building only some models
 
-`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later. The option is required: a configure that leaves it out stops and says so. A model left out is not compiled at
+`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later (an Ada or Ampere build takes the two Ada models only; the rest need `-DBASALT_BLACKWELL=ON` and sm_120). The option is required: a configure that leaves it out stops and says so. A model left out is not compiled at
 all: its C++ and CUDA sources, its kernels and its tests are skipped, which is most of the build time for DeepSeek.
 
 | Model | Id |
@@ -31,6 +31,7 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
+| Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
 
 ```sh

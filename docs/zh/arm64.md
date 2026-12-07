@@ -76,7 +76,7 @@ GPU kernel 是独立卡的，为 12.1 编译，给出与那张卡上相同的输
 
 ## 限制
 
-- Windows on Arm 没有发布归档也没有 CI，其质量未测量。`basalt-bench --community` 在那里不写行：NVML 给出 N1X 的内存大小，
+- Windows on Arm 没有发布归档，其质量未测量。`basalt-bench --community` 在那里不写行：NVML 给出 N1X 的内存大小，
   所以 bench 把它当作独立卡，而它的功耗限制 NVML 读不到。
 - Windows on Arm：显示器关闭时（Modern Standby）驱动把 GPU 的内存移到 RAM 和页面文件，正在运行的引擎会停滞。Basalt 服务期间
   保持显示器开启。

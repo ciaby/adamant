@@ -44,7 +44,7 @@ hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --l
 ```
 
 The build targets sm_89 by default; `-DCMAKE_CUDA_ARCHITECTURES` accepts `86`, `89` or `86;89`,
-and anything else is refused. `-DBASALT_MODELS=all` is Flash-Next alone on these cards: the other
+and anything else is refused. `-DBASALT_MODELS=all` is Flash-Next and DeepSeek-V4.1 on these cards: the other
 upstream models need a Blackwell build (`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
 The toolchain and test invocations used for the results below are in
 [Ada execution and validation](docs/precision/ada.md), which

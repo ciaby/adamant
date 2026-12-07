@@ -13,11 +13,12 @@
 
 构建不拉取任何东西。Basalt 用到的 ggml 与 llama.cpp 部分（量化格式、CPU 点积、MMQ）位于 `src/` 和 `include/basalt/ggml/`，以 `THIRD_PARTY_LICENSES` 中的 MIT 许可证发布。
 
-`-DWERROR=ON` 会把项目警告变成错误（CI 在 Linux 上开启）。
+`-DWERROR=ON` 会把项目警告变成错误。
 
 ## 只构建部分模型
 
-`-DBASALT_MODELS=<ids>` 是架构 id 的分号列表，或 `all`（构建每个模型，包括以后加入的）。该选项是必需的：
+`-DBASALT_MODELS=<ids>` 是架构 id 的分号列表，或 `all`（构建每个模型，包括以后加入的；Ada 或 Ampere 构建只取两个
+Ada 模型，其余需要 `-DBASALT_BLACKWELL=ON` 与 sm_120）。该选项是必需的：
 省略它的配置会停下并说明。被留下的模型完全不会被编译：它的 C++ 与 CUDA 源码、它的 kernel 与它的测试都被
 跳过，这对 DeepSeek 来说大约是构建时间的大部分。
 
@@ -30,6 +31,7 @@
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
+| Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
 
 ```sh
