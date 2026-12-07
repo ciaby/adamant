@@ -56,6 +56,16 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
     return true;
 }
 
+// A K/V projection of a QSA layer: the pack's native GGUF blocks, or its resident BF16 tensor (the form the
+// indexer's projections take - a quantizer may leave the K/V projections exact where the rest is quantized).
+inline bool kv_of(const WeightRef* w, const std::string& name, std::string& err) {
+    if (w == nullptr) return false;
+    if (w->native_data != nullptr) return true;
+    if (w->kind == WeightKind::Bf16InF32 && w->data != nullptr) return true;
+    err = "verify: " + name + " has neither native GGUF blocks nor a resident BF16 tensor";
+    return false;
+}
+
 // The commit graph is two launches, its GDN part from 32 persistent blocks so it trickles beside the draft instead of
 // filling the card
 constexpr int kCommitBlocks = 32;
