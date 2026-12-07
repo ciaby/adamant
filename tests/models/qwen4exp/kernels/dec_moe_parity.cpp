@@ -11,6 +11,10 @@
 //     build/dec_moe_parity --kq-a3b [--bench]    (the UD-Q4_K_XL pack's pairs — Q4_K / Q5_K gate/up with Q5_K / Q6_K
 //                                                 down — at the pack's widths: 2048 wide, 512-wide experts, 256
 //                                                 experts top-8, windows of 1..16 rows; CUDA0's tail only)
+//     build/dec_moe_parity --iq3s-a3b [--bench]  (the GSQ-RCO IQ3_S pack's pairs — IQ2_XXS / IQ1_M / IQ2_XS / IQ2_S /
+//                                                 IQ3_XXS / IQ3_S gate/up with IQ3_S / IQ3_XXS / IQ2_S down — at the
+//                                                 pack's widths: 2048 wide, 512-wide experts, 256 experts top-8,
+//                                                 windows of 1..16 rows; CUDA0's tail only)
 //
 // Per layer (default: one of each gate/up + down format pair):
 //   peer math   the persistent kernel's work items (dec_moe_peer_math_test) vs native_expert_grouped, every card
@@ -570,7 +574,8 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
-                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --kq-a3b [--bench]\n");
+                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --kq-a3b [--bench]\n"
+                     "       dec_moe_parity --iq3s-a3b [--bench]\n");
         return 2;
     }
     bool bench = false;
@@ -592,8 +597,10 @@ int main(int argc, char** argv) {
     }
     const bool a3b = std::strcmp(argv[1], "--a3b") == 0;
     const bool kq_a3b = std::strcmp(argv[1], "--kq-a3b") == 0;
-    const bool nvfp4 = a3b || std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0 || kq_a3b;
-    if (a3b || kq_a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
+    const bool iq3s_a3b = std::strcmp(argv[1], "--iq3s-a3b") == 0;
+    const bool nvfp4 = a3b || std::strcmp(argv[1], "--nvfp4") == 0,
+               kq = std::strcmp(argv[1], "--kq") == 0 || kq_a3b || iq3s_a3b;
+    if (a3b || kq_a3b || iq3s_a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
     const bool synth = nvfp4 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
@@ -606,7 +613,11 @@ int main(int argc, char** argv) {
     std::vector<int> auto_layers;
     if (nvfp4) { fmt[0] = {40, 40}; auto_layers.push_back(0); layers.clear(); }
     if (kq) {
-        if (kq_a3b) {   // the pack's pairs; Q5_K / Q6_K down needs n_ff % 256 == 0, which 640 is not
+        if (iq3s_a3b) {   // the pack's pairs; IQ3_S / IQ3_XXS / IQ2_S down needs n_ff % 256 == 0, which 640 is not
+            fmt[0] = {16, 21}; fmt[1] = {29, 21}; fmt[2] = {16, 22}; fmt[3] = {17, 21};
+            fmt[4] = {22, 21}; fmt[5] = {21, 21}; fmt[6] = {18, 21}; fmt[7] = {21, 18};
+            auto_layers = {0, 1, 2, 3, 4, 5, 6, 7};
+        } else if (kq_a3b) {   // the pack's pairs; Q5_K / Q6_K down needs n_ff % 256 == 0, which 640 is not
             fmt[0] = {12, 13}; fmt[1] = {12, 14}; fmt[2] = {13, 14};
             auto_layers = {0, 1, 2};
         } else {
@@ -658,7 +669,7 @@ int main(int argc, char** argv) {
         std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
                     l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
                     peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
-        if (!tail_ok || (!a3b && !kq_a3b && !peer_ok)) { ++g_fail; continue; }
+        if (!tail_ok || (!a3b && !kq_a3b && !iq3s_a3b && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
         std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
