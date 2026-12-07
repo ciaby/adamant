@@ -1791,15 +1791,16 @@ def main():
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
+    from gguf_reader import GGUFFile
     arch = A.for_architecture(src_arch)
+    md = GGUFFile(Path(a.gguf[0])).metadata
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
+        a.name = a.name or arch.default_name(a.gguf[0], md, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()
     else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+        a.name = a.name or arch.default_name(a.gguf[0], md)
     convert(a)
 
 
