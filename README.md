@@ -9,8 +9,8 @@ Lovelace (RTX 40-series, sm_89) and Ampere (RTX 30-series, sm_86) GPUs; the Ampe
 but is not yet validated.
 
 > **Status: early development.** The Ada port builds and passes its Linux test
-> suite on an RTX 4090, but numerical quality and headline performance are still
-> open gates — see [Ada execution and validation](docs/precision/ada.md).
+> suite on an RTX 4070 Super, but numerical quality and headline performance
+> are still open gates — see [Ada execution and validation](docs/precision/ada.md).
 > Expect breakage; flags, defaults and the pack layout can still change. Linux
 > and Windows platform support is retained as a port requirement.
 
