@@ -1,5 +1,7 @@
 # ERNIE-5.5-Flash
 
+[简体中文](../zh/models/ernie55.md)
+
 Baidu's **ERNIE-5.5-Flash-Preview** ([Hugging Face](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview), Apache-2.0 preview
 weights). Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md). Rounding and quality: [precision](../precision/ernie55.md).

@@ -1,5 +1,7 @@
 # Gemma 4
 
+[简体中文](../zh/models/gemma4.md)
+
 Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), the 31B and the 12B (dense). One adapter
 runs every size; each runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md).

@@ -1,5 +1,7 @@
 # GLM-5.3-Flash
 
+[简体中文](../zh/models/glm-5-3-flash.md)
+
 Architecture id `glm5next`, file architecture `glm5-next`. One `.basalt` file: 45 model blocks and the pack's
 next-n drafter as the last one, KDA (linear attention) blocks with sparse-MLA blocks between them, 288 routed
 experts a layer with one shared expert, and mHC hyper-connections over four streams. What it supports next to

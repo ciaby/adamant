@@ -1,5 +1,7 @@
 # Inkling 2 Mini
 
+[简体中文](../zh/models/inkling2.md)
+
 Thinking Machines Lab's Inkling 2 Mini (Apache-2.0). Runs with the same command as any model: `basalt serve PACK`. What it
 supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/inkling2.md).
 

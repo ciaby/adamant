@@ -1,5 +1,7 @@
 # Qwen3.6-35B-A3B
 
+[简体中文](../zh/models/qwen36-35b-a3b.md)
+
 A mixture-of-experts model built on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen36-35b-a3b.md).
 
 ## Pack
