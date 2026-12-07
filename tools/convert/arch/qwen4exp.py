@@ -110,8 +110,10 @@ class Qwen4Exp(Arch):
 
     def default_name(self, first_gguf, kv, sections_from=False):
         tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
-        # the quant comes from the file name; without a tag the name carries none rather than a guessed one
-        return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
+        # the quant comes from the file name; without a tag the source's own name stands, and with neither, none is guessed
+        if tag:
+            return f"Qwen3.8-Flash-Next {tag.group(1)}"
+        return kv.get("general.name") or "Qwen3.8-Flash-Next"
 
 
 register(Qwen4Exp())

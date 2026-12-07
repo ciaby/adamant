@@ -80,5 +80,4 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
 读取（`--ple-io ram` 把它锁进 RAM）。投影与头保持 GSQ-RCO 配方给每个 tensor 的量化（头是 Q6_K），范数是 BF16 或
 F32；超连接是 int8（`hc8`）。没有 `mtp/` section：GGUF 路线丢掉 llama.cpp 的 next-n 块，所以 drafter 是 DFlash 2，
 单卡上的默认。`--draft-vocab data/draft-vocab/qwen4-mtp.txt` 给它一个 draft 词表，它的 head 就对这个列表里的行打分，
-而不是整个 248,320 行的 head。转换器按文件名给这个 pack 取名，而文件名没有它能读出的标签，所以 pack 的名字是架构
-默认值 `Qwen3.8-Flash-Next`；传 `--name Qwen4-35B-A3B` 记录模型自己的名字。
+而不是整个 248,320 行的 head。转换器用 GGUF 自己的名字给 pack 取名（`Qwen4 35B A3B GSQ-RCO`）；传 `--name` 记录别的名字。

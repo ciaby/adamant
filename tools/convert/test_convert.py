@@ -977,7 +977,7 @@ class Q6KRequantTest(unittest.TestCase):
 
 class Qwen4ExpDefaultNameTest(unittest.TestCase):
     """Qwen4Exp.default_name takes the pack name and its quant from the GGUF file name (both the plain and the
-    --sections-from path); an unrecognised name carries no quant rather than a guessed one."""
+    --sections-from path); without a tag the GGUF's own name stands, and with neither, none is guessed."""
 
     def setUp(self):
         self.arch = convert.A.for_architecture("qwen4exp")
@@ -1019,6 +1019,15 @@ class Qwen4ExpDefaultNameTest(unittest.TestCase):
     def test_unrelated_name_has_no_quant(self):
         self.assertEqual(self.name("model.gguf"), "Qwen3.8-Flash-Next")
         self.assertEqual(self.name("model.gguf", sections_from=True), "Qwen3.8-Flash-Next")
+
+    def test_without_a_tag_the_sources_own_name_stands(self):
+        gguf = "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+        self.assertEqual(self.arch.default_name(gguf, {"general.name": "Qwen4 35B A3B GSQ-RCO"}),
+                         "Qwen4 35B A3B GSQ-RCO")
+
+    def test_without_a_tag_or_a_source_name_nothing_is_guessed(self):
+        gguf = "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+        self.assertEqual(self.name(gguf), "Qwen3.8-Flash-Next")
 
     def test_only_the_file_name_is_used(self):
         gguf = "/models/unsloth/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"

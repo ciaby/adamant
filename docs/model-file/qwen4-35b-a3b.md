@@ -94,6 +94,5 @@ file, read from the SSD like the NVFP4 pack's table (`--ple-io ram` locks it in 
 the quantizations the GSQ-RCO recipe gives each tensor (the head is Q6_K), the norms are BF16 or F32; the
 hyper-connections are int8 (`hc8`). There is no `mtp/` section: the GGUF route leaves llama.cpp's next-n block out, so
 DFlash 2 is the drafter, the default on one card. `--draft-vocab data/draft-vocab/qwen4-mtp.txt` gives it a draft
-vocabulary, so its head scores that list's rows instead of the whole 248,320-row head. The converter names this pack
-from the file name, which carries no tag it reads, so the pack is named `Qwen3.8-Flash-Next`, the architecture's
-default; `--name Qwen4-35B-A3B` records the model's name instead.
+vocabulary, so its head scores that list's rows instead of the whole 248,320-row head. The converter names the pack
+from the GGUF's own name (`Qwen4 35B A3B GSQ-RCO`); `--name` records another.
