@@ -1,5 +1,7 @@
 # Community benchmark auto-merge and /review
 
+[简体中文](../zh/ci/community-automerge.md)
+
 Two workflows (community auto-merge and the `/review` comment) call OpenAI-compatible models through `tools/llm_review.py` (urllib, no dependencies).
 
 ## Community auto-merge

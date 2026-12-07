@@ -1,5 +1,7 @@
 # Several GPUs
 
+[简体中文](../zh/architecture/multi-gpu.md)
+
 How a run uses more than one card, for engine contributors. The user picks the cards and the mode; shared code places the work
 and reports it; each model fills a small contract per mode. The engine never prices or picks a mode, and a card is never left
 idle without the user having named it. Batching is built the same way (see [batching](batching.md)). The user-facing side is

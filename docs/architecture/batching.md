@@ -1,5 +1,7 @@
 # Batched decoding
 
+[简体中文](../zh/architecture/batching.md)
+
 How several conversations share one pass through the weights, for engine contributors. A model that follows this page gets
 batched slots from the shared engine; the rest of it is the model's state and its stateful kernels.
 

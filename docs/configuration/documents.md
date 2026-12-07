@@ -1,5 +1,7 @@
 # Documents
 
+[简体中文](../zh/configuration/documents.md)
+
 A message can carry a document, as on the hosted APIs: a PDF, an Office file or a text file, in a user turn or in a tool result. The model reads it on
 every model and every API. Claude Code's Read tool sends a PDF this way, so asking Claude Code to read a paper, a datasheet or a spec
 works against Basalt.

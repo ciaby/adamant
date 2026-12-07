@@ -1,5 +1,7 @@
 # Continuous batching
 
+[简体中文](../zh/architecture/continuous.md)
+
 How a model's requests share the card without fixed slots, for engine contributors: requests are admitted as the KV pool
 has room, prompts read beside running requests' windows, and a short pool preempts the newest request instead of ending
 one. It builds on [batched decoding](batching.md): the rounds, the driver and the row-tagged window are those.

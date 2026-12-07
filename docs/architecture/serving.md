@@ -1,5 +1,7 @@
 # Persistent serving
 
+[简体中文](../zh/architecture/serving.md)
+
 `Runtime` (`state.hpp`) holds what every model shares: the input, the conversation chain, the slots. `Request`
 (`request.hpp`) runs one request's phases in order. A model answers through their virtual calls, which run per request,
 per command or per batch window; `Request::decode_loop` (`decode_loop.hpp`) is instantiated once per model, so a window
