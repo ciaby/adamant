@@ -8,12 +8,44 @@
 
 - `src/`、`include/`：引擎（`basalt`、`basalt-bench`、`basalt-probe`、`basalt-vision`）。
 - `serve/`：带 OpenAI 与 Anthropic API 以及统计页面的 Python 服务器。
-- `tools/`：转换器（`tools/convert/convert.py`）、`.basalt` 读写器（`model_file.py`）、质量关卡（`ppl_gate.py`）、贪心一致性检查和分词器。
+- `tools/`：转换器（`tools/convert/convert.py`）、`.basalt` 读取器（`model_file.py`）、质量套件（`quality_suite/`）、wikitext KLD 门槛（`ppl_gate.py`）、贪心一致性检查和分词器。
 - `tests/`：一致性与单元测试。`data/`：专家 profile（`data/profiles`）和基准 fixture（`data/bench`）。
 
 构建不拉取任何东西。Basalt 用到的 ggml 与 llama.cpp 部分（量化格式、CPU 点积、MMQ）位于 `src/` 和 `include/basalt/ggml/`，以 `THIRD_PARTY_LICENSES` 中的 MIT 许可证发布。
 
 `-DWERROR=ON` 会把项目警告变成错误（CI 在 Linux 上开启）。
+
+## 只构建部分模型
+
+`-DBASALT_MODELS=<ids>` 是架构 id 的分号列表，或 `all`（构建每个模型，包括以后加入的）。该选项是必需的：
+省略它的配置会停下并说明。被留下的模型完全不会被编译：它的 C++ 与 CUDA 源码、它的 kernel 与它的测试都被
+跳过，这对 DeepSeek 来说大约是构建时间的大部分。
+
+| 模型 | Id |
+| --- | --- |
+| Qwen3.8-Flash-Next | `qwen4exp` |
+| DeepSeek-V4.1-Flash | `deepseek41` |
+| Qwen3.8-27B | `qwen35` |
+| Qwen3.6-35B-A3B | `qwen35moe` |
+| Hy4-flash | `hy4flash` |
+| Inkling 2 Mini | `inkling2` |
+| ERNIE-5.5-Flash | `ernie55` |
+| GLM-5.3-Flash | `glm5next` |
+
+```sh
+cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only
+cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
+cmake -S . -B build -DBASALT_MODELS=qwen35                    # the 27B only
+cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
+cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
+cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash only
+cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
+```
+
+未知的 id、空值或没有值都会停止配置并列出有效的 id。构建留下的模型的 pack 会在加载时失败，带着
+`architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
+-DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`。该值保存在构建文件夹的缓存里：要改动它，再传一次该选项
+（`-DBASALT_MODELS=all` 回到每个模型）。
 
 ## 测试
 
