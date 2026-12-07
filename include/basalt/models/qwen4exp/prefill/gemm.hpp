@@ -56,6 +56,12 @@ public:
     struct BF16Seg { const uint16_t* W; float* Y; int64_t N; int64_t ldy; };
     void bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K);
 
+    /// `bf16`, the rows leaving as BF16 (the FP32 product rounded once, as the native products' BF16 store rounds
+    /// theirs) at row stride ldy (0: N); a token's rows do not depend on how many share the product.  W is a
+    /// resident BF16 matrix (the pack's BF16 tensors), not an 8-bit copy.
+    void bf16_narrow(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldy = 0);
+
     /// W [N, K] as BF16 rows for a kernel of the caller's own, the values `bf16_w` multiplies by: W itself, or its 8-bit
     /// copy dequantized into the scratch (valid until the next product that uses the scratch).  nullptr: the
     /// scratch cannot hold the N rows at once.

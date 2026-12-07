@@ -44,19 +44,45 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
+    // the K/V projections are the pack's resident BF16 tensors (no int8 copies, no native blocks): their
+    // products read the BF16 rows like the indexer's, at the query's input width
+    auto resident_bf16 = [](const core::WeightRef* w) {
+        return w->i8 == nullptr && w->native_data == nullptr && w->kind == core::WeightKind::Bf16InF32 &&
+               w->data != nullptr;
+    };
+    const bool kv_bf16 = resident_bf16(wk) && resident_bf16(wv) && wk->ne0 == wq->ne0 && wv->ne0 == wq->ne0;
     if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
-        // filled and stay FP32 (their rows are small)
-        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                               {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? i8_proj(m.gemm, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                       {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
+        // filled and stay FP32 (their rows are small).  Resident BF16 K/V leave products of their own beside the
+        // query's; an int8 indexer pair there requantizes the FP16 rows (the query's product need not fill the plane)
+        if (kv_bf16) {
+            if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}}, err, i8::Epilogue::StoreBF16) ||
+                !(idx_i8 ? i8_proj(m.gemm, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                             {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                         : indexer_bf16()))
+                return false;
+            m.gemm.bf16_narrow(m.mixed_bf, (const uint16_t*) wk->data, m.Kb, T, wk->ne1, wk->ne0, 0);
+            m.gemm.bf16_narrow(m.mixed_bf, (const uint16_t*) wv->data, m.Vb, T, wv->ne1, wv->ne0, 0);
+        } else if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
+                                                      {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+                   !(idx_i8 ? i8_proj(m.gemm, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                              {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                            : indexer_bf16()))
             return false;
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
-        if (idx_i8) {
+        if (kv_bf16) {
+            // resident BF16 K/V tensors against the BF16 rows in FP32; the query's and the indexer's products
+            // stay in the forms the pack holds them (an int8 indexer pair requantizes the FP16 rows)
+            if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}}, err) ||
+                !(idx_i8 ? i8_proj(m.gemm, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                             {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                         : indexer_bf16()))
+                return false;
+            m.gemm.bf16_w(m.mixed_bf, (const uint16_t*) wk->data, m.Kc, T, wk->ne1, wk->ne0, 0);
+            m.gemm.bf16_w(m.mixed_bf, (const uint16_t*) wv->data, m.Vc, T, wv->ne1, wv->ne0, 0);
+        } else if (idx_i8) {
             if (!i8_proj(m.gemm, v, m.mixed_h, T,
                          {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
                           {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
