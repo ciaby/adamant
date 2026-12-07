@@ -184,7 +184,7 @@ decode 快 13%。模型不接受 `--suffix-draft` 标志，所以阈值保持 3�
 服务的 pack 在一张或两张卡上运行至多 64 个槽位（`--max-running N` 封顶），每个有它自己的缓存、环与 drafter
 上下文；前向的暂存、提示词路径与 drafter 的抽头是它们共用的一个。槽位的环在它持有会话时来自 KV pool，所以空闲
 槽位把卡留给专家副本。单独的槽位像单独循环一样起草（drafter 旁边的提示词查找、长匹配取走窗口、从会话继续的
-有信心的草稿）。忙碌的槽位一起 decode，穿过权重的最多 8 行的一遍（[批处理解码](../architecture/batching.md)），
+有信心的草稿）。忙碌的槽位一起 decode，穿过权重的最多 8 行的一遍（[批处理解码](../architecture/batching/index.md)），
 行去往最可能被保留的草稿。它们完整访问的 cell 随每个会话增长从卡的 KV pool 出来，新请求的提示词以规范网格
 的 4,096 行 chunk 在其他槽位的窗口旁边读取（[连续批处理](../architecture/continuous.md)），从 RAM 暂存它的 RAM
 专家。独占它槽位的一个请求给出与单槽位相同的贪心 token，一起 decode 的请求在它们的 decode 在卡上找到它路由到的

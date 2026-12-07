@@ -42,7 +42,7 @@
 | `--spec-oracle FILE` | CLI | pack 没有 drafter 时配合 `--spec N`：从预期的续写生成 draft。校验精确性测试。 |
 | `--prefill-until P` | CLI | 把前 P 个提示词位置按批处理；其余以 teacher-forced 方式运行。 |
 | `--spec-corrupt N` | CLI | 把每第 N 个 draft 换成错误的 token，用于测试拒绝。 |
-| `--diag-batch-check` | CLI | 有 N 个会话（2 个或以上：`--max-running N`）和一个提示词时：每个会话的窗口单独运行，对比同样窗口按批运行，逐位一致（[批量解码](../../architecture/batching.md)）。 |
+| `--diag-batch-check` | CLI | 有 N 个会话（2 个或以上：`--max-running N`）和一个提示词时：每个会话的窗口单独运行，对比同样窗口按批运行，逐位一致（[批量解码](../architecture/batching/index.md)）。 |
 | `--diag-gpu-check` | CLI | 配合 `--tokens-file`、`--max-new N` 和两块或更多卡：提示词和 N 个贪心步，每步的 logits 被记录（`--diag-gpu-trace FILE`）或与参考运行的对比（`--diag-gpu-ref FILE`，它喂入参考的选择，让每一步看到相同的上下文）：逐位步骤、贪心一致性、KLD（平均与最差步）、top-1（[多块 GPU](../../architecture/multi-gpu.md)）。 |
 | `--diag-gpu-cut L` | CLI, serve | 配合 `gpu-mode split`：第二张卡的第一层，取代份额决定的切点。所有模型一个标志。 |
 | `--diag-gpu-same` | serve | Flash-Next 配合 `gpu-mode split` 和 `--diag-gpu-cut L`：切分的两个阶段都在 GPU 0 上运行，作为切分的参考。 |

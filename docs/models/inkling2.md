@@ -224,7 +224,7 @@ outside `gpu-mode split`, the slots whose own buffers and the batch's shared one
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
 while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
 (prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
-([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
+([batched decoding](../architecture/batching/index.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
 from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
 grid beside the other slots' windows ([continuous batching](../architecture/continuous.md)), staging its RAM experts from RAM.
 A request alone in its slot gives the same greedy tokens as with one slot, and requests decoding together each give the

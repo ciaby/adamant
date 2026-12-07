@@ -4,7 +4,7 @@
 
 How a run uses more than one card, for engine contributors. The user picks the cards and the mode; shared code places the work
 and reports it; each model fills a small contract per mode. The engine never prices or picks a mode, and a card is never left
-idle without the user having named it. Batching is built the same way (see [batching](batching.md)). The user-facing side is
+idle without the user having named it. Batching is built the same way (see [batching](batching/index.md)). The user-facing side is
 [configuration/gpus.md](../configuration/gpus.md).
 
 ## The settings

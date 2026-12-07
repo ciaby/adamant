@@ -4,7 +4,7 @@
 
 How a model's requests share the card without fixed slots, for engine contributors: requests are admitted as the KV pool
 has room, prompts read beside running requests' windows, and a short pool preempts the newest request instead of ending
-one. It builds on [batched decoding](batching.md): the rounds, the driver and the row-tagged window are those.
+one. It builds on [batched decoding](batching/index.md): the rounds, the driver and the row-tagged window are those.
 
 ## What changes for a model
 
@@ -57,7 +57,7 @@ newest-first preemption with preempted requests resuming before new ones) with t
   every routed expert is computed on one side, all on the GPU or all on the CPU; with experts split between VRAM and RAM (an
   expert cache, the CPU pool, the PCIe share) a token's bits can depend on where its experts ran, which depends on the cache's
   history, so outputs can differ in the last bits between runs and between alone and batched
-  ([batching.md](batching.md#lossless-identity)).
+  ([batching](batching/identity.md#lossless-identity)).
 - **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
@@ -194,7 +194,7 @@ slot waits for another's turn.
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) where that measured more tokens a ms |
-| `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
+| `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching/index.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Flash-Next with slots that take turns) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |

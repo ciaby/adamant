@@ -78,7 +78,7 @@
   专家散布在每一层的模型没有连续的 peer 块。用 `--diag-gpu-check` 和
   `tools/gpu_identity.py` 对单卡检查它（[多 GPU](../../architecture/multi-gpu.md)）。
 - 一次穿过权重时的多个槽位：从 `model::BatchSession` 派生 session，写它的 hook 并运行批处理检查，见
-  [批处理解码](../../architecture/batching.md#adding-batching-to-a-model)；然后从 KV pool 支撑缓存，并从 `ModelAdapter::pool_slots`
+  [批处理解码](batching/adding.md)；然后从 KV pool 支撑缓存，并从 `ModelAdapter::pool_slots`
   返回槽位，见 [连续批处理](../../architecture/continuous.md#porting-a-model)。
 - 有自己快路径的模型从 `serve::Runtime` 和 `serve::Request` 派生；见 `src/models/qwen4exp/`。
 - 由 GDN 和门控注意力层组成的 dense 模型（Qwen3.5 系列）只需要把它的 pack 读入 `dense::Geometry` 和 `dense::Weights`

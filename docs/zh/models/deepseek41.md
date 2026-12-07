@@ -131,7 +131,7 @@ basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 
 ## 并行槽位
 
-槽位经由共享批处理驱动共享一个 decode 流（[批处理](../architecture/batching.md)），与所有模型一样：一轮把忙碌
+槽位经由共享批处理驱动共享一个 decode 流（[批处理](../architecture/batching/index.md)），与所有模型一样：一轮把忙碌
 槽位的窗口作为一个至多 64 行的批运行，每个槽位的窗口至多 8 行。注意力的投影（窗口 latent、query 路径、分组输出）
 对每一行运行一次，每个槽位的环、压缩器、indexer 与稀疏注意力在它自己的会话上；批的路由专家是一次查找，每个不同
 的专家在路由到它的行上计算一次。有损路由标志对批的行的路由与对单个窗口相同。每个槽位像单流一样起草，从 drafter

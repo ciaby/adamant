@@ -3,7 +3,7 @@
 [English](../../architecture/continuous.md)
 
 模型的请求如何在没有固定槽位的情况下共享显卡，面向引擎贡献者：请求在 KV 池有空间时被接纳，提示词在运行中请求的窗口旁边读取，
-池短时抢占最新的请求而不是结束一个。它建立在[批处理解码](batching.md)之上：轮、驱动和带行标签的窗口都是那里的。
+池短时抢占最新的请求而不是结束一个。它建立在[批处理解码](batching/index.md)之上：轮、驱动和带行标签的窗口都是那里的。
 
 ## 模型有哪些改变
 
@@ -151,7 +151,7 @@ session。步策略是 vLLM 的 chunked prefill：每轮 `rows` 行后，chunk �
 | `prefill_window_rows()`、`prefill_beside_rows()`、带 `r.beside` 的 `prefill_chunk(r)` | 规范网格、在窗口旁边读取的最短 chunk，以及在窗口旁边的读取 |
 | `batch_rows()`、`round_rows(slots)`、`ModelAdapter::max_slots()` | 批处理窗口持有的行、这么多槽位的一轮填充的草稿行、最多的槽位 |
 | `measured_rounds()` | 引擎按测得的代价把一轮切成组（`GroupPolicy`）、并在测得每毫秒更多 token 时让它每槽位运行一行（`SpecPolicy`）时为 true |
-| `BatchSession` 钩子（`batch_stage`、`batch_forward`、……） | decode 行，如[批处理解码](batching.md)中 |
+| `BatchSession` 钩子（`batch_stage`、`batch_forward`、……） | decode 行，如[批处理解码](batching/index.md)中 |
 | `round_begin(slots)` | 一轮的窗口之前模型的工作（自适应层跟随槽位路由什么）；模型的轮是逐个窗口时也运行（`batch_rows` 0） |
 | `slot_logit_bias()` | 每个槽位自己的 `logit_bias` 适用于它的窗口时为 true（槽位轮流的 Flash-Next） |
 | `draft_batch(peers, anchors, pos, n, count)` | 在 drafter 可以的地方，一趟里每个槽位的草稿 |
