@@ -12,11 +12,13 @@ Flash-Next 在哪里舍入、每种舍入要付出多少代价。方法与参考
 
 - **起草不改变输出**，除非设置了 `--relaxed-drafting`。层级固定时，两个被测试的 pack（IQ3_XXS 与 IQ3_S）上
   275 条贪心 prompt 全部 275 条给出相同的 token，并且每个全词表 logit 行都逐位相同。
-- **有损标志需显式开启：** `--relaxed-drafting`、`--route-prior`、`--route-tail-skip`。每个都会出现在同一条启动警告里。
+- **有损标志需显式开启：** `--relaxed-drafting`、`--route-prior`、`--route-tail-skip`。每个都会出现在同一条启动警告里，
+  `basalt-bench` 也会显示它；它把这样的运行标记为 LOSSY，社区运行拒绝它们。
 - **比 llama.cpp 更接近 BF16。** 同样的 Q8_0 权重，对照 BF16 参考基准：llama.cpp 得 KLD 0.0325、top-1 93.98%；
   Basalt 的 Q8_0 pack 得 KLD 0.0200、top-1 95.34%。
 - **只量化一次。** GGUF pack 保留其 block。NVIDIA NVFP4 pack 逐位保留 NVIDIA 的专家码与缩放因子，并把每个稠密
-  张量从 BF16 量化一次。
+  张量从 BF16 量化一次。来自 FP4-Local checkpoint 的 pack 以同样方式保留其专家码与缩放因子（CSF 缩放在 decode
+  中逐位流式），把每个 MXFP8 投影在精确扩到 f32 之后量化一次，并把 NVFP4 n-gram 表存为 Q8_0。
 - **默认配置下只有一种舍入带来可测量的质量代价：** Q6_K 稠密投影，对照 NVIDIA 的精度约 0.006 KLD 与 0.3 到 0.6 个
   top-1 百分点。其余一切都约 0.001 或更低。
 
@@ -26,14 +28,23 @@ Flash-Next 在哪里舍入、每种舍入要付出多少代价。方法与参考
 |---|---|---|
 | 路由专家（GGUF pack） | 逐字节的 GGUF block；跨层混合类型，也可在一层内混合（UD-IQ1_S：IQ2_S gate、IQ2_XXS up） | q8_1 激活，dp4a 或 int8 mma，fp32 缩放因子 |
 | 路由专家（NVFP4） | NVIDIA 的 E2M1 码与 UE4M3 缩放因子，4.5 bit/权重；FP32 尾部 `{s_gate, s_up, s_down}` | q8_1 激活，每 16 值子块精确 int32，fp32 缩放因子；尾部在 fp32 中施加 |
+| 路由专家（[EXL3 pack](exl3.md)） | checkpoint mul1 trellis 与 fp16 sign-and-scale 向量 | 每个专家与矩阵做 fp32 Hadamard 变换。GPU 用 fp16 高低位激活与 fp32 MMA 求和。CPU 用 int16 激活与 int32 块求和。 |
 | 稠密投影（attention、GDN qkv/z/out、QSA） | Q8_0（NVFP4 pack 中是 Q6_K；其他 pack 中是 Q4_K/Q5_K/Q6_K） | q8_1 激活，int8 tensor-core 点积，每 32 块精确 int32 |
 | Router、GDN alpha/beta、indexer、PLE key/value | 按存储的 BF16 | fp32 激活与求和 |
 | 超连接 | int8 副本，每 32 个输入一个 fp16 缩放因子（`hc8`）；hc 读取使用 fp32 激活 | fp32 求和；up 积使用 fp16 高低位 mma |
 | Token embedding | GGUF 类型；每个 token 有一行反量化到 fp32 | fp32 |
 | 输出头 | Q8_0（NVFP4 pack）或 Q6_K（IQ3_S pack） | verify 中分两阶段，见[输出头](#两阶段验证头) |
 | 草稿器 | Q8_0 与 BF16 稠密；专家 Q2_0 常驻 VRAM | 只提出候选；由 verify 决定 |
-| KV cache | fp16（默认）、int8（每 64 个值一个 fp16 缩放因子）、q4_0、k8v4 | K/V 反量化到 fp32；分数与 softmax 为 fp32 |
+| KV cache | fp16（默认）、int8（每 64 个值一个 fp16 缩放因子）、q4_0、k8v4、k8v5（实验性） | K/V 反量化到 fp32；分数与 softmax 为 fp32 |
 | GDN 状态与卷积历史 | fp32 | fp32 |
+
+`q4_0` 融合 K/V 后处理（norm、RoPE、Hadamard 旋转与 Q4_0 打包），并使用与 `int8` 相同的 decode attention 启动。
+Attention 把打包的行直接拷入共享内存，再在寄存器里解开，做 FP32 点积与 value 累加。它跨两个 KV head 每个被选中
+的 cell 读 576 字节，而 `int8` 为 1,056。流式缓存（`--kv-resident`）走逐 token 路径，并同样写主机副本。
+
+随机 Q4_0 attention 输出与 GPU 参考逐位一致，对照双精度 CPU 参考的最大绝对误差为 1.8e-8（`q4_attn_bench`）。
+融合的 Q4_0 前奏用 warp shuffle 旋转 Q、K 与 V，并跨 warp 一起交换 K 与 V；旋转后的 Q/K 与打包的 K/V block 与
+分离的 kernel 逐位一致（`qsa_dec_fused_parity`）。
 
 decode 的激活在每个量化 matmul 中都取 int8（q8_1）。hc 读取保持 fp32（llama.cpp 把它量化到 Q8_0）。
 
@@ -45,7 +56,9 @@ gather，于是读取的行是 8-bit 而非 4.5-bit，而 pack 自己的行根�
 
 GPU 专家在每个层级上运行同样的 kernel，所以同一个专家在任一张卡上给出同样的位。CPU 专家用 ggml 的 `vec_dot_type`
 量化激活（i-quant gate/up 为每 256 值 Q8_K，down 为 Q8_0）。它们把一层路由输出的约 1% 舍入得不同，所以专家坐在哪里
-会改变末位。做一致性检查时请固定 `--adapt-swaps 0 --peer-adapt-swaps 0`。
+会改变末位。做一致性检查时请固定 `--adapt-swaps 0 --peer-adapt-swaps 0`，或让两边都带 `--reproducible` 运行：
+它保留自适应放置，但把决定取自固定成本，于是一个一个回放的贪心请求以同样方式放置它们的专家。它改变的是
+哪条路径计算一个专家，而不是任一路径的算术。
 
 ### Prefill
 
@@ -60,7 +73,7 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--sh
 | 路由专家，MMQ | q8_1 激活，int8 mma | int8 激活舍入（每种 MMQ 格式） |
 | 路由专家，NVFP4 | E2M1 码经 16 项 int8 表进入 tile；q8_1 激活，int8 mma，每 16 值子块精确 int32；尾部缩放因子在 SwiGLU 步骤中以 fp32 施加 | int8 激活舍入，与其他 MMQ 格式相同 |
 | 路由专家，CPU 池（小于 6,144 token 的 chunk） | ggml 点积，与 decode 的 RAM 层相同 | 上述 CPU 舍入 |
-| Attention | int8 KV：q 与 p 取 fp16，一次 fp16 mma，fp32 累加 | 输出与 FP64 参考相差在 1.5e-3 以内 |
+| Attention | int8 与 fp16 KV：q 与 p 取 fp16，一次 fp16 mma，fp32 累加（q4_0 KV：hi + lo 两个 fp16 部分） | 输出与 FP64 参考相差在 1.5e-3 以内 |
 | GDN | 分块 delta 规则，每 chunk 16 个 token；状态与门为 fp32；BF16 与 TF32 tensor core | 输出取决于 16-token 网格落在哪里（约 1e-3 相对） |
 
 舍入随分块移动：`--prefill auto` 每个 chunk 至多读 16,384 个 token（NVFP4 为 32,768），K/V 的舍入跟随 chunk 边界。
@@ -75,6 +88,22 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--sh
 |---|---|
 | CPU 份额 0（全 GPU）对 1（全 CPU），NVFP4 DQ6_K，20 个 chunk | PPL 2.3046 / 2.3068，KLD 0.07337 / 0.07085，top-1 93.04% / 93.12%；配对 +0.0025 [-0.0005, +0.0055] |
 | K-quant MMQ 对 FP16 路径 | 相对 RMS 1.08e-2 对 5e-4（MMQ 带 int8 激活舍入）；100-chunk 门槛在运行噪声内 |
+
+## QAD checkpoint
+
+[QAD pack](../model-file/qwen38-flash-next.md#flash-next-qad-pack) 逐位保留路由专家，并把 checkpoint 的 MXFP8 投影与
+NVFP4 共享专家重新量化为 Q6_K。门槛：100 个 chunk，400 W + 180 W，层级固定，int8 KV；decode 是两张卡上的
+`basalt-bench`，int8 KV。
+
+| Pack | PPL | KLD 均值 | top-1 相同率 | decode |
+| --- | --- | --- | --- | --- |
+| NVFP4 | 3.3076 | 0.0628 | 91.55% | 484 tok/s |
+| QAD | 3.1516 | 0.0833 | 90.49% | 470 tok/s |
+| QAD，Q8_0 稠密 | 3.1552 | 0.0794 | 90.78% | 469 tok/s |
+
+QAD 对 NVFP4，配对：dKLD +0.0205 [+0.0175, +0.0236]，dNLL -0.048 [-0.055, -0.041]。Q6_K 重新量化占该 KLD 的
++0.0039 [+0.0025, +0.0053]；其余来自 checkpoint，蒸馏使它在 wikitext 上更尖锐、离 BF16 模型更远。在一张
+RTX 5090 上 decode 相同（355 对 357 tok/s）。
 
 ## 实测成本
 
@@ -93,6 +122,7 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--sh
 | 进入路由专家的 int8 激活（W4A8） | +0.0002 [-0.0008, +0.0012] | -0.15 | 无损 |
 | fast math 与近似内建函数 | -0.0003 [-0.0012, +0.0006] | +0.11 | 无损 |
 | int8 KV 对 fp16 KV | +0.0000 [-0.0010, +0.0010] | +0.15 | 无损 |
+| fp16 KV prompt attention，一次 fp16 mma 对 hi + lo 部分 | -0.0003 [-0.0012, +0.0006] | -0.09 | 无损 |
 | k8v4 KV | +0.0056 [+0.0038, +0.0073] | -0.20 | 可测量 |
 | q4_0 KV | +0.0093 [+0.0074, +0.0112] | -0.38 | 可测量 |
 | CPU 层对 GPU 层（98.8% 的行在 CPU 上） | -0.0005 [-0.0015, +0.0005] | +0.28 | 无损 |
@@ -106,11 +136,44 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--sh
 对 0.06213，top-1 92.55% 对 91.59%。去掉每一种舍入使 KLD 下降约 0.009（15%）。仅 Q8_0 稠密的 pack 就贡献了其中的
 -0.0059。Q8_0 稠密的 pack 在 prose 上约慢 7%，在 struct 上慢 3%。
 
+### K8V5 实验（单张 RTX 5090，475 W）
+
+`--kv k8v5` 是旋转的 Q8_0 K 加旋转的 Q5_1 V（每 cell 928 字节）。在 `Qwen3.8-FN-NVFP4.v2` 上测量，100 个
+512-token 的 wikitext chunk，T 3 验证窗口，`--spec 5`，关闭自适应，并固定 `--expert-cache 9000`：没有固定的
+槽位数时，自动层级按空闲 VRAM 给自己定容，放置在进程之间移动，行不再可比。
+
+| 格式 | KLD 均值 | KLD p99.9 | Top-1 | PPL | KV pool |
+|---|---:|---:|---:|---:|---:|
+| fp16 | 0.06231 | 1.888 | 91.74% | 3.3008 | 2,048 B/cell |
+| int8 | 0.06198 | 1.767 | 91.76% | 3.3050 | 1,056 B/cell |
+| k8v5 | 0.06267 | 1.955 | 91.64% | 3.3068 | 928 B/cell |
+| k8v4 | 0.06775 | 1.813 | 91.33% | 3.3173 | 816 B/cell |
+
+在 100 个 chunk 上配对，95% chunk-bootstrap 区间：
+
+- k8v5 对 int8：dKLD +0.0007 [-0.0009, +0.0021]，top-1 -0.12 [-0.37, +0.15] 百分点：无损。
+- k8v5 对 fp16：dKLD +0.0004 [-0.0011, +0.0017]，top-1 -0.09 [-0.34, +0.17] 百分点：无损。
+- k8v5 对 k8v4：dKLD -0.0051 [-0.0068, -0.0035]，top-1 +0.31 [+0.04, +0.60] 百分点：k8v5 更好。
+
+分配差与格式精确吻合：在 4,096 个 cell 上，QSA 层比 k8v4 的 pool 多 5,505,024 B、比 int8 的少 6,291,456 B，
+即 12 层 4,096 个 cell 上每 cell 112 B 与 128 B。p99.9 比 int8 的高 10.7%，而均值无法区分，最大值低于 int8
+（19.86 对 20.06）。验证窗口宽度不改变输出：T 1 与 T 5 对 T 3 是 5,100/5,100 行逐位相等，层级固定时同一格式
+的两次运行逐行相同。
+
+同样设置下的吞吐（16K prefill，然后是 decode fixture）：prefill 7,202 tok/s，对 k8v4 的 7,181 与 int8 的
+7,837；struct decode 457 tok/s，对 444 与 484。struct 上与 int8 的 5.6% 差距来自融合的验证窗口 kernel
+（`qsa_dec_attn`，为 int8 与 q4_0 扩展过，但没有为 k8v5 扩展——k8v5 像 k8v4 一样用批处理 decode reader）；
+搬运的字节比 int8 的低 12%。
+
 UD-IQ1_S，按发布原样转换（第 18 层：IQ2_S gate、IQ2_XXS up；每一半走各自格式的 kernel，位与统一层的行相同）：
 PPL 3.4049，KLD 0.2676，top-1 82.76%（100 个 chunk，T 3，int8 KV，专家常驻）。
 
 Q5_0 的几行：UD-Q3_K_XL 上 KLD 0.0943 对 0.0948，UD-Q2_K_XL 上 0.1520 对 0.1517，层级自动定容。device-planned
 尾部只有在每层的专家格式都在其中时才运行，所以在这两个 pack 上 decode 的舍入与 prompt 的一起移动。
+
+IQ2_S、IQ3_XXS 与 IQ3_S 的 gate/up 配 Q5_1 down 可以用 device-planned 尾部。在混合的 IQ3_S-Q4 pack 上，启用这些
+对会改变 decode 路径。层级固定时，BF16 门槛（100 个 chunk，T 3，INT8 KV）测得 PPL 3.23857 到 3.24341，平均
+KLD 0.0954673 到 0.0954654，top-1 一致率 89.8314% 到 89.8471%。
 
 ## 6-bit 稠密投影
 
@@ -188,18 +251,35 @@ NVFP4 pack 的默认 `DQ6_K` 把 attention 的 q/k/v/o、GDN 的 qkv/z/out 与�
 25,500 行上没有 argmax 变化。Q8_0 两阶段头每个窗口 350 us，而 Q8_0 头为 439 us（NVFP4，冷 prose，400 W + 180 W）。
 层级固定时，贪心输出与精确头逐 token 相同。
 
+## 多张卡
+
+两张卡对一张卡的 `gpu-mode peer`（经 decode 路径的 BF16 KLD，100 个 chunk，`--kv int8`，窗口 3）：0.06174 对
+0.06221（配对差异 -0.0005 [-0.0013, +0.0004]），top-1 91.84% 对 91.80%。peer 的提示词阶段运行每张卡自己的
+cuBLAS 算法；`--diag-main-card-bits` 给它们主卡的算法，这时阶段逐位（[诊断](../configuration/diagnostics.md)）。
+`gpu-mode split` 对 `--diag-gpu-same` 在同一标志下逐位，token 与 logits 都是。
+
 ## 两卡之间的 GDN 切分
 
 对等卡快于主卡时，每个 GDN mixer 可以按 key head 切分。切分改变归约顺序，所以输出的末位会变。对照 BF16 参考基准的
 质量，交换卡序（对等卡 400 W），NVFP4，20 个 chunk，整个 mixer 对切分：PPL 2.3129 / 2.2999，KLD 0.07294 / 0.07262，
 top-1 92.94% / 92.96%。配对 KLD 差异为 -0.00032 ± 0.0014。对等卡更慢时不切分，输出与不切分时逐位相同。
 
+## 视频输入
+
+视频以 transformers 的 Qwen3VLVideoProcessor 准备好的样子到达编码器。在四个片段上，采样的帧、画布、分组与时间戳
+相同。归一化后的像素值在一个 uint8 步长以内：320x240 与 640x360 源上分别有 0.016% 与 0.007% 的值差一步，
+720x358 源上有 0.1%（14.9 M 中有 40 个差两步）。帧用它们自己的颜色矩阵转成 RGB，PyAV 的也这样。不同的是
+resize：图像路径的 Pillow 风格 bicubic 对 torchvision 的浮点抗锯齿 bicubic。
+
+一组的两帧相隔走 patch embedding 的两个时间抽头（W0 a + W1 b，对双精度相对 L2 为 6e-7 到 9e-7）。一张图保留
+求和后的抽头。在 prompt 里，模板的整个视频标记变成逐组的 `<t seconds>` 文本与填充，按模型发布时的处理器
+（transformers 4.57.1）写它的方式。
+
 ## 有损路由标志
 
-默认关闭，从不被自动选中；这两个标志都需要 device-planned MoE tail。两者对任一 GPU 层持有的专家都生效。
-
-- `--route-prior LAMBDA`（不带值时 0.5）：挑选专家时，就好像 GPU 已持有的专家的路由 logit 都加了 LAMBDA。
-- `--route-tail-skip R`（不带值时 9）：当指名某个专家的每一项按权重排序都在 R 或更低时，跳过任何 GPU 都没有的这个专家。
+这两个标志在每个 MoE 模型上做什么：[质量](quality.md#有损路由标志)。在 Flash-Next 上它们需要 device-planned
+MoE tail，`--route-prior` 给 router logit 加 LAMBDA（其 softmax 的 log 概率；不带值时 0.5）。`--route-tail-skip`
+单独使用时是 R 9（k = 10）。
 
 质量门槛（100 个 chunk，400 W + 180 W，int8 KV，两个标志同时开启）与 prose decode：
 
@@ -213,4 +293,4 @@ top-1 92.94% / 92.96%。配对 KLD 差异为 -0.00032 ± 0.0014。对等卡更�
 | Q8_0 | 关 | 3.282 | 0.0197 | 95.39% | 112.4 |
 | Q8_0 | 16 / 1 | 8.873 | 1.2338 | 62.26% | 274.9 |
 
-这两个标志的速度来自更少的未命中，所以它随 VRAM 之外专家的份额增长，误差也随之增长。不带值的默认值没有测量。
+这两个标志的速度来自更少的未命中，所以它随 VRAM 之外专家的份额增长，误差也随之增长。标志不带值时的默认参数没有测量。
