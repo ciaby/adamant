@@ -334,10 +334,12 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return false;
     }
     cudaMemset(picks_, 0, (size_t) (RB + 64) * 4);
-    // the window gemm's workspace: every call shape, for the most rows a call takes
+    // the window gemm's workspace: every call shape, for the most rows a call takes. A format this build has no kernel
+    // for is skipped: it is never stored nor run, and sizing for it would refuse the start.
     size_t need_p = 0, need_t = 0;
     auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
         for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
+            if (!wg::format_supported(f)) continue;
             wg::Call cl;
             cl.fmt = f;
             cl.K = K;

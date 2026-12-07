@@ -27,6 +27,18 @@ enum class Format {
              // rounds to bf16
 };
 
+/// Whether this build carries a format's kernels: NVFP4's codes convert with instructions only a Blackwell build has,
+/// so an Ada/Ampere build refuses them. A caller that sizes for every format a model might store asks this first, since
+/// workspace_need resolves the call's kernel and an unsupported format has none to size with.
+constexpr bool format_supported(Format f) {
+#if BASALT_CUDA_CC >= 120
+    (void) f;
+    return true;
+#else
+    return f != Format::Nvfp4;
+#endif
+}
+
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
 
