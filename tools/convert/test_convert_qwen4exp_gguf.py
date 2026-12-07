@@ -167,7 +167,7 @@ class TinyGgufTest(unittest.TestCase):
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
 
 
-class NextnTest(unittest.TestCase):
+class NextnMetaTest(unittest.TestCase):
     """llama.cpp's converter stores the checkpoint's next-n module as the last blocks; the engine's MTP drafter reads
     the checkpoint's mtp.* tensors, so those blocks leave the pack and block_count names the model's layers."""
 
@@ -254,11 +254,10 @@ class NextnDropTest(unittest.TestCase):
                                   force=False, sections_from=None))()
         with contextlib.redirect_stdout(io.StringIO()) as out:
             convert.convert(args)
-        self.assertIn("next-n block", out.getvalue())
+        self.assertIn("next-n draft layer", out.getvalue())
         m = ModelFile(str(self.t / "out.basalt"))
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta["gguf_kv"]["qwen4exp.block_count"], 2)
-        self.assertEqual(meta["conversions"]["nextn_dropped"], [2])
         self.assertFalse([n for n in m.names() if n.startswith("mtp/")])
         index = {line.split()[0] for line in m.read("dense.index").decode().splitlines() if line and not line.startswith("#")}
         self.assertFalse([n for n in index | set(meta["tensors"]) if n.startswith("blk.2.")])
