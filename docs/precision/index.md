@@ -11,6 +11,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md): stages, prefill, the measured costs, drafting and the lossy flags.
 - [Flash-Next EXL3 packs](exl3.md): the expert format, kernel parity, and measured quality and speed.
+- [K8V5 KV](k8v5.md): the rotated Q8_0 K plus Q5_1 V formats, measured on a single RTX 5090.
 - [DeepSeek-V4.1-Flash](deepseek41.md): stages, the prompt path, verify windows, quality against its BF16 reference and the lossy
   routing flags.
 - [Calibrated NVFP4 packs](calibrated-nvfp4.md): routed experts rounded against their inputs' statistics (weighted scales, GPTQ error

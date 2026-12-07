@@ -10,6 +10,7 @@
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md)：各阶段、prefill、实测成本、起草与有损标志。
 - [Flash-Next EXL3 packs](exl3.md)：专家格式、kernel 一致性与实测的质量和速度。
+- [K8V5 KV](k8v5.md)：旋转 Q8_0 K 加 Q5_1 V 格式，在单张 RTX 5090 上测量。
 - [DeepSeek-V4.1-Flash](deepseek41.md)：各阶段、提示词路径、校验窗口、相对其 BF16 参考的质量与有损路由标志。
 - [校准的 NVFP4 packs](calibrated-nvfp4.md)：路由专家按其输入的统计舍入（加权缩放、GPTQ 误差反馈，在 GPU 上），如何构建一个，以及它给 Qwen4-35B-A3B 带来什么。
 - [Qwen3.8-27B](qwen38-27b.md)：稠密栈的舍入与相对其 BF16 参考的质量。
