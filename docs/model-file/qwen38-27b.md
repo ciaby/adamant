@@ -1,5 +1,7 @@
 # Qwen3.8-27B pack
 
+[简体中文](../zh/model-file/qwen38-27b.md)
+
 The published pack comes from QUASAR's quantization-aware NVFP4 checkpoint
 ([QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4), revision `4a22293a`,
 Apache-2.0, every projection NVFP4 in compressed-tensors' form) alone, no base pack: tokenizer, metadata, MTP layer and vision

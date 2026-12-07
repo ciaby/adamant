@@ -44,4 +44,4 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --
 
 ## Qwen4-35B-A3B pack
 
-Sections、调校过的专家与 int8 稠密副本：[Qwen4-35B-A3B pack](../model-file/qwen4-35b-a3b.md)。
+Sections、调校过的专家与 int8 稠密副本：[Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md)。

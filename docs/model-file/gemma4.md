@@ -1,5 +1,7 @@
 # Gemma 4 pack
 
+[简体中文](../zh/model-file/gemma4.md)
+
 From Google's BF16 checkpoint alone ([google/gemma-4-26b-a4b-it](https://huggingface.co/google/gemma-4-26b-a4b-it),
 [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) or
 [google/gemma-4-12B-it](https://huggingface.co/google/gemma-4-12B-it)), with its assistant drafter (the same name with

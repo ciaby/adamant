@@ -1,5 +1,7 @@
 # Flash-Next packs
 
+[简体中文](../zh/model-file/qwen38-flash-next.md)
+
 ## Flash-Next NVFP4 pack
 
 The official file is NVIDIA's checkpoint ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4),

@@ -1,5 +1,7 @@
 # Inkling 2 Mini pack
 
+[简体中文](../zh/model-file/inkling2.md)
+
 The packs (`Inkling-2-Mini-NVFP4-DQ8.basalt` and `Inkling-2-Mini-NVFP4-MX8.basalt`) come from Thinking Machines Lab's official release alone
 ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), Apache-2.0): both safetensors files
 (`model` and the DSpark drafter `mtp`), `config.json`, `hf_quant_config.json`, the tokenizer files and the chat template. No other

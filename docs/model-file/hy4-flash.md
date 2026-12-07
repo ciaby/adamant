@@ -1,5 +1,7 @@
 # Hy4-flash packs
 
+[简体中文](../zh/model-file/hy4-flash.md)
+
 ## Hy4-flash NVFP4 pack
 
 The NVFP4 pack (`Hy4-flash-NVFP4.basalt`) comes from Tencent's

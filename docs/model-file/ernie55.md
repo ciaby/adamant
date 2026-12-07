@@ -1,5 +1,7 @@
 # ERNIE-5.5-Flash pack
 
+[简体中文](../zh/model-file/ernie55.md)
+
 The pack (`ERNIE-5.5-Flash-Preview-MXFP4.basalt`) is built directly from Baidu's
 official Hugging Face release ([baidu/ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview), Apache-2.0
 preview weights): safetensors shards, `config.json`, `generation_config.json`, tokenizer files, and the bundled `model.mtp.*`

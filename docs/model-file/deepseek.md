@@ -1,5 +1,7 @@
 # DeepSeek packs
 
+[简体中文](../zh/model-file/deepseek.md)
+
 ## DeepSeek pack
 
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.

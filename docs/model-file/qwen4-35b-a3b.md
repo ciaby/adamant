@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B pack
 
+[简体中文](../zh/model-file/qwen4-35b-a3b.md)
+
 `Qwen4-35B-A3B-NVFP4.basalt` is built from Qwen's official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)) and
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)). Five
 steps, each reading what the one before wrote:
