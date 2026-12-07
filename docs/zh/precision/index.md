@@ -19,6 +19,6 @@
 - [Inkling 2 Mini](inkling2.md)：权重、各阶段、注意力缓存与相对其参考的质量（该发布把专家反量化到 BF16，不是真正的 BF16 模型）。
 - [Gemma 4](gemma4.md)：权重、各阶段、注意力缓存、相对其 BF16 参考的质量（含 CPU 专家）。
 - [ERNIE-5.5-Flash](ernie55.md)：权重、各阶段、HCA/MLA-DSA 注意力缓存、起草与有损路由标志。
-- [GLM-5.3-Flash](../../models/glm-5-3-flash.md)：它以什么精度计算、每种舍入的代价，在其指南中而非单独一页——相对 BF16 基准的质量、引擎对读取相同 IQ1_S 字节的 llama.cpp 的测量，以及两者旁边的 pack 张量审计（[一致性](../../models/glm-5-3-flash.md#parity)、[相对 BF16 参考](../../models/glm-5-3-flash.md#against-the-bf16-reference)）。
+- [GLM-5.3-Flash](../models/glm-5-3-flash.md)：它以什么精度计算、每种舍入的代价，在其指南中而非单独一页——相对 BF16 基准的质量、引擎对读取相同 IQ1_S 字节的 llama.cpp 的测量，以及两者旁边的 pack 张量审计（[一致性](../models/glm-5-3-flash.md#一致性)、[相对 BF16 参考](../models/glm-5-3-flash.md#相对-bf16-参考)）。
 - [质量如何测量](quality.md)：套件简介、有损路由标志、贪心一致性与 wikitext KLD（其 BF16 基准与复现命令）。
 - [质量套件](quality-suite.md)：质量度量。聊天对话上存储的 BF16 参考，按 KLD、top-1 与 PPL 比率打分，带对话 bootstrap 误差条、配对 A/B 与一个 smoke 切片。

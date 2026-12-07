@@ -1,5 +1,7 @@
 # DeepSeek-V4.1-Flash precision
 
+[简体中文](../zh/precision/deepseek41.md)
+
 Where DeepSeek rounds and how its output compares. Guide: [DeepSeek](../models/deepseek41.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 

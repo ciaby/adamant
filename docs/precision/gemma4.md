@@ -1,5 +1,7 @@
 # Gemma 4 precision
 
+[简体中文](../zh/precision/gemma4.md)
+
 Where Gemma 4 rounds and how its output compares. Method: the [quality suite](quality-suite.md). Guide:
 [Gemma 4](../models/gemma4.md).
 

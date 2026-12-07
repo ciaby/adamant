@@ -1,5 +1,7 @@
 # Qwen3.6-35B-A3B precision
 
+[简体中文](../zh/precision/qwen36-35b-a3b.md)
+
 What the `qwen35moe` pack costs against the BF16 model. What each stage stores and where it rounds is in
 [compute detail](qwen35moe.md); the method is the [quality suite](quality-suite.md).
 

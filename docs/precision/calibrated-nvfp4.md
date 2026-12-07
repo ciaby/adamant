@@ -1,5 +1,7 @@
 # Calibrated NVFP4 packs
 
+[简体中文](../zh/precision/calibrated-nvfp4.md)
+
 A BF16 or FP8 checkpoint's routed experts are rounded to NVFP4 by the converter. By default each 16 values take the UE4M3
 scale with the least squared error, chosen from half to four times amax / 6. This needs no data and is deterministic.
 A calibrated pack rounds the same experts against statistics of the inputs those experts see. The format, the byte layout

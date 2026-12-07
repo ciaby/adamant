@@ -1,5 +1,7 @@
 # Qwen3.6-35B-A3B precision
 
+[简体中文](../zh/precision/qwen35moe.md)
+
 What the `qwen35moe` model computes in, where it rounds, and how far that is from the BF16 model. The method:
 [how quality is measured](quality-suite.md); the numbers are on the [model's page](qwen36-35b-a3b.md#quality-against-bf16).
 

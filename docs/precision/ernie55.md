@@ -1,5 +1,7 @@
 # ERNIE-5.5-Flash precision
 
+[简体中文](../zh/precision/ernie55.md)
+
 Where ERNIE-5.5-Flash rounds and how its output compares. Guide: [ERNIE-5.5-Flash](../models/ernie55.md).
 Method: the [quality suite](quality-suite.md).
 

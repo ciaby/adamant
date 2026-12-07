@@ -1,5 +1,7 @@
 # EXL3 packs
 
+[简体中文](../zh/precision/exl3.md)
+
 Flash-Next packs built with `convert.py --exl3` run routed experts in EXL3 form. Guide: [Flash-Next](../models/qwen38-flash-next.md).
 Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack).
 Method: [wikitext KLD](quality.md#wikitext-kld); the [quality suite](quality-suite.md) has no Flash-Next reference yet.

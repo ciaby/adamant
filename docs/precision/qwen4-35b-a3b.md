@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B precision
 
+[简体中文](../zh/precision/qwen4-35b-a3b.md)
+
 What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where each stage rounds is Flash-Next's
 ([compute detail](qwen38-flash-next.md#where-each-stage-rounds)) at this model's widths; the method is the
 [quality suite](quality-suite.md).

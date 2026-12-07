@@ -1,5 +1,7 @@
 # Quality suite
 
+[简体中文](../zh/precision/quality-suite.md)
+
 The quality suite is how Basalt measures the quality of a model's weights, kernels and options: mean KLD, top-1 agreement and
 the PPL ratio against a stored BF16 reference, on chat conversations, through the same decode path that serves requests. Its scripts
 are in `tools/quality_suite/`. The KLD numbers on some model pages come from [wikitext KLD](quality.md#wikitext-kld).

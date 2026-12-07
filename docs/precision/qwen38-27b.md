@@ -1,5 +1,7 @@
 # Qwen3.8-27B precision
 
+[简体中文](../zh/precision/qwen38-27b.md)
+
 What the dense stack computes in, where it rounds, and what that costs against the BF16 model.
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
