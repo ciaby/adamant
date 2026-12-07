@@ -72,3 +72,25 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 `POST /v1/load` with `{"model": NAME}` swaps ahead of a request. `/health` and `/metrics` show the swap's progress. The console prints
 `[server] swap: Flash-Next -> Flash-Next-Q8, 2 waiting`.
+
+## Parking models in RAM
+
+`model-cache-mib` (server section or command line, off by default) keeps a model the router switches away from in RAM. Its engine is
+put to sleep as `idle-sleep` does it: the VRAM is freed, the process, its RAM copy of the experts and its conversations stay, and the
+driver holds the rest of its GPU state in RAM. Its next turn wakes it, a RAM-to-VRAM copy in place of a load from the SSD, with the
+same state it had. A swap pays for the model it parks (the driver copies its GPU state to RAM) and for the one it wakes (the copy
+back), so parking gains most for a model that loads slowly, such as one with many experts to read, and little for one a fast drive
+loads in seconds. The budget counts what each parked model holds in RAM (its process and the GPU state the driver moved), not the
+size of its file.
+
+- A swap parks the model it leaves when its state fits: within the budget, with 8 GiB of RAM still free once the state is held (as
+  for `idle-sleep`), and above the floor, which is the highest `ram-reserve-mib` of any model plus 1 GiB. Otherwise that model is
+  ended as without the setting, and the console says why (`not parked: ...`).
+- Parked models over the budget end least recently used first. A model that alone holds more than the budget is never parked.
+- While models are parked, the server checks the available RAM every 2 s; under the floor it ends the least recently used one
+  (`unparked ...`). The engines' own RAM guard then never has to act for the parked ones.
+- Ending a parked model drops the conversations it held only in RAM; those on disk (`conversation-cache-disk-mib`) stay. A parked
+  model that is stopped with the server writes its disk conversations as an engine does at exit.
+- Parked RAM is not free for the loaded model: engines size their RAM tiers from what is free when they load.
+- It needs two or more models. Windows (and any machine whose driver cannot suspend a process) refuses the setting at the start
+  (`idle-sleep` only warns there). The start prints `parking`; `/v1/models` shows `parked_mib` for each model when it is on.

@@ -67,6 +67,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `lazy` | server | 开关 | 关闭 | 以未加载状态启动；第一个请求时加载。会丢掉 sidecar 编码器。 |
 | `idle-unload` | 条目 | 秒 | 关闭 | 空闲这么久后卸载。为其他程序让出 VRAM。 |
 | `idle-sleep` | 条目 | 秒 | 关闭 | 空闲这么久后睡眠：VRAM 释放、RAM 保留，几秒内唤醒。仅 Linux。[运行](../running.md#睡眠--idle-sleep) |
+| `model-cache-mib` | server | MiB | 关闭 | 把路由换出去的模型停放（park）在 RAM 里，所有停放的模型合计不超过这个 MiB 数（最近最少使用的先移出），换回来是 RAM 拷贝而不是从 SSD 加载。需要多个模型，仅 Linux。[模型](models.md#在-ram-中停放模型) |
 | `min-free-vram-mib` | 条目 | 整数 | 关闭 | 只有空闲 VRAM 达到这个量才加载未加载的模型；否则 503。 |
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |

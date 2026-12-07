@@ -139,7 +139,7 @@ API 的 `timings` 对象和对应的 `done` 行值是请求级的墙钟总量，
 （稠密模型没有可以先交回的缓存：驱动移走它全部的 GPU 状态，两张卡上就是两张卡的）。下一个请求几秒内唤醒它。
 仅 Linux。当 GPU 状态放不进空闲 RAM（还要留 8 GiB）时，服务器保持清醒。`--idle-unload` 改为结束进程。
 
-多个模型时，[`--model-cache-mib`](configuration/models.md) 以同样的方式把路由换出去的模型留在 RAM 里休眠，
+多个模型时，[`--model-cache-mib`](configuration/models.md#在-ram-中停放模型) 以同样的方式把路由换出去的模型留在 RAM 里休眠，
 于是它的下一轮唤醒它而不是加载它。
 
 ### 外部 GPU 所有权：`POST /sleep` 和 `POST /wake`
