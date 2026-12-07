@@ -90,4 +90,4 @@ prompt 切分保留了它基于权重元数据、独立于已移除的执行 API
 
 门槛尚未完成。kernel 一致性与内存、竞争、初始化、同步检查已在 sm_89 上通过；端到端质量
 结果与性能主张尚未确立。目前已取得的发展测量连同其功率上限与配置列在
-[README](../../../README.zh-CN.md#ada-上的实测)。
+[对比报告](../benchmarks/strata-comparison.md)。
