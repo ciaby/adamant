@@ -42,7 +42,7 @@ gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1)
 | [Qwen3.8-27B](../models/qwen38-27b.md#卡) | 2 卡：长提示词的最后几层 | 至多 8 卡 | 拒绝 |
 | [Inkling 2 Mini](../models/inkling2.md#两张卡) | 2 卡：从主卡溢出的专家 | 2 卡 | 拒绝 |
 | [ERNIE-5.5-Flash](../models/ernie55.md#卡) | 至多 4 卡：专家、每卡一个层块 | 2 卡 | 拒绝 |
-| [GLM-5.3-Flash](../models/glm-5-3-flash.md#两张卡) | 2 卡：专家、按 peer 的空间定大小的层块；sm_89 peer 配 `-DPEER_ADA=ON` | 拒绝 | 拒绝 |
+| [GLM-5.3-Flash](../models/glm-5-3-flash/two-cards.md) | 2 卡：专家、按 peer 的空间定大小的层块；sm_89 peer 配 `-DPEER_ADA=ON` | 拒绝 | 拒绝 |
 
 模型拒绝的模式是一个点名它能运行的模式的错误，例如 `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`。多于一个模式接受的最大卡数会被拒绝，并给出它能接受的最大数。一次运行一个模式。
@@ -119,7 +119,7 @@ peer 做什么与不做什么：
   5.5217，而同一批行的两次单卡运行在 92.55% 的挑选上一致。没有任何固定，这正是用户运行的：`basalt-bench`
   在交替臂的两个 1,200-token fixture 上读出 `conv` 上 15.2 对 **20.1** tok/s、`prose` 上 16.8 对 **23.2**
   （+32% 与 +38%），peer 从主机的路径上拿走 48% 的查找。层级冻结（peer 只计算它持有的专家）时，一次
-  decode 运行快 12.5%——冻结臂把 peer 低估 3 倍（[GLM-5.3-Flash](../models/glm-5-3-flash.md#两张卡)）。
+  decode 运行快 12.5%——冻结臂把 peer 低估 3 倍（[GLM-5.3-Flash](../models/glm-5-3-flash/two-cards.md)）。
 - **舍入：**peer 的提示词读取与单卡的不同只在求和顺序的舍入，与专家求和的任何重排相同。
   `--diag-main-card-bits` 让 Flash-Next 的其他卡计算主卡的位，这时提示词阶段逐位
   （[诊断](diagnostics.md)）。
