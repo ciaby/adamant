@@ -76,7 +76,7 @@ Flash-Next 读取文档（PDF、文本），其 drafter 默认开启。
 
 ## 视频
 
-Flash-Next 支持视频：在聊天消息中像图像一样指定视频，并需要 `--vision` 和机器上的 FFmpeg。它使用 NVDEC 在 GPU 上解码帧。请求如何指定视频及其限制：[视频](docs/zh/running.md#视觉vision)。
+Flash-Next 支持视频：在聊天消息中像图像一样指定视频，并需要 `--vision` 和机器上的 FFmpeg。它使用 NVDEC 在 GPU 上解码帧。请求如何指定视频及其限制：[视频](docs/zh/running.md#视频)。
 
 在 Ada 上，NVFP4 pack 经由整数 MMQ 路径运行，而不是原生 FP4 张量指令，因此其数值与 Blackwell 上的运行不同；IQ3_S、Q4_K 和 Q5_K 格式使用相同的 kernel。`Qwen3.8-FN-GSQ-RCO-IQ3_S` 是上述测量所用的量化，也是 24 GB 显卡的推荐起点。可以从 GGUF 在本地构建 pack，包括 drafter（[模型文件](docs/zh/model-file.md)、[Ada 上的精度](docs/zh/precision/ada.md)）。
 

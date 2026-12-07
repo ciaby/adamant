@@ -25,7 +25,7 @@
 - `serve/models/` 里的一个方言：提示词渲染、输出解析、停止文本。
 
 注册它只需要一个词：在 `BASALT_BUILTIN_MODELS`（`cmake/models.cmake`）中写上 id，它就会加入 `-DBASALT_MODELS`
-（[构建](../building.md#building-only-some-models)）和 `src/models/builtin.cpp` 中的注册。模型在 `CMakeLists.txt` 中的一切
+（[构建](../building.md#只构建部分模型)）和 `src/models/builtin.cpp` 中的注册。模型在 `CMakeLists.txt` 中的一切
 （它的库、kernel、测试和工具）都位于 `if(BASALT_MODEL_<ARCH>)` 下，因此不构建该模型的构建不会编译它的任何部分。
 
 随后路由只需要一条配置条目。服务器里没有任何地方点名某个模型。
