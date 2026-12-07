@@ -28,10 +28,36 @@ cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basa
                                         # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/zh/platforms.md#在-windows-上构建))
                                         # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/zh/building.md))
 pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
 
 构建默认面向 sm_89；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。`-DBASALT_MODELS=all` 在这些卡上构建 Flash-Next 与 DeepSeek-V4.1：其余上游模型需要 Blackwell 构建（`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`）。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
+
+`qwen4exp` 是 Qwen4-35B-A3B 运行的架构，Flash-Next 也运行它。它的 pack 来自 ISTA-DASLab 的 GSQ-RCO IQ3_S GGUF 与
+RadixArk 的 DFlash 2 drafter；源文件和 pack 约需 120 GB 磁盘。步骤与 pack 内容：
+[从 GGUF 构建 IQ3_S](docs/zh/model-file/qwen4-35b-a3b.md#从-gguf-构建-iq3_s)：
+
+```sh
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+    Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    mmproj-Qwen4-35B-A3B-BF16.gguf ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    --local-dir Qwen4-35B-A3B-GSQ-RCO-GGUF
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
+# the download names the model as two shards; the second file is the n-gram table and stands in for its name:
+ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+mkdir -p models
+
+# the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+python3 tools/convert/convert.py \
+    --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --out models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
+
+# DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
+python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
+    --into models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt \
+    --undo-dir models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.drafter-undo
+```
 
 二进制和文件格式的名称保持为 `basalt` 和 `.basalt`：这些 pack 仍然是 Basalt 读取的同一批文件，一个改名的分支会破坏所有现有模型。Adamant 是项目名，不是新格式。
 
@@ -40,7 +66,7 @@ hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --l
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt", "gpu": "0,1", "kv": "int8" }],
+  "models": [{ "model": "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt", "gpu": "0", "kv": "int8" }],
   "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true },
   "server": { "port": 8080 }
 }

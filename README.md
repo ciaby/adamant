@@ -40,7 +40,6 @@ cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basa
                                         # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
                                         # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
 
 The build targets sm_89 by default; `-DCMAKE_CUDA_ARCHITECTURES` accepts `86`, `89` or `86;89`,
@@ -49,6 +48,33 @@ upstream models need a Blackwell build (`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCH
 The toolchain and test invocations used for the results below are in
 [Ada execution and validation](docs/precision/ada.md), which
 also lists what is still open on Ampere.
+
+`qwen4exp` is the architecture Qwen4-35B-A3B runs, the one Flash-Next runs too. Its pack comes from
+ISTA-DASLab's GSQ-RCO IQ3_S GGUF with RadixArk's DFlash 2 drafter; the sources and the pack need about 120 GB of
+disk. The steps and what the pack holds: [IQ3_S from GGUF](docs/model-file/qwen4-35b-a3b.md#iq3_s-from-gguf):
+
+```sh
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+    Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    mmproj-Qwen4-35B-A3B-BF16.gguf ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    --local-dir Qwen4-35B-A3B-GSQ-RCO-GGUF
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
+# the download names the model as two shards; the second file is the n-gram table and stands in for its name:
+ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+mkdir -p models
+
+# the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+python3 tools/convert/convert.py \
+    --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --out models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
+
+# DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
+python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
+    --into models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt \
+    --undo-dir models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.drafter-undo
+```
 
 The binary and file-format names stay `basalt` and `.basalt`: the packs are the
 same files Basalt reads, so a fork that renamed them would break every existing
@@ -60,7 +86,7 @@ top-level `engine` block ([models and the router](docs/configuration/models.md))
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt", "gpu": "0,1", "kv": "int8" }],
+  "models": [{ "model": "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt", "gpu": "0", "kv": "int8" }],
   "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true },
   "server": { "port": 8080 }
 }
