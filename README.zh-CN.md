@@ -17,16 +17,16 @@ Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 
 
 - 支持 AVX2 的 Linux x86-64（存在 AVX-512 时会使用它），或 Windows 10 1903+ x64（[平台](docs/zh/platforms.md)）。
 - 一块带 CUDA 13 的 NVIDIA Ada Lovelace（compute capability 8.9）或 Ampere（8.6）GPU。Ampere 尚未经过验证：sm_86 构建可以编译，但 Ampere 上的一致性、质量与性能仍待测量。
-- CMake 3.24 或更新版本、GCC 13 或更新版本（Linux）、Python 3.12 或更新版本，以及足够的系统 RAM，用来存放放不进 VRAM 的专家。
+- CMake 3.24 或更新版本与 Ninja、GCC 13 或更新版本（Linux）、Python 3.12 或更新版本，以及足够的系统 RAM，用来存放放不进 VRAM 的专家。
 
 ## 快速开始
 
 ```sh
 git clone <adamant remote> && cd adamant
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/zh/platforms.md#在-windows-上构建))
-                                        # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/zh/building.md))
+                                        # Windows：从 x64 VS 2022 prompt 运行（[平台](docs/zh/platforms.md#在-windows-上构建)）
+                                        # -DBASALT_MODELS 是必需的：all，或你要的模型的 id（[构建](docs/zh/building.md)）
 pip install -r requirements.txt
 ```
 
@@ -86,7 +86,7 @@ bin/basalt serve --config basalt_config.json
 - **运行：**[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
   [采样](docs/zh/configuration/sampling.md)、[图像来源](docs/zh/configuration/image-sources.md)、
   [诊断](docs/zh/configuration/diagnostics.md)、[basalt-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
-- **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、
+- **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、[Qwen4-35B-A3B](docs/zh/models/qwen4-35b-a3b.md)、
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。
 - **构建与开发：**[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/architecture/adding-a-model.md)、[社区实测](docs/zh/community.md)、
@@ -96,6 +96,7 @@ bin/basalt serve --config basalt_config.json
 
 - [Basalt](https://github.com/jesdga95/basalt)：Adamant 从中 fork 出来的项目（MIT）。
 - [Strata](https://github.com/Niko1221/Strata)：Basalt 从中 fork 出来的项目（MIT）。
+- [Infernix](https://github.com/Wallawalla47/Infernix)（Ian Ranson 与贡献者，Apache-2.0）与 [NInfer](https://github.com/Neroued/ninfer)（Neroued 与贡献者，Apache-2.0）：改编自它们的 kernel，列于 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)。
 - [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)：模型本身。pack 依据 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) 发布，而非 Basalt 的 MIT 许可证。
 - [unsloth](https://huggingface.co/unsloth)：pack 构建所基于的 UD 和 Q8_0 GGUF。
 - IST Austria DAS Lab：GSQ-RCO 量化；请引用 [GSQ](https://arxiv.org/abs/2604.18556) 和 [RCO](https://arxiv.org/abs/2605.00649)。

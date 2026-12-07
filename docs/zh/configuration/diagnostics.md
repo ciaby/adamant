@@ -59,13 +59,11 @@
 都可以只含该表，也可以与其他 tensor 混在一起。行的类型是文件中实际具有的 `IQ4_NL`、`Q5_0`、`Q8_0` 或 `BF16`：每行分别为
 90 B、110 B、170 B 或 320 B。
 
-| 标志 | 所属程序 | 取值、默认值 | 作用 |
+| 标志 | 所属程序 | 默认值 | 作用 |
 | --- | --- | --- | --- |
-| `--ple-gguf` | engine | 路径，默认为模型文件 | 从这个 GGUF 而不是模型文件读取该表。 |
-| `--ple-io` | engine | `direct`、`ram`；默认 `direct` | `direct`：不带缓冲读取，表不进入 RAM 或文件缓存。`ram`：把文件连同整张表映射进 RAM。 |
-| `--ple-row-cache` | engine | 行数，1048576 | 已取行的有界缓存，每行占一行自己的字节数；`0` 关闭。 |
-| `--ple-inflight` | engine | 整数，256 | 未完成的读取数。 |
-| `--ple-delay-us` | engine | 微秒，0 | 故障注入：每次行读取不会早于这个时间完成。 |
+| `--ple-gguf` | engine | 模型文件 | 从这个 GGUF 而不是模型文件读取该表。 |
+| `--ple-delay-us U` | engine | 0 | 故障注入：每次 n-gram 行读取不会早于 U 微秒完成。该表读取的设置（`ple-io`、`ple-row-cache`、`ple-inflight`）在[配置](index.md#专家缓存与内存)里。 |
+| `--diag-tier-ram N`、`--diag-tier-vram N` | CLI、serve | 关闭 | 每层在 RAM tier 保留 N 个专家，并在 VRAM tier 至多保留 N 个，不论装不装得下。用于复现与二分放置。 |
 
 ## 质量门与 benchmark
 

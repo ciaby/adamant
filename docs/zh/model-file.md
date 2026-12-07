@@ -44,5 +44,5 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --
 
 ## Qwen4-35B-A3B pack
 
-Sections、调校过的专家与 int8 稠密副本：[Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md)。从 ISTA-DASLab 的 IQ3_S
+Sections、调校过的专家与 int8 稠密副本：[Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md)。发布的 pack：[Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)；运行方式：[指南](models/qwen4-35b-a3b.md)。从 ISTA-DASLab 的 IQ3_S
 GGUF 构建（含 drafter）：[从 GGUF 构建 IQ3_S](model-file/qwen4-35b-a3b.md#从-gguf-构建-iq3_s)。

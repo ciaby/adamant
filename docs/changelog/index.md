@@ -2,10 +2,11 @@
 
 [简体中文](../zh/changelog/index.md)
 
-Releases, newest first. Entries up to the fork point are Basalt's; Adamant starts its own history from the Ada port. Versions are 0.x: a minor release adds a model or another large change; a patch release brings fixes and smaller features, and can rename or remove a flag (a removed or renamed flag breaks a config, as Basalt keeps no shims, so each entry's Upgrading section lists them). Each release is an annotated tag `vX.Y.Z` with a GitHub Release carrying its entry; there are no prebuilt binaries, build from source ([building](../building.md)) or pack a built tree ([platforms](../platforms.md#release-archives)).
+Releases, newest first. Entries up to 0.7.1 are Basalt's; Adamant starts its own history from the Ada port. Versions are 0.x: a minor release adds a model or another large change; a patch release brings fixes and smaller features, and can rename or remove a flag (a removed or renamed flag breaks a config, as Basalt keeps no shims, so each entry's Upgrading section lists them). Each release is an annotated tag `vX.Y.Z` with a GitHub Release carrying its entry; there are no prebuilt binaries, build from source ([building](../building.md)) or pack a built tree ([platforms](../platforms.md#release-archives)).
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [0.7.1](0.7.1.md) | 2026-12-06 | Fixes for 0.7.0: long prompts no longer lose their tail on the first Qwen4-35B-A3B pack, Inkling 2 Mini no longer answers "!!!!" with experts in RAM, a 64-request burst no longer ends the engine, memory at start as in 0.6.2; Qwen4-35B-A3B decodes one request faster than before 0.7.0, serves 64 requests faster with the same tokens alone and batched, and its published pack has a better n-gram table. |
 | [0.7.0](0.7.0.md) | 2026-12-05 | Qwen4-35B-A3B joins with a calibrated NVFP4 pack; continuous batching on the shared engine for six more models; `basalt serve` answers in a fraction of a second; `--batch`, `--slots` and `parallel` are gone; a UBTree drafter for the 27B; EXL3 experts on Flash-Next. |
 | [0.6.2](0.6.2.md) | 2026-12-02 | One fix: DeepSeek-V4.1-Flash no longer answers text that was never sent (Engram staging race, #1134). |
 | [0.6.1](0.6.1.md) | 2026-12-01 | Qwen3.6-35B-A3B and GLM-5.3-Flash join; `--gpu-mode split` with a 2-stage pipeline for DeepSeek, ERNIE and Hy4-flash; three or more cards on the 27B; raw text completions and the KoboldCpp API. |

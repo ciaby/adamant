@@ -10,7 +10,7 @@ Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelac
 | | Linux | Windows |
 | --- | --- | --- |
 | 操作系统 | x86-64，AVX2（有 AVX-512 时也会使用） | Windows 10 1903+ x64 |
-| 编译器、构建 | GCC 13+、CMake 3.24+ | MSVC 19.44（VS 2022）、CMake 3.24+、Ninja |
+| 编译器、构建 | GCC 13+、CMake 3.24+、Ninja | MSVC 19.44（VS 2022）、CMake 3.24+、Ninja |
 | CUDA、Python | 13、3.12+ | 13、3.12+ |
 | GPU | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） |
 

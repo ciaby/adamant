@@ -140,8 +140,11 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
-| `spec` | engine | 整数 | 8（MTP），否则 0 | 至多 N 个 token 的校验窗口。`0` 或 `1` 关闭。 |
-| `suffix-draft` | engine | token | 3（`0` 表示只做 MTP） | 仅 Flash-Next。提示词查重：用至少 N 个 token 的更早重复填充窗口。 |
+| `spec` | engine | 整数 | 8（MTP）、6（DeepSeek DSpark / Hy4 DFly2）、16（Qwen3.8-27B）、8（Inkling 2 Mini / ERNIE-5.5 DSpark），否则 0 | 至多 N 个 token 的校验窗口（Qwen3.8-27B：至多 16）。`0` 或 `1` 关闭。 |
+| `drafter` | engine | `dflash2`、`mtp` | 一张卡上 `dflash2`，多卡时 `mtp` | 同时带 MTP 与 DFlash 2 块 drafter 的 pack（Qwen4-35B-A3B）：由哪个起草。`dflash2` 不能与层拆分同跑。 |
+| `draft-vocab` | engine | 文件或 `none` | 自带的 `data/draft-vocab/inkling2-dflash2.txt` | 仅 Inkling 2 Mini。DFlash 2 drafter 打分的 token 列表；`none` 对整个词表打分。 |
+| `draft-experts` | engine | 32、64、96、128 或 0 | 32 | 仅 DeepSeek。每个 drafter 阶段保留的专家数（`0` = 全部 128 个）。 |
+| `suffix-draft` | engine | token | 3（`0` 表示只用 drafter） | Flash-Next 与 Qwen3.8-27B。提示词查重：用至少 N 个 token 的更早重复填充窗口。它的索引按 `max-context` 占用主机 RAM：262,144 token 时每槽位 64 MiB。 |
 | `mtp-max-t` | engine | 整数 | 0（= `spec`） | 仅 Flash-Next。限制 MTP 自身的窗口。 |
 | `mtp-window` | engine | cell | 32768（`0` 表示全部） | 仅 Flash-Next。drafter 只看最后 N 个 cell。 |
 | `relaxed-drafting` | engine（`[P]`） | `true` 或 0 到 1 | 关闭 | 仅 Flash-Next。**改变输出。** 采样时保留模型给出概率不低于 P 的 draft。贪婪、`logit_bias`、JSON 和工具调用保持精确。[精度](../precision/qwen38-flash-next.md#宽松起草) |

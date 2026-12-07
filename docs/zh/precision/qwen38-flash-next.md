@@ -76,8 +76,9 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--sh
 | Attention | int8 与 fp16 KV：q 与 p 取 fp16，一次 fp16 mma，fp32 累加（q4_0 KV：hi + lo 两个 fp16 部分） | 输出与 FP64 参考相差在 1.5e-3 以内 |
 | GDN | 分块 delta 规则，每 chunk 16 个 token；状态与门为 fp32；BF16 与 TF32 tensor core | 输出取决于 16-token 网格落在哪里（约 1e-3 相对） |
 
-舍入随分块移动：`--prefill auto` 每个 chunk 至多读 16,384 个 token（NVFP4 为 32,768），K/V 的舍入跟随 chunk 边界。
-超过上限的 prompt 先读一个 16,384 token 的 chunk。与解码槽位并行的一次读取取它的 RAM 支撑借额所允许的 chunk（仅当
+舍入随分块移动：K/V 的舍入跟随 chunk 边界，`--prefill auto` 按放置挑选 chunk 上限（一张把每个专家都放进 VRAM 的卡上
+16,384 个 token，专家从 RAM 流式读取时至多 65,536；[指南](../models/qwen38-flash-next.md#长提示词)）。超过上限的 prompt
+以低于它的尽可能少的等大 chunk 读取。与解码槽位并行的一次读取取它的 RAM 支撑借额所允许的 chunk（仅当
 没有 RAM 副本时封顶在 1,216 个槽位），所以同一段 prompt 的 K/V 末位可能与独占读取不同。CPU 计算流式 prompt 专家中
 固定的 0.6 份额。跨卡切分的读取与主卡读取相同：KLD 均值 0.0008（65,535 token）与 0.0005（122,879），两者 top-1 都是
 64/64。

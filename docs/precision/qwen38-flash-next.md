@@ -78,8 +78,9 @@ through decode windows; a batch slot reads every part batched, so a short prompt
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 
-Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens per chunk (32,768 for NVFP4), and the K/V
-rounding follows the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. A read beside decoding slots takes
+Rounding moves with the chunking: the K/V rounding follows the chunk boundaries, and `--prefill auto` picks the chunk cap from the
+placement (16,384 tokens on one card that holds every expert in VRAM, up to 65,536 when experts stream from RAM;
+[guide](../models/qwen38-flash-next.md#long-prompts)). Prompts above the cap read in the fewest equal chunks under it. A read beside decoding slots takes
 the chunk its RAM-backed loan allows (capped at 1,216 slots only without RAM copies), so the same prompt's K/V can differ in the last
 bits from a read that runs alone. The CPU computes a fixed 0.6 of streamed prompt experts.
 Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.

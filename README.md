@@ -27,15 +27,15 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 - An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU with CUDA 13. Ampere is not
   yet validated: the sm_86 build compiles, but parity, quality and performance on Ampere are still
   to be measured.
-- CMake 3.24 or newer, GCC 13 or newer (Linux), Python 3.12 or newer, and enough system RAM for the experts that do not fit in VRAM.
+- CMake 3.24 or newer and Ninja, GCC 13 or newer (Linux), Python 3.12 or newer, and enough system RAM for the experts that do not fit in VRAM.
 
 ## Quick start
 
 ```sh
 git clone <adamant remote> && cd adamant
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
+                                        # Windows: from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
                                         # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
 ```
@@ -105,7 +105,7 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
   [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md),
+- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
@@ -115,6 +115,9 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 
 - [Basalt](https://github.com/jesdga95/basalt): the project Adamant forks (MIT).
 - [Strata](https://github.com/Niko1221/Strata): the project Basalt forks (MIT).
+- [Infernix](https://github.com/Wallawalla47/Infernix) (Ian Ranson and contributors, Apache-2.0) and
+  [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0): kernels adapted from them,
+  listed in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 - [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next): the model. The packs are under the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE), not Basalt's MIT license.
 - [unsloth](https://huggingface.co/unsloth): the UD and Q8_0 GGUFs the packs are built from.
 - IST Austria DAS Lab: the GSQ-RCO quants; please cite [GSQ](https://arxiv.org/abs/2604.18556) and [RCO](https://arxiv.org/abs/2605.00649).
