@@ -83,7 +83,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
 | `gpu` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"0"`、`"0,1"`、`"auto"`、`"all"` | 仅 GPU 0 | 按 `nvidia-smi` 编号的卡。第一张是主卡；`auto` 取每一块可见的 Ada（sm_89）或 Ampere（sm_86）卡并把带宽最高的一张作为主卡，`all` 按顺序取每一块可见的卡。未设置且可见多张卡时：启动时一条警告。[GPU](gpus.md) |
-| `gpu-mode` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"peer"`、`"split"`、`"tensor"`、`"pool"`（仅服务器） | 无 | 几张卡一起做什么。`gpu` 列出两张或更多卡时必需；只列一张时是错误。[GPU](gpus.md#多张卡一起做什么) |
+| `gpu-mode` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"peer"`、`"split"`、`"tensor"`、`"pool"`（仅服务器） | 无 | 几张卡一起做什么。`gpu` 列出两张或更多卡时必需；只列一张时是错误。[GPU](gpus.md#模式) |
 | `gpu-share` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"3,1"` | 按模式 | 相对份额，每张卡一个正数，按 `gpu` 的顺序。[GPU](gpus.md) |
 | `peer-reserve-mib` | engine | MiB | 600 | 第二张卡在其专家和提示词缓冲之外保留的空闲 VRAM。启动信息提示对等卡缓冲放不下时调高它。[GPU](gpus.md#两张-16-gb-卡) |
 

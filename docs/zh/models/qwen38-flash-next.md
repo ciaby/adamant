@@ -37,7 +37,7 @@
 - `--prefill auto` 每块最多读 16,384 个 token（NVFP4 为 32,768）。CPU 计算流式提示词专家中的 0.6
   （`--prefill-cpu-share`）。
 - 64 个 token 以内的新增部分走 decode 窗口（`--short-read`）。
-- 有多张卡时，长提示词可以在它们之上作为流水线读取（[GPU](../configuration/gpus.md#跨卡的长提示词)）。
+- 有多张卡时，长提示词可以在它们之上作为流水线读取（[GPU](../configuration/gpus.md#peer-模式)）。
 - 与解码槽位并行的提示词：[运行](../running.md#与解码槽位并行的提示词)。
 
 ## Drafting
