@@ -49,7 +49,8 @@ Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6
 
 ## Qwen4-35B-A3B pack
 
-Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md).
+Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md). The GGUF
+build from ISTA-DASLab's IQ3_S, drafter included: [IQ3_S from GGUF](model-file/qwen4-35b-a3b.md#iq3_s-from-gguf).
 
 ## Hy4-flash NVFP4 pack
 

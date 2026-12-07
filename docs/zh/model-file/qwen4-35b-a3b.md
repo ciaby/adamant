@@ -43,3 +43,42 @@ python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B
 没有 `hc_fp8`、`head_i8` 或 `dense_i8` 的 pack 也能运行：引擎按 pack 持有的形式读取每个 tensor（超连接用 `hc8` int8 副本，头用 GGUF 的 `output.weight`，稠密投影用 GGUF 的 Q6_K 或 Q8_0 tensor），在加载时选定一次，绝不按窗口大小选。
 
 每个阶段怎样舍入、在质量上付出什么：[精度](../precision/qwen4-35b-a3b.md)。
+
+## 从 GGUF 构建 IQ3_S
+
+同一个模型的 GGUF 量化：ISTA-DASLab 的 GSQ-RCO IQ3_S
+（[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)）与 RadixArk 的
+DFlash 2 drafter（[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)）。下载把模型
+命名为两个分片，但第二个文件其实是 `ngram/` 下的 BF16 n-gram 表：它顶替分片的文件名，转换器就会在旁边找到它。约
+120 GB 的空闲磁盘放得下源文件和 pack：
+
+```sh
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+    Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    mmproj-Qwen4-35B-A3B-BF16.gguf ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    --local-dir Qwen4-35B-A3B-GSQ-RCO-GGUF
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
+ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+
+# 1. the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+python3 tools/convert/convert.py \
+    --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --out Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
+
+# 2. DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
+python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
+    --into Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt \
+    --undo-dir Qwen4-35B-A3B-GSQ-RCO-IQ3_S.drafter-undo
+```
+
+`--verify` 对照源 GGUF 读回 pack，不写任何内容：
+`python3 tools/convert/convert.py --verify Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf`。
+
+路由专家保持 GGUF 存储的 IQ3_S 形式，n-gram 表保持发布时的 BF16，它是文件的大部分，像 NVFP4 pack 的表一样从 SSD
+读取（`--ple-io ram` 把它锁进 RAM）。投影与头保持 GSQ-RCO 配方给每个 tensor 的量化（头是 Q6_K），范数是 BF16 或
+F32；超连接是 int8（`hc8`）。没有 `mtp/` section：GGUF 路线丢掉 llama.cpp 的 next-n 块，所以 drafter 是 DFlash 2，
+单卡上的默认。`--draft-vocab data/draft-vocab/qwen4-mtp.txt` 给它一个 draft 词表，它的 head 就对这个列表里的行打分，
+而不是整个 248,320 行的 head。转换器按文件名给这个 pack 取名，而文件名没有它能读出的标签，所以 pack 的名字是架构
+默认值 `Qwen3.8-Flash-Next`；传 `--name Qwen4-35B-A3B` 记录模型自己的名字。

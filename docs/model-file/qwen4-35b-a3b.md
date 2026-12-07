@@ -56,3 +56,44 @@ from `hc8` int8 copies, the head from the GGUF `output.weight`, the dense projec
 once at load and never by window size.
 
 How each stage rounds and what it costs in quality: [precision](../precision/qwen4-35b-a3b.md).
+
+## IQ3_S from GGUF
+
+The same model from a GGUF quant: ISTA-DASLab's GSQ-RCO IQ3_S
+([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)) and RadixArk's
+DFlash 2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)). The download
+names the model as two shards, but the second file is the BF16 n-gram table under `ngram/`: it stands in for the shard's
+name and the converter finds it beside the first. About 120 GB of free disk holds the sources and the pack:
+
+```sh
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+    Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    mmproj-Qwen4-35B-A3B-BF16.gguf ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    --local-dir Qwen4-35B-A3B-GSQ-RCO-GGUF
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
+ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+    Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+
+# 1. the pack: IQ3_S experts as the GGUF stores them, the BF16 n-gram table, the vision tower
+python3 tools/convert/convert.py \
+    --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --mmproj Qwen4-35B-A3B-GSQ-RCO-GGUF/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --out Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
+
+# 2. DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
+python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
+    --into Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt \
+    --undo-dir Qwen4-35B-A3B-GSQ-RCO-IQ3_S.drafter-undo
+```
+
+`--verify` reads the pack back against the source GGUF and writes nothing:
+`python3 tools/convert/convert.py --verify Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt --gguf Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf`.
+
+The routed experts stay in the IQ3_S form the GGUF stores, and the n-gram table stays BF16 as released, most of the
+file, read from the SSD like the NVFP4 pack's table (`--ple-io ram` locks it in RAM). The projections and the head keep
+the quantizations the GSQ-RCO recipe gives each tensor (the head is Q6_K), the norms are BF16 or F32; the
+hyper-connections are int8 (`hc8`). There is no `mtp/` section: the GGUF route leaves llama.cpp's next-n block out, so
+DFlash 2 is the drafter, the default on one card. `--draft-vocab data/draft-vocab/qwen4-mtp.txt` gives it a draft
+vocabulary, so its head scores that list's rows instead of the whole 248,320-row head. The converter names this pack
+from the file name, which carries no tag it reads, so the pack is named `Qwen3.8-Flash-Next`, the architecture's
+default; `--name Qwen4-35B-A3B` records the model's name instead.

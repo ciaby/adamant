@@ -3,7 +3,7 @@
 [English](../../models/qwen4-35b-a3b.md)
 
 Qwen 的第一个 Qwen4 发布，在 Qwen4-Exp 架构上（`qwen4exp`，[Flash-Next](qwen38-flash-next.md) 运行的那个），
-用它自己的宽度。在一张 Blackwell GPU 上用与任何模型相同的命令运行：`basalt serve PACK`。它支持什么：
+用它自己的宽度。在一张 GPU 上用与任何模型相同的命令运行：`basalt serve PACK`。它支持什么：
 [模型](index.md)。舍入与质量：[精度](../precision/qwen4-35b-a3b.md)。
 
 ## Pack
@@ -14,6 +14,10 @@ Qwen 的第一个 Qwen4 发布，在 Qwen4-Exp 架构上（`qwen4exp`，[Flash-N
 - 下载：[Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)
   （`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`）。
 - 构建它：[模型文件](../model-file/qwen4-35b-a3b.md)。
+- GGUF：ISTA-DASLab 的 GSQ-RCO IQ3_S
+  （[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)）加 RadixArk 的
+  DFlash 2 drafter：[从 GGUF 构建 IQ3_S](../model-file/qwen4-35b-a3b.md#从-gguf-构建-iq3_s)。这个 pack 在 Ada 卡上运行：
+  `qwen4exp` 是 Ada（sm_89）构建携带的两个模型 id 之一。
 
 路由专家是 NVFP4，按每个专家看到的输入的统计舍入（带误差反馈的加权缩放）；稠密投影是 int8 行，每行一个 FP32
 缩放，decode 窗口的输出头是同样方式的 int8 副本；超连接作为 FP8 行读取（E4M3，每行一个 BF16 缩放）；n-gram 表

@@ -3,7 +3,7 @@
 [简体中文](../zh/models/qwen4-35b-a3b.md)
 
 Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
-widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
+widths. Runs on one GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md). Rounding and quality: [precision](../precision/qwen4-35b-a3b.md).
 
 ## Pack
@@ -13,6 +13,9 @@ and RadixArk's DFlash 2 drafter:
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
+- GGUF: ISTA-DASLab's GSQ-RCO IQ3_S ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF))
+  with RadixArk's DFlash 2 drafter: [IQ3_S from GGUF](../model-file/qwen4-35b-a3b.md#iq3_s-from-gguf). This pack runs on an
+  Ada card: `qwen4exp` is one of the two model ids an Ada (sm_89) build carries.
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
 dense projections are int8 rows with one FP32 scale each, and the decode windows' output head an int8 copy of the same kind; the
