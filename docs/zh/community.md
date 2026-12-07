@@ -21,4 +21,4 @@
 - 每块 GPU 的 `pcie`：驱动报告的链路，例如 "5.0 x16"：最大世代（当前世代在空闲时会降档）和当前宽度（最大宽度取决于卡而不是插槽，因此两个卡共享一个插槽时读作 x8）。
 - 每块 GPU 的 `h2d_gbps`：pinned 内存的 host-to-device 拷贝速度，GB/s，多次 256 MiB 拷贝取最佳。
 
-bench 按统一格式写这个文件。手动修改后，运行 `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json`；它会按统一格式重写文件并做校验。CI 运行同一个检查器但不带 `--fix`，任何其他格式都会导致失败。纯 benchmark 的 pull request 会跳过完整构建。
+bench 按统一格式写这个文件。手动修改后，运行 `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json`；它会按统一格式重写文件并做校验。不带 `--fix` 的同一个检查器就是关卡：任何其他格式都会导致失败，所以在开 pull request 之前运行它。
