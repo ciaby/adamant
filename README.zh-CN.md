@@ -43,7 +43,7 @@ hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
     --local-dir Qwen4-35B-A3B-GSQ-RCO-GGUF
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
 # the download names the model as two shards; the second file is the n-gram table and stands in for its name:
-ln -s Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
     Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 mkdir -p models
 
