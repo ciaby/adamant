@@ -56,7 +56,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // filled and stay FP32 (their rows are small).  Resident BF16 K/V leave products of their own beside the
         // query's; an int8 indexer pair there requantizes the FP16 rows (the query's product need not fill the plane)
         if (kv_bf16) {
-            if (!dense_proj(m.gemm, false, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}}, err, i8::Epilogue::StoreBF16) ||
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}}, err, i8::Epilogue::StoreBF16) ||
                 !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
                                                                       {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                          : indexer_bf16()))
@@ -73,9 +73,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
         if (kv_bf16) {
-            // resident BF16 K/V tensors against the BF16 rows in FP32; the query's and the indexer's products
-            // stay int8 (an indexer pair requantizes the FP16 rows)
-            if (!dense_proj(m.gemm, false, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}}, err) ||
+            // resident BF16 K/V tensors against the BF16 rows in FP32; the query's product takes the pack's form
+            // and an int8 indexer pair requantizes the FP16 rows
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}}, err) ||
                 !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
                                                                       {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                          : indexer_bf16()))
