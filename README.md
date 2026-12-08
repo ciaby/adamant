@@ -58,7 +58,7 @@ hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
     --local-dir Qwen4-35B-A3B-GSQ-RCO-GGUF
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
 # the download names the model as two shards; the second file is the n-gram table and stands in for its name:
-ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+ln -s Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
     Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 mkdir -p models
 
@@ -71,7 +71,7 @@ python3 tools/convert/convert.py \
     --out models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
 
 # DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
-python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
+python3 tools/convert/convert.py --drafter RadixArk/Qwen4-35B-A3B-Dflash2 \
     --into models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt \
     --undo-dir models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.drafter-undo
 ```
