@@ -288,6 +288,16 @@ static int a3b_parity() {
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N, NB = N / 256;
     const int TM = K::kMidChainMaxT;
     K::mid_chain_init();
+    int cc_major = 0;
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+    }
+    if (!K::hc_fused_supported() || cc_major < 9) {   // the a3b chain's kernel and the state's tensor map are sm_90's; the engine runs the unfused kernels there
+        std::printf("mid_chain_parity --a3b-parity: skipped (the a3b mid chain needs compute capability 9.0+)\n");
+        return 77;
+    }
     std::mt19937 rng(29);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
