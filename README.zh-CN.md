@@ -56,7 +56,7 @@ python3 tools/convert/convert.py \
     --out models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt
 
 # DFlash 2 joins as the dflash2 section; --undo-dir holds what --roll-back restores
-python3 tools/convert/convert.py --drafter RadixArk/Qwen4-35B-A3B-Dflash2 \
+python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
     --into models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt \
     --undo-dir models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.drafter-undo
 ```
