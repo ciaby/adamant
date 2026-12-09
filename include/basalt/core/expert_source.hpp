@@ -276,8 +276,16 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false,
+        bool numa_placement = false);
     bool finish_complement(bool unbuffered, std::string& err);
+    /// The split's placement, before the pass fills the copy: each slice's helper thread, pinned to its slice's
+    /// first core, faults its slice's page ranges of the complement (a byte per page) - a copy into a resident page
+    /// never migrates it.  A no-op when the split does not run or the layout does not name the blobs.
+    void fault_complement_slices(const kernels::cpu::ExpertPool& pool);
+    /// After the copy's reads have landed and registered: sample each slice's pages and log where they landed;
+    /// under 95% on the slice's node it says the split runs with remote reads.  A no-op when the split does not run.
+    void sample_complement_slices(const kernels::cpu::ExpertPool& pool);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
     uint64_t pin_pending() const;
@@ -449,6 +457,9 @@ private:
     /// The host address of a blob of `bytes` at offset `off` (either region), or nullptr.
     const uint8_t* host_at(uint64_t off, uint64_t bytes) const;
     std::vector<uint64_t> complement_offsets_;
+    // the split's placement state: each slice's faulted byte ranges, and whether its faulting thread pinned
+    std::vector<std::pair<uint64_t, uint64_t>> complement_ranges_[2];
+    bool complement_fault_pinned_[2] = {false, false};
     bool complement_pinned_ = false;
     bool unpinned_ = false;                   ///< SLEEP dropped the copy's registration; WAKE puts it back
     std::vector<uint64_t> pin_units_;         ///< registered again in these ranges: starts into the arena, then the end

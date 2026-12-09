@@ -6,6 +6,7 @@
 // feeds them a made-up machine and asserts the plan and the refusal text without one.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -47,5 +48,13 @@ NumASplitPlan plan_numa_split(const std::vector<int>& worker_nodes, bool pinning
 /// bounded by the global free - an even spread finds what every node holds, and the figure only lowers it. Entries
 /// below 0 (the OS does not say) do not lower the smallest; when no node says, the global figure stands.
 long long numa_split_mem_target(const std::vector<long long>& node_free, long long global_free);
+
+/// The OS's base page size in bytes.
+int page_bytes();
+
+/// For each page, the memory node it resides on, or -1 when the OS does not say. Linux: one `move_pages` query -
+/// the node ids come back in the status array; Windows: -1 for every page, the split is not measured there.
+/// `pages` may name any address inside its page.
+void page_numa_nodes(const void* const* pages, size_t count, int* node_of);
 
 }  // namespace basalt::platform

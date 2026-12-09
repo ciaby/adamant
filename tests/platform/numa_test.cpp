@@ -1,5 +1,5 @@
-// tests/platform/numa_test.cpp - the NUMA seam against a fake sysfs tree, the split's refusal matrix, and the
-// sizing arithmetic. No real machine is read: every answer comes from the injected root or from pure inputs.
+// tests/platform/numa_test.cpp - the NUMA seam against a fake sysfs tree, the split's refusal matrix, the sizing
+// arithmetic, and the page seams on the real machine (the kernel's own answers, which no tree injects).
 #include "basalt/platform/numa.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -113,6 +113,18 @@ int main() {
         check(numa_split_mem_target({-1, 8 * GiB}, 20 * GiB) == 16 * GiB, "an unnamed node still counts in the product");
         check(numa_split_mem_target({-1, -1}, 20 * GiB) == 20 * GiB, "no node says: the global figure stands");
         check(numa_split_mem_target({5 * GiB, 8 * GiB}, -1) == 10 * GiB, "an unknown global bounds nothing");
+    }
+    {   // the page seams: the base page size, and a resident page's node - the kernel's own answers
+        const int page = page_bytes();
+        check(page > 0 && (page & (page - 1)) == 0, "the base page size is a power of two");
+#if !defined(_WIN32)
+        std::string blob((size_t) page * 2, '\0');
+        blob[0] = 1;
+        const void* pages[1] = {blob.data()};
+        int node_of = -9;
+        page_numa_nodes(pages, 1, &node_of);
+        check(node_of >= 0, "a touched page names its node");
+#endif
     }
 
     fs::remove_all(dir);

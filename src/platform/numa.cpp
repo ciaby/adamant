@@ -11,6 +11,8 @@
 #include "basalt/platform/win.hpp"
 #else
 #include <dirent.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace basalt::platform {
@@ -193,6 +195,27 @@ long long numa_split_mem_target(const std::vector<long long>& node_free, long lo
     const long long even = lo * (long long) node_free.size();
     if (global_free < 0) return even;
     return (std::min)(even, global_free);
+}
+
+int page_bytes() {
+#if defined(_WIN32)
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    return (int) si.dwPageSize;
+#else
+    return (int) sysconf(_SC_PAGESIZE);
+#endif
+}
+
+void page_numa_nodes(const void* const* pages, size_t count, int* node_of) {
+#if defined(_WIN32)
+    for (size_t i = 0; i < count; ++i) node_of[i] = -1;
+#else
+    // one query for the whole sample: with no target nodes, the node ids come back in the status array
+    std::vector<int> status(count, -1);
+    if (count > 0) syscall(SYS_move_pages, 0, count, const_cast<void**>(pages), nullptr, status.data(), 0);
+    for (size_t i = 0; i < count; ++i) node_of[i] = status[i] >= 0 ? status[i] : -1;
+#endif
 }
 
 }  // namespace basalt::platform

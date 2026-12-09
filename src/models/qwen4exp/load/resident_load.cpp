@@ -64,6 +64,7 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        const bool split_runs = context.pool && context.pool->split_plan().runs;
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -72,7 +73,7 @@ int resident_load(Context& context) {
             uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
             // With the split running, the figure the tier is sized against is what an even spread would find: the
             // smallest node's free memory times the node count, bounded by the global figure.  It only lowers.
-            if (context.pool && context.pool->split_plan().runs && avail > 0) {
+            if (split_runs && avail > 0) {
                 const int nodes = basalt::platform::numa_node_count();
                 std::vector<long long> node_free(nodes > 0 ? (size_t) nodes : (size_t) 0);
                 for (int i = 0; i < nodes; ++i) node_free[(size_t) i] = basalt::platform::numa_node_mem_free(i);
@@ -112,12 +113,12 @@ int resident_load(Context& context) {
         const auto& rank = stages.empty() ? profile : profile_all;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, o.resident_budget, &rank, false, split_runs);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
-                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve);
+                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve, split_runs);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
                                      "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
@@ -141,6 +142,8 @@ int resident_load(Context& context) {
             auto_ceiling = std::max<int64_t>(8192, chunk_cap);
         }
         if (resident_ok) {
+            // the split places the copy's pages before the pass fills them: each slice's helper faults its ranges
+            if (context.pool) src.fault_complement_slices(*context.pool);
             // the copy is registered with the driver once the pass has filled it, and what it pinned then sizes the loans
             context.after->push_back([&](std::string& e) {
                 if (!src.finish_complement(context.loader->unbuffered(), e)) return false;
@@ -160,6 +163,9 @@ int resident_load(Context& context) {
                                  100.0 * basalt::prefill::Prefill::pinned_share());
                 return true;
             });
+            // where the split placed the copy's pages: sampled once the pass has landed and registered them
+            if (context.pool)
+                context.after->push_back([&](std::string&) { src.sample_complement_slices(*context.pool); return true; });
         } else if (o.resident_soft) {
             basalt::log::warn("basalt generate", "the resident RAM mode does not fit (%s)", err.c_str());
         } else if (o.resident_budget > 0) {

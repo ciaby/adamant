@@ -11,6 +11,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/numa.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
@@ -552,7 +553,7 @@ bool FileExpertSource::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
-    bool allow_empty) {
+    bool allow_empty, bool numa_placement) {
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     const bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
@@ -814,8 +815,10 @@ bool FileExpertSource::plan_cache_complement(
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
-            const bool huge = !pin_reaches_cma(bytes);
-            if (!huge)
+            // Placement faults each slice's pages first: a huge page belongs wholly to the node of whoever faults
+            // it while the slices' byte ranges share it, so the split takes base pages.
+            const bool huge = numa_placement ? false : !pin_reaches_cma(bytes);
+            if (!huge && !numa_placement)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
             if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
@@ -904,6 +907,132 @@ bool FileExpertSource::plan_cache_complement(
     }
     complement_ready_ = true;
     return true;
+}
+
+namespace {
+
+// The byte ranges of slice `s` of `slices` inside one expert's blob: the rows [rows*s/slices, rows*(s+1)/slices)
+// of each of the gate/up and down roles - the cut the pool's workers take (ExpertPool::group_rows) - with the
+// blob's tail belonging to slice 0.  Ranges are clamped to the blob's bytes.
+void blob_slice_ranges(const kernels::cpu::NativeFmt& f, int s, int slices, uint64_t off, uint64_t blob_bytes,
+                       std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    const int64_t gu_lo = f.n_ff * s / slices, gu_hi = f.n_ff * (s + 1) / slices;
+    const int64_t d_lo = f.n_embd * s / slices, d_hi = f.n_embd * (s + 1) / slices;
+    const auto push = [&](uint64_t a, uint64_t b) {
+        if (b > blob_bytes) b = blob_bytes;
+        if (a < b) out.push_back({off + a, off + b});
+    };
+    push((uint64_t) gu_lo * f.gu_row, (uint64_t) gu_hi * f.gu_row);
+    push(f.up_off + (uint64_t) gu_lo * f.up_row, f.up_off + (uint64_t) gu_hi * f.up_row);
+    push(f.down_off + (uint64_t) d_lo * f.d_row, f.down_off + (uint64_t) d_hi * f.d_row);
+    if (s == 0 && f.tail > 0) push(f.bytes - f.tail, f.bytes);
+}
+
+}  // namespace
+
+void FileExpertSource::fault_complement_slices(const kernels::cpu::ExpertPool& pool) {
+    const auto& plan = pool.split_plan();
+    if (!plan.runs || complement_arena_ == nullptr || complement_bytes_ == 0) return;
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.native || lay.n_layers != n_layers_ || lay.n_expert != n_expert_) {
+        basalt::log::warn("basalt", "--numa-split: the expert layout does not name the complement's blobs, "
+                                    "the pages are not placed per slice");
+        return;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> ranges[2];
+    std::string err;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        const kernels::cpu::NativeFmt& base = lay.fmt[(size_t) l];
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            const uint64_t off = complement_offsets_[index];
+            if (off == kNoComplement) continue;
+            const uint64_t blob = blob_bytes_at(l, e);
+            kernels::cpu::NativeFmt f;
+            if (lay.has_per_expert(l)) {
+                if (!kernels::cpu::native_fmt(lay.gu_type(l, e), lay.d_type(l, e), base.n_embd, base.n_ff, f, err,
+                                              0.f, lay.up_type(l, e))) {
+                    basalt::log::warn("basalt", "--numa-split: layer %lld's expert %lld has no format (%s), its pages "
+                                                "are not placed",
+                                 (long long) l, (long long) e, err.c_str());
+                    continue;
+                }
+            } else {
+                f = base;
+            }
+            for (int s = 0; s < 2; ++s) blob_slice_ranges(f, s, 2, off, blob, ranges[(size_t) s]);
+        }
+    }
+    // One helper per slice, pinned to its slice's first core, faults a byte per page of its ranges before the pass
+    // fills them: a copy into a resident page never migrates it.
+    const uint64_t page = (uint64_t) basalt::platform::page_bytes();
+    const uint8_t* arena = (const uint8_t*) complement_arena_;
+    uint64_t faulted[2] = {0, 0};
+    std::thread helpers[2];
+    for (int s = 0; s < 2; ++s) {
+        helpers[(size_t) s] = std::thread([&, s] {
+            basalt::platform::mark_thread_owned();
+            complement_fault_pinned_[(size_t) s] = basalt::platform::pin_current_thread(pool.slice_first_cpu(s));
+            if (!complement_fault_pinned_[(size_t) s])
+                basalt::log::warn("basalt", "--numa-split: slice %d's faulting thread could not pin to cpu %d, its "
+                                            "pages land where the OS places them",
+                             s, pool.slice_first_cpu(s));
+            uint64_t n = 0;
+            for (const auto& r : ranges[(size_t) s])
+                for (uint64_t at = r.first / page * page; at < r.second; at += page) {
+                    const volatile uint8_t b = arena[at];   // fault the page in; the fill overwrites the byte
+                    (void) b;
+                    ++n;
+                }
+            faulted[(size_t) s] = n;
+        });
+    }
+    for (int s = 0; s < 2; ++s) helpers[(size_t) s].join();
+    complement_ranges_[0] = std::move(ranges[0]);
+    complement_ranges_[1] = std::move(ranges[1]);
+    basalt::log::info("basalt", "--numa-split: faulted %llu and %llu complement pages for slices 0 and 1",
+                 (unsigned long long) faulted[0], (unsigned long long) faulted[1]);
+}
+
+void FileExpertSource::sample_complement_slices(const kernels::cpu::ExpertPool& pool) {
+    const auto& plan = pool.split_plan();
+    if (!plan.runs || complement_arena_ == nullptr) return;
+    if (complement_ranges_[0].empty() && complement_ranges_[1].empty()) return;
+    const uint64_t page = (uint64_t) basalt::platform::page_bytes();
+    const uint8_t* arena = (const uint8_t*) complement_arena_;
+    uint64_t on[2] = {0, 0}, sampled[2] = {0, 0};
+    for (int s = 0; s < 2; ++s) {
+        uint64_t total = 0;
+        for (const auto& r : complement_ranges_[(size_t) s]) total += (r.second - r.first + page - 1) / page;
+        const uint64_t step = total > 4096 ? total / 4096 : 1;   // the sample stays near 4096 pages
+        std::vector<const void*> pages;
+        pages.reserve((size_t) (std::min)(total, (uint64_t) 4096));
+        uint64_t seen = 0;
+        for (const auto& r : complement_ranges_[(size_t) s])
+            for (uint64_t at = r.first / page * page; at < r.second; at += page) {
+                if (seen % step == 0) pages.push_back(arena + at);
+                ++seen;
+            }
+        std::vector<int> node_of(pages.size(), -1);
+        basalt::platform::page_numa_nodes(pages.data(), pages.size(), node_of.data());
+        for (int node : node_of) {
+            ++sampled[(size_t) s];
+            if (node == plan.nodes[s]) ++on[(size_t) s];
+        }
+    }
+    const uint64_t pct[2] = {sampled[0] ? 100 * on[0] / sampled[0] : 0, sampled[1] ? 100 * on[1] / sampled[1] : 0};
+    if (pct[0] < 95 || pct[1] < 95)
+        basalt::log::warn("basalt", "--numa-split: the split runs with remote reads: slice 0 %llu%% on node %d, "
+                                    "slice 1 %llu%% on node %d (%llu and %llu pages sampled, faulting threads %s and %s)",
+                     (unsigned long long) pct[0], plan.nodes[0], (unsigned long long) pct[1], plan.nodes[1],
+                     (unsigned long long) sampled[0], (unsigned long long) sampled[1],
+                     complement_fault_pinned_[0] ? "pinned" : "unpinned",
+                     complement_fault_pinned_[1] ? "pinned" : "unpinned");
+    else
+        basalt::log::info("basalt", "--numa-split: %llu and %llu sampled pages on their nodes: slice 0 %llu%%, "
+                                    "slice 1 %llu%%",
+                     (unsigned long long) sampled[0], (unsigned long long) sampled[1],
+                     (unsigned long long) pct[0], (unsigned long long) pct[1]);
 }
 
 void FileExpertSource::pin_landed_complement() {
