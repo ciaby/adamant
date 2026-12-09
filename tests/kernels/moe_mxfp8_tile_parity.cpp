@@ -106,6 +106,14 @@ int main() {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    {   // the tile kernels are sm_90+ tensor-core code (they trap below it) and no MXFP8 pack loads below 12.0
+        int major = 0;
+        CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+        if (major < 9) {
+            std::printf("skipped: the MXFP8 tile kernels need compute capability 9.0 (this device: %d)\n", major);
+            return 77;
+        }
+    }
     const size_t mat_gu = (size_t) F * (H / 128) * 132, mat_d = (size_t) H * (F / 128) * 132;
     const size_t blob = 2 * mat_gu + mat_d;
     std::printf("MXFP8 expert tiles: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
