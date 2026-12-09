@@ -91,11 +91,17 @@ void configure_aux_cpus(platform::AuxCpus mode, const std::vector<int>& list, Po
         std::sort(aux.begin(), aux.end());
         aux.erase(std::unique(aux.begin(), aux.end()), aux.end());
     }
-    basalt::platform::set_aux_placement(aux, workers);
-    if (aux.empty()) {
-        basalt::log::info("basalt", "--aux-cpus: no CPU is spare; the engine's other threads float");
+    // One CPU serializes every thread placed on it: below 2 the placement stays off.
+    if (aux.size() < 2) {
+        basalt::platform::set_aux_placement({}, workers);
+        if (aux.empty())
+            basalt::log::info("basalt", "--aux-cpus: no CPU is spare; the engine's other threads float");
+        else
+            basalt::log::info("basalt", "--aux-cpus: 1 CPU is left (%d); placement needs 2, the engine's other threads float",
+                              aux[0]);
         return;
     }
+    basalt::platform::set_aux_placement(aux, workers);
     std::string names;
     if (aux.size() <= 12)
         for (size_t i = 0; i < aux.size(); ++i) {
