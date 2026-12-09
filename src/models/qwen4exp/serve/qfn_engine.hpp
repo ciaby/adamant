@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
+#include "pipe_gate.hpp"
 #include "loan_moves.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -281,6 +282,18 @@ private:
     float* hb_host{};
     int n_stages{};
     bool pipe_on{};
+    bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
+    /// Chain B's give-back state: a staged window of chain B is not kept yet (decode_kept), so its give-back waits
+    /// for round_begin with nothing in flight.
+    struct Chain {
+        bool unkept{};
+    };
+    Chain chains_[2]{};
+    PipeGate pipe_gate_;
+    bool stage_alt_{};   ///< the staged batch windows alternate the two chains (staged call k runs chain k%2)
+    bool pipe_ok_{};
+    bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
+    bool pipe_give_back(std::string& e);
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};

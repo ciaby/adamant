@@ -40,6 +40,7 @@ inline constexpr uint64_t kStartRuntimeBytes = 32ull << 20;
 inline constexpr uint64_t kPromptLateBytes = 16ull << 20;
 /// The penalty history's entries: a window of the widest penalty span for every row of the widest verify window.
 inline constexpr size_t kHistSlots = (size_t) basalt::program::serve::Runtime::kPenaltyWindowCap * (size_t) basalt::kernels::kVerifyMaxT;
+inline constexpr int kPipeReserveMib = 280;   ///< chain B's reserve, taken back when it gives its VRAM to the KV
 
 // All engine objects belong to startup and outlive run(). Callbacks borrow the same objects.
 struct Context {
