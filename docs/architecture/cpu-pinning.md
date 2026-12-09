@@ -107,3 +107,10 @@ shape.
 - A/B on the dual-socket dev box (labeled with the GPU power limit): decode tokens/s and the per-layer pool wait with
   pinning off / on and aux off / auto. The numbers gate the default; greedy identity is the quality check, since no
   kernel or reduction order changes.
+
+Measured on the dev box (4070 Super @ 220 W), 512-token rounds, three per config: pinning on 146.9/157.6/154.5 tok/s,
+off 151.3/160.4/129.6 — a tie inside the spread, so pinning stays default on, on the mechanism measurements above.
+The spread is the finding: a re-run of the on configuration (`--aux-cpus auto`, floored to off — one spare CPU on
+this box) decoded 117.7/129.2/122.4, and the pinned-memory registration swung 8-24 s between identical starts. No
+stall or refused-pin line in any run; the cause of the swing is not pinned down. Removing the swing is
+[numa](numa.md)'s job.
