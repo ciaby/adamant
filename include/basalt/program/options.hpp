@@ -42,6 +42,10 @@ struct CommonOptions {
     basalt::kernels::cpu::PoolAffinity pool_affinity = basalt::kernels::cpu::PoolAffinity::Auto;
     /// --no-pool-pinning: the pool's workers and the host thread float where the OS places them, as before pinning
     bool pool_pinning = true;
+    /// --aux-cpus off|auto|LIST: where the engine's other threads run; the CPUs of the List form, validated against
+    /// the ones the process may run on at parse time
+    basalt::platform::AuxCpus aux_cpus = basalt::platform::AuxCpus::Off;
+    std::vector<int> aux_cpus_list;
     /// CS-T `--resident-budget-gib N`: the resident mode with a RAM budget - the N GiB of experts the GPU cache does
     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
     /// (the GGUF shards when the model file has no experts section).  0 = the whole complement (--resident-experts).

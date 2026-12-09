@@ -91,6 +91,27 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
         else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_given = true; }
         else if (a == "--no-pool-pinning") { o.pool_pinning = false; }
+        else if (a == "--aux-cpus") {
+            const std::string v = next("--aux-cpus");
+            if (v == "off") o.aux_cpus = basalt::platform::AuxCpus::Off;
+            else if (v == "auto") o.aux_cpus = basalt::platform::AuxCpus::Auto;
+            else {
+                std::vector<int> cpus;
+                if (!basalt::platform::parse_cpu_list(v, cpus)) {
+                    basalt::log::error("basalt generate", "unknown --aux-cpus value '%s' (expected off, auto, or a CPU list like 24,26,30-31)",
+                                 v.c_str());
+                    return 2;
+                }
+                const std::vector<int> allowed = basalt::platform::allowed_cpus();
+                for (int c : cpus)
+                    if (std::find(allowed.begin(), allowed.end(), c) == allowed.end()) {
+                        basalt::log::error("basalt generate", "--aux-cpus: cpu %d is not one this process may run on", c);
+                        return 2;
+                    }
+                o.aux_cpus = basalt::platform::AuxCpus::List;
+                o.aux_cpus_list = std::move(cpus);
+            }
+        }
         else if (a == "--pool-affinity") {
             const std::string v = next("--pool-affinity");
             o.pool_affinity_given = true;
