@@ -32,9 +32,9 @@ bool numa_split_usable();
 /// The split's plan, pure. `worker_nodes[i]` is the memory node of worker i's processor (-1: the OS does not
 /// say), `pinning` says the workers pin themselves to their cores, `tier_promotes` says the tier moves experts
 /// between its slots. The split runs only when the workers pin, span exactly two nodes with neither slice under
-/// half the other's workers, and the tier keeps its slots. `refusal` names the first reason it does not run: an
-/// unnamed node, fewer than two workers, a span other than two nodes, no pinning, unbalanced slices, a tier that
-/// promotes.
+/// half the other's workers, and the tier keeps its slots. `refusal` names the first reason it does not run: no
+/// pinning, fewer than two workers, an unnamed node, a span other than two nodes, unbalanced slices, a tier that
+/// promotes. Pinning is checked first: it is what makes the node map exist at all.
 struct NumASplitPlan {
     bool runs = false;
     std::string refusal;          ///< why the split does not run (empty when it does)

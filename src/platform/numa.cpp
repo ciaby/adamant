@@ -139,15 +139,20 @@ bool numa_split_usable() {
 
 NumASplitPlan plan_numa_split(const std::vector<int>& worker_nodes, bool pinning, bool tier_promotes) {
     NumASplitPlan plan;
+    // Pinning first: it is what makes the node map exist at all (an unpinned pool names no cores to read).
+    if (!pinning) {
+        plan.refusal = "the workers are not pinned, a slice would float";
+        return plan;
+    }
+    if (worker_nodes.size() < 2) {
+        plan.refusal = "the pool has fewer than two workers";
+        return plan;
+    }
     for (int n : worker_nodes)
         if (n < 0) {
             plan.refusal = "the OS does not name the node of a worker";
             return plan;
         }
-    if (worker_nodes.size() < 2) {
-        plan.refusal = "the pool has fewer than two workers";
-        return plan;
-    }
     std::vector<int> nodes;
     for (int n : worker_nodes)
         if (std::find(nodes.begin(), nodes.end(), n) == nodes.end()) nodes.push_back(n);
@@ -155,10 +160,6 @@ NumASplitPlan plan_numa_split(const std::vector<int>& worker_nodes, bool pinning
     if (nodes.size() != 2) {
         plan.refusal =
             "the workers span " + std::to_string(nodes.size()) + " memory nodes, the split needs exactly two";
-        return plan;
-    }
-    if (!pinning) {
-        plan.refusal = "the workers are not pinned, a slice would float";
         return plan;
     }
     int c[2] = {0, 0};

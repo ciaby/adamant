@@ -77,6 +77,9 @@ int main() {
         check(!plan_numa_split({0}, true, false).runs &&
                   plan_numa_split({0}, true, false).refusal == "the pool has fewer than two workers",
               "one worker refuses");
+        check(!plan_numa_split({0}, false, false).runs && plan_numa_split({0}, false, false).refusal ==
+                  "the workers are not pinned, a slice would float",
+              "pinning is checked before the worker count");
         check(!plan_numa_split({0, 0, 0}, true, false).runs &&
                   plan_numa_split({0, 0, 0}, true, false).refusal ==
                       "the workers span 1 memory nodes, the split needs exactly two",

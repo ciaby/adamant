@@ -35,8 +35,9 @@ made-up machine (fake sysfs tree, mock core lists) and asserts the plan and the 
 `--numa-split on`, decided once when the pool is built, before any worker starts, never revised. The decision refuses,
 with its reason, when:
 
-- fewer than two threads, or the threads span other than exactly two nodes;
-- the pool's threads are not pinned (a slice is meaningless on a floating thread);
+- the pool's threads are not pinned (a slice is meaningless on a floating thread) — checked first: pinning is
+  what makes the node map exist at all;
+- fewer than two threads, the OS naming no worker's node, or the threads span other than exactly two nodes;
 - the slices are unbalanced — a slice with under half the other's threads would be the straggler of every batch
   (`min * 2 >= max`);
 - the tier moves experts between its slots: Adamant's LRU promotion copies an expert's bytes through RAM, and the
@@ -46,8 +47,8 @@ with its reason, when:
 ### Work division
 
 Rows are partitioned, experts are not: every slice computes every expert, a different row range of it. Slice `k` of
-`n` slices takes rows `[per * k / n, per * (k + 1) / n)` of each expert's gate/up and down work, where `per` is the
-batch's task count for the slice. Task geometry stays the pool's today: quarter-size tail parts so early finishers
+`n` slices takes rows `[rows * k / n, rows * (k + 1) / n)` of each expert's gate/up and down work, and the slice's
+task count scales with the slice's workers. Task geometry stays the pool's today: quarter-size tail parts so early finishers
 pick up short work, the gate/up-then-quantize-then-down dependency per expert through the existing `fused_` counters —
 both slices' parts are in the one batch, so the per-expert ready flag works across slices unchanged.
 
@@ -56,7 +57,7 @@ Each slice gets its own claim head: an `alignas(64)` block with the pool's exist
 stores every slice head with its epoch and leaves the shared head alone; a worker claims its own slice first, then the
 shared head — the epoch tag makes the wrong family's claim fail, so no worker reads the mode. Park and done are
 counted per slice and summed for `wait_parked` and `wait_done`; the diagnostics dump and both stall messages carry the
-per-slice counters, and the pool-phases line gains each slice's elapsed time.
+per-slice counters.
 
 The grouped L3 mode and the split do not run together: grouped mode re-pins the workers per L3 group, which is a
 different partition of the same threads.
