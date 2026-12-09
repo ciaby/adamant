@@ -78,6 +78,7 @@ struct ExpertTierSpec {
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     bool pool_pinning = true;   ///< false: the tier's pool workers float (--no-pool-pinning)
+    platform::NumASplit numa_split = platform::NumASplit::Off;   ///< --numa-split: the pool's workers split over memory nodes
     // When set, the tier joins this CPU expert pool instead of starting its own: with a layer split the two cards'
     // tiers share ONE pool (the machine's worker budget once), so both cards' CPU shares take turns on the same
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.

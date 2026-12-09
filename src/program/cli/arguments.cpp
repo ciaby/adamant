@@ -123,6 +123,15 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 return 2;
             }
         }
+        else if (a == "--numa-split") {
+            const std::string v = next("--numa-split");
+            if (v == "off") o.numa_split = basalt::platform::NumASplit::Off;
+            else if (v == "on") o.numa_split = basalt::platform::NumASplit::On;
+            else {
+                basalt::log::error("basalt generate", "unknown --numa-split value '%s' (expected off, or on)", v.c_str());
+                return 2;
+            }
+        }
         else parsed = false;
         // The chain continues in a second statement: the compiler limits how deeply `else if` blocks may nest.
         if (!parsed) {

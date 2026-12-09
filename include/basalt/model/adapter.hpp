@@ -107,6 +107,7 @@ struct LoadRequest {
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     bool pool_pinning = true;         ///< false: the pool's workers float (--no-pool-pinning)
+    platform::NumASplit numa_split = platform::NumASplit::Off;   ///< --numa-split: the pool's workers split over memory nodes
     platform::AuxCpus aux_cpus = platform::AuxCpus::Off;   ///< --aux-cpus: where the engine's other threads run
     std::vector<int> aux_cpus_list;   ///< the operator's CPUs when aux_cpus is List
     int peer_reserve_mib = 600;       ///< VRAM a second card leaves free

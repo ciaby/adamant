@@ -323,10 +323,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
-    else
+    else {
+        // the LRU tier promotes experts between its slots, so a running split refuses over it: the split wants fixed slots
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity,
-            s_.pool_pinning);
+            s_.pool_pinning, s_.numa_split, true);
+    }
 
     if (!load_ram(reads, err)) return false;
     if (homes_.file > 0 && cover_ > 0) {

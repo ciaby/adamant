@@ -450,6 +450,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.pool_affinity = o.pool_affinity;
         lreq.pool_affinity_given = o.pool_affinity_given;
         lreq.pool_pinning = o.pool_pinning;
+        lreq.numa_split = o.numa_split;
         lreq.aux_cpus = o.aux_cpus;
         lreq.aux_cpus_list = o.aux_cpus_list;
         lreq.peer_reserve_mib = o.peer_reserve_mib;
