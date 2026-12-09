@@ -477,6 +477,9 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
             if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
         }
+        if (started.model->desc().n_expert > 0)   // the pool's host thread claims the pool's reserved core; a dense model has no pool
+            basalt::kernels::cpu::pin_pool_host(lreq.pool_pinning,
+                                                lreq.pool_affinity_given ? lreq.pool_affinity : basalt::kernels::cpu::PoolAffinity::All);
         std::vector<int64_t> stop;
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();

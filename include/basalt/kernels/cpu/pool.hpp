@@ -74,6 +74,13 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
 /// cards, so no model decides it.
 int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
+/// The engine's host thread - the one that drives the pool's batches between the workers - claims the pool's reserved
+/// core at start-up, after the pool is built: it marks itself owned, so the aux sweep never moves it, and with
+/// `pinning` pins itself to the topology's `host_core` (the same detection and the same `given ? given : All` affinity
+/// resolution the pool runs).  A refused pin logs one warn line and the thread floats.  Always true; a no-op for
+/// `--no-pool-pinning` beyond the owned mark.
+bool pin_pool_host(bool pinning, PoolAffinity affinity);
+
 class ExpertPool {
 public:
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Each worker owns one

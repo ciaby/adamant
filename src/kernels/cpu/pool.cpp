@@ -62,6 +62,17 @@ int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
     return auto_pool_workers((int) topo.worker_cores.size(), topo.p_cores, topo.e_cores, topo.is_hybrid, cgroup_cpu_quota(), pick);
 }
 
+bool pin_pool_host(bool pinning, PoolAffinity affinity) {
+    // Owned either way: the host is the pool's, and the sweep never moves it - pinned to its core or floating.
+    basalt::platform::mark_thread_owned();
+    if (!pinning) return true;
+    const CpuTopology topo = detect_cpu_topology(true, affinity);
+    if (topo.host_core < 0) return true;   // the OS names no core identity: nothing reserved
+    if (!basalt::platform::pin_current_thread(topo.host_core))
+        basalt::log::warn("basalt", "cannot pin the host thread to cpu %d - it floats", topo.host_core);
+    return true;
+}
+
 namespace {
 /// The clock of one wait: the time is read every 1024 spins, and `progress` (any number that changes when the wait is
 /// getting somewhere) restarts it.  `expired` is true once ExpertPool::kStall has passed without any.  It is armed by its

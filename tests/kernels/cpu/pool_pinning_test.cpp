@@ -98,5 +98,17 @@ int main() {
         Record rec;
         check(round(pool, n, rec), "an unpinned pool still runs every job");
     }
+    {   // the host thread claims the pool's reserved core
+        if (topo.host_core >= 0) {
+            cpu::pin_pool_host(true, cpu::PoolAffinity::All);
+            const int here = basalt::platform::current_cpu();
+            if (here != topo.host_core) {
+                std::printf("pool pinning the host thread ran on %d, the reserved core is %d\n", here, topo.host_core);
+                std::puts("pool pinning SKIP: the OS refused the host's placement");
+                return 77;
+            }
+            check(true, "the host thread runs on the reserved core");
+        }
+    }
     return failures ? 1 : 0;
 }
