@@ -196,7 +196,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
         for (int i = 0; i < n_ && i < (int) topo_.worker_cores.size(); ++i)
             worker_cpu_[(size_t) i] = topo_.worker_cores[(size_t) i];
     // The split's decision, before any worker starts and never revised: one log line for the plan or the refusal.
-    if (numa_split == platform::NumASplit::On && platform::numa_split_usable()) {
+    // the test's node list stands in for the OS's answers, so it runs the plan on any platform
+    if (numa_split == platform::NumASplit::On && (platform::numa_split_usable() || !split_nodes.empty())) {
         std::vector<int> nodes;
         if (!split_nodes.empty()) {
             nodes = split_nodes;
@@ -226,6 +227,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
         } else {
             basalt::log::warn("basalt", "--numa-split: %s", split_.refusal.c_str());
         }
+    } else if (numa_split == platform::NumASplit::On) {
+        basalt::log::warn("basalt", "--numa-split: not measured on this platform, the split stays off");
     }
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
