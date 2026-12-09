@@ -105,10 +105,13 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
         const int32_t s = wstate_[(size_t) i].load();
-        if (s == kParked) std::fprintf(f, " w%d=parked", i);
-        else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
-        else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
-        else std::fprintf(f, " w%d=job%d", i, s);
+        const int cpu = (size_t) i < worker_cpu_.size() ? worker_cpu_[(size_t) i] : -1;
+        char at[16] = "";
+        if (cpu >= 0) std::snprintf(at, sizeof at, "@%d", cpu);
+        if (s == kParked) std::fprintf(f, " w%d=parked%s", i, at);
+        else if (s == kSleeping) std::fprintf(f, " w%d=sleeping%s", i, at);
+        else if (s == kBetween) std::fprintf(f, " w%d=draining%s", i, at);
+        else std::fprintf(f, " w%d=job%d%s", i, s, at);
     }
     const int32_t hs = hstate_.load();
     const char* hn = hs == kIdle ? "idle" : hs == kWaitParked ? "waiting for the workers to park"
@@ -118,8 +121,8 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
-    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning)
+    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)), pinning_(pinning) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -130,6 +133,10 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    worker_cpu_.assign((size_t) n_, -1);   // skip_first: host_core is reserved and never handed out
+    if (pinning_)
+        for (int i = 0; i < n_ && i < (int) topo_.worker_cores.size(); ++i)
+            worker_cpu_[(size_t) i] = topo_.worker_cores[(size_t) i];
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -160,6 +167,14 @@ void ExpertPool::publish() {
 }
 
 void ExpertPool::worker(int id) {
+    // This thread belongs to the pool: even floating (no core named, or the pin refused) the aux sweep leaves it
+    // where the OS put it.
+    basalt::platform::mark_thread_owned();
+    if (pinning_) {
+        const int cpu = worker_cpu_[(size_t) id];
+        if (cpu >= 0 && !basalt::platform::pin_current_thread(cpu))
+            basalt::log::warn("basalt", "expert pool: cannot pin worker %d to cpu %d - it floats", id, cpu);
+    }
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.

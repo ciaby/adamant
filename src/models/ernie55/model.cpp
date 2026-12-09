@@ -170,11 +170,13 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
             flags_.pool_affinity_given ? flags_.pool_affinity : kernels::cpu::PoolAffinity::All;
         if (!split_pool_)   // the tier specs come in card order; the first one's pool is the shared one
             split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
-                kernels::cpu::start_pool_workers(flags_.pool_workers, flags_.pool_affinity_given, aff), aff);
+                kernels::cpu::start_pool_workers(flags_.pool_workers, flags_.pool_affinity_given, aff), aff,
+                flags_.pool_pinning);
         s.shared_pool = split_pool_;
     }
     s.pool_affinity = flags_.pool_affinity;
     s.pool_affinity_given = flags_.pool_affinity_given;
+    s.pool_pinning = flags_.pool_pinning;
     s.expert_profile = flags_.expert_profile;
     if (cards() > 1) {   // the profile ranks every MoE layer; a split card's tier holds a slice and takes its slice of it
         s.profile_layers = g.n_layers - g.n_dense;

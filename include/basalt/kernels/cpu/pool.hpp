@@ -76,11 +76,16 @@ int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Each worker owns one
+    /// `ExpertScratch`, so nothing in the token path allocates.
+    ///
+    /// With `pinning` (the default; `--no-pool-pinning` clears it) every worker pins itself to its core's logical
+    /// processor inside its thread body and marks itself owned, so the aux sweep never moves it; a refused pin logs one
+    /// warn and the worker floats.  `split_by_groups` re-pins the workers to its groups over the spawn pin.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool pinning = true);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -310,6 +315,10 @@ private:
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    bool pinning_ = true;
+    /// Each worker's logical processor from `topo_.worker_cores` at spawn (-1: the worker floats, past the cores the
+    /// topology names): what diag prints and the worker body pins to.
+    std::vector<int> worker_cpu_;
 };
 
 }  // namespace basalt::kernels::cpu

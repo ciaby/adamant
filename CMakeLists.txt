@@ -3043,6 +3043,11 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  # the spawn pinning: every worker runs on its own core's logical processor; --no-pool-pinning floats them
+  add_executable(pool_pinning_test tests/kernels/cpu/pool_pinning_test.cpp)
+  target_link_libraries(pool_pinning_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME pool_pinning_test COMMAND pool_pinning_test)
+  set_tests_properties(pool_pinning_test PROPERTIES SKIP_RETURN_CODE 77)
   # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
   # reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)
