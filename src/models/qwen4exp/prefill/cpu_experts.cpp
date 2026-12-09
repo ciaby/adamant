@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -133,6 +134,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             m.cpu_jobs.push_back(j);
         }
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride]() -> bool {
+            basalt::platform::place_current_thread();   // the prefill helper places itself off the pool's cores
             const core::OnDevice od(m.device);
             const auto t0 = Clock::now();
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host

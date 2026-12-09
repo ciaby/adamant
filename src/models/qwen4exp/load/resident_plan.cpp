@@ -279,9 +279,12 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
+        // the engine's other threads are placed off the pool's cores before the pool and the start spawn anything
+        basalt::kernels::cpu::configure_aux_cpus(o.aux_cpus, o.aux_cpus_list, affinity, plan.pool_workers);
         auto& pool = pool_store.emplace(plan.pool_workers, affinity, o.pool_pinning);
         // this thread goes on to run the serve loop or the CLI decode: it is the pool's host
         basalt::kernels::cpu::pin_pool_host(o.pool_pinning, affinity);
+        basalt::platform::sweep_aux_threads();
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",

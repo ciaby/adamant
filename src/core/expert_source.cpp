@@ -7,6 +7,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -1589,6 +1590,7 @@ void FileExpertSource::repin_start(int threads) {
     pin_next_.store(0);
     for (int t = 0; t < std::max(1, threads); ++t)
         pin_threads_.emplace_back([this, n] {
+            basalt::platform::place_current_thread();   // the copy threads place themselves off the pool's cores
             for (;;) {
                 const size_t i = pin_next_.fetch_add(1);
                 if (i >= n) return;

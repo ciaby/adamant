@@ -19,6 +19,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
@@ -1012,6 +1013,7 @@ private:
             return false;
         }
         s.cpu_thread = std::thread([this, tl, &s] {
+            basalt::platform::place_current_thread();   // the prefill helper places itself off the pool's cores
             const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
             for (size_t i = 0; i < s.act_tokens.size(); ++i)
                 kernels::cpu::native_quant_act(f, hx_ + (size_t) s.act_tokens[i] * g_.n_embd, act_ + i * kernels::cpu::kNativeActBytes);

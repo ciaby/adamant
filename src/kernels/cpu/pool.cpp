@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <set>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -71,6 +72,39 @@ bool pin_pool_host(bool pinning, PoolAffinity affinity) {
     if (!basalt::platform::pin_current_thread(topo.host_core))
         basalt::log::warn("basalt", "cannot pin the host thread to cpu %d - it floats", topo.host_core);
     return true;
+}
+
+void configure_aux_cpus(platform::AuxCpus mode, const std::vector<int>& list, PoolAffinity affinity, int worker_count) {
+    if (mode == platform::AuxCpus::Off) return;
+    const CpuTopology topo = detect_cpu_topology(true, affinity);
+    const size_t n = (size_t) std::max(0, worker_count);
+    std::vector<int> workers(topo.worker_cores.begin(),
+                             topo.worker_cores.begin() + (std::min)(n, topo.worker_cores.size()));
+    std::vector<int> aux;
+    if (mode == platform::AuxCpus::Auto) {
+        aux = basalt::platform::derive_aux_cpus(topo.core_groups, topo.host_core, workers);
+    } else {
+        std::set<int> taken(workers.begin(), workers.end());
+        if (topo.host_core >= 0) taken.insert(topo.host_core);
+        for (int c : list)
+            if (!taken.count(c)) aux.push_back(c);
+        std::sort(aux.begin(), aux.end());
+        aux.erase(std::unique(aux.begin(), aux.end()), aux.end());
+    }
+    basalt::platform::set_aux_placement(aux, workers);
+    if (aux.empty()) {
+        basalt::log::info("basalt", "--aux-cpus: no CPU is spare; the engine's other threads float");
+        return;
+    }
+    std::string names;
+    if (aux.size() <= 12)
+        for (size_t i = 0; i < aux.size(); ++i) {
+            if (i) names += ',';
+            names += std::to_string(aux[i]);
+        }
+    basalt::log::info("basalt", "--aux-cpus: %zu CPUs%s for the engine's other threads", aux.size(),
+                  names.empty() ? "" : (" (" + names + ")").c_str());
+    basalt::platform::sweep_aux_threads();
 }
 
 namespace {

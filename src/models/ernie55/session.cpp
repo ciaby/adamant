@@ -34,6 +34,7 @@
 #include "basalt/models/ernie55/cache_layout.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -2635,6 +2636,7 @@ private:
                     n_prompt_cpu_ += (int64_t) cpu.jobs.size();
                     n_prompt_cpu_rows_ += (int64_t) cpu.pair.size();
                     cpu.th = std::thread([this, tier, moe_l, &cpu, L] {
+                        basalt::platform::place_current_thread();   // the prefill helper places itself off the pool's cores
                         const kernels::cpu::NativeFmt& f = tier->fmt(moe_l);
                         for (size_t i = 0; i < cpu.act_tok.size(); ++i)
                             kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) cpu.act_tok[i] * L,

@@ -81,6 +81,13 @@ int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 /// `--no-pool-pinning` beyond the owned mark.
 bool pin_pool_host(bool pinning, PoolAffinity affinity);
 
+/// Configures where the engine's other threads go (`--aux-cpus`), before any of them is placed: `Auto` derives the
+/// host core's SMT siblings and the whole spare cores, `List` takes the operator's CPUs minus the pool's, and the
+/// result is remembered for the sweeps and the self-placement (platform::set_aux_placement) and swept at once.
+/// `worker_count` is the pool's worker count, so the CPUs past it count as spare.  One info line names the decision;
+/// an empty set says nothing moves.  Off does nothing.
+void configure_aux_cpus(platform::AuxCpus mode, const std::vector<int>& list, PoolAffinity affinity, int worker_count);
+
 class ExpertPool {
 public:
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Each worker owns one

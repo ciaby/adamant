@@ -90,6 +90,19 @@ bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& w
 /// Puts every thread `place_other_threads` moved back on the mask it had before the first move.
 void restore_placed_threads();
 
+/// Remembers where the engine's other threads go: the CPUs `sweep_aux_threads` and `place_current_thread` place
+/// on, and the workers' CPUs the sweep leaves alone. Empty (the default) leaves both no-ops. One placement at a
+/// time; a second call replaces the first.
+void set_aux_placement(const std::vector<int>& cpus, const std::vector<int>& worker_cpus);
+
+/// The remembered sweep: every thread of the process that is not owned moves to the aux CPUs. False when nothing
+/// is configured, or where the OS does not expose the process's threads.
+bool sweep_aux_threads();
+
+/// Pins the calling thread to the next CPU of the aux set, round-robin: what an engine-created thread runs as its
+/// first statement. False when nothing is configured or the OS refuses.
+bool place_current_thread();
+
 /// Reduce the calling thread's CPU scheduling priority for optional background work.
 bool lower_thread_priority();
 

@@ -19,6 +19,7 @@
 #include "basalt/core/conversation_store.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -582,8 +583,12 @@ Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
         }
     };
     std::vector<std::thread> pool;
-    for (int t = 1; t < n_threads; ++t) pool.emplace_back(work, t);
-    work(0);
+    for (int t = 1; t < n_threads; ++t)
+        pool.emplace_back([&work, t] {   // transient copy threads place themselves off the pool's cores
+            basalt::platform::place_current_thread();
+            work(t);
+        });
+    work(0);   // the caller stays: it is not one of the pool's placed threads
     for (auto& t : pool) t.join();
     bytes_read += got;
     return !failed ? Read::kDone : fault ? Read::kFault : Read::kStopped;

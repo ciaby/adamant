@@ -585,6 +585,8 @@ int Runtime::execute() {
 
 int Runtime::run_requests() {
     for (;;) {
+        // a thread the driver or a request spawned since the last one joins the aux set; nothing configured, nothing moves
+        basalt::platform::sweep_aux_threads();
         const Flow flow = dispatch();
         if (flow == Flow::error) {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever

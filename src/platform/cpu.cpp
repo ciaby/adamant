@@ -2,11 +2,13 @@
 #include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -141,6 +143,40 @@ std::vector<int> derive_aux_cpus(const std::vector<std::vector<int>>& core_group
         out.insert(out.end(), cpus.begin(), cpus.end());
     }
     return out;
+}
+
+namespace {
+// The placement set_aux_placement remembers: the CPUs the sweeps and self-placement use, the workers' CPUs the
+// sweep leaves alone, and where the next self-placement thread goes. Empty leaves every reader a no-op.
+std::mutex aux_mu;
+std::vector<int> aux_cpus;
+std::vector<int> aux_workers;
+std::atomic<unsigned> aux_next{0};
+}  // namespace
+
+void set_aux_placement(const std::vector<int>& cpus, const std::vector<int>& worker_cpus) {
+    std::lock_guard<std::mutex> lk(aux_mu);
+    aux_cpus = cpus;
+    aux_workers = worker_cpus;
+    aux_next.store(0);
+}
+
+bool sweep_aux_threads() {
+    std::vector<int> cpus, workers;
+    {
+        std::lock_guard<std::mutex> lk(aux_mu);
+        if (aux_cpus.empty()) return false;
+        cpus = aux_cpus;
+        workers = aux_workers;
+    }
+    return place_other_threads(cpus, workers);
+}
+
+bool place_current_thread() {
+    std::lock_guard<std::mutex> lk(aux_mu);
+    if (aux_cpus.empty()) return false;
+    const unsigned i = aux_next.fetch_add(1, std::memory_order_relaxed);
+    return pin_current_thread(aux_cpus[(size_t) i % aux_cpus.size()]);
 }
 
 #if defined(_WIN32)

@@ -254,6 +254,28 @@ int main() {
             moved_th.join();
             guard_th.join();
             owned_th.join();
+            if (target >= 0 && moved_w.cpu.load() != -2) {
+                // the remembered placement: self-placement pins the caller, the sweep re-runs on a fresh thread,
+                // an empty set is a no-op
+                Watcher again_w;
+                std::thread again_th([&] {
+                    if (!pin_current_thread(skip.host_core)) return refused(&again_w);
+                    again_w.ready.store(true, std::memory_order_release);
+                    spin(&again_w);
+                });
+                wait_ready(&again_w);
+                set_aux_placement({target}, {worker_cpu});
+                check(place_current_thread(), "self-placement pins the calling thread");
+                check(current_cpu() == target, "the caller runs on the aux CPU");
+                check(sweep_aux_threads(), "the remembered sweep moves the threads again");
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                check(again_w.cpu.load() == target, "the fresh thread lands on the aux CPU");
+                restore_placed_threads();
+                again_w.stop.store(true, std::memory_order_relaxed);
+                again_th.join();
+                set_aux_placement({}, {});
+                check(!place_current_thread() && !sweep_aux_threads(), "an empty placement leaves both no-ops");
+            }
         }
     }
 #endif

@@ -469,6 +469,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.kv_resident = o.kv_resident;
         lreq.kv_pool = o.kv_pool;
         lreq.diag_rows = o.diag_rows;
+        if (desc.n_expert > 0) {   // a pool exists: the engine's other threads are placed off its cores before the start spawns anything
+            const auto aff = lreq.pool_affinity_given ? lreq.pool_affinity : basalt::kernels::cpu::PoolAffinity::All;
+            basalt::kernels::cpu::configure_aux_cpus(o.aux_cpus, o.aux_cpus_list, aff,
+                                                     lreq.pool_workers > 0
+                                                         ? lreq.pool_workers
+                                                         : basalt::kernels::cpu::start_pool_workers(0, lreq.pool_affinity_given, aff));
+        }
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it
@@ -477,9 +484,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
             if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
         }
-        if (started.model->desc().n_expert > 0)   // the pool's host thread claims the pool's reserved core; a dense model has no pool
+        if (started.model->desc().n_expert > 0) {   // the pool's host thread claims the pool's reserved core; a dense model has no pool
             basalt::kernels::cpu::pin_pool_host(lreq.pool_pinning,
                                                 lreq.pool_affinity_given ? lreq.pool_affinity : basalt::kernels::cpu::PoolAffinity::All);
+            basalt::platform::sweep_aux_threads();   // what the start spawned beside the pool (driver, copies) joins the aux set
+        }
         std::vector<int64_t> stop;
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
