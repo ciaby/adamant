@@ -24,6 +24,10 @@ struct CpuTopology {
     int e_cores = 0;                ///< Efficient cores
     std::vector<int> worker_cores;  ///< Ordered CPU IDs, one per physical core unless the affinity adds siblings
     int host_core = -1;             ///< Logical core reserved for host thread
+    /// The logical processors of each physical core this process may run on, in first-seen order: one entry per
+    /// core. A core whose identity the OS does not name is not listed, so a machine without topology reads as
+    /// no groups at all. Aux placement derives from these: a core's siblings, and cores no worker sits on.
+    std::vector<std::vector<int>> core_groups;
 };
 
 /// The processors this process may run on, one per physical core (SMT siblings share a core's load/store bandwidth),
@@ -50,6 +54,32 @@ std::vector<std::vector<int>> cpu_l3_groups();
 
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
+
+/// Parses "24,26,30-31" into a sorted, deduplicated CPU list. False on an empty name, a malformed token, a
+/// negative CPU, or one past the largest the kernel lists (2^20).
+bool parse_cpu_list(const std::string& text, std::vector<int>& cpus);
+
+/// The CPUs the engine's other threads go to, pure: the host core's SMT siblings first, then every CPU of a
+/// physical core that no worker and not the host sits on, each list sorted. A CPU whose core the OS does not
+/// name is never taken — it might be a worker's sibling. Empty when nothing is spare, which leaves the feature
+/// off: `core_groups` is the topology's per-core lists, `host_cpu` the host's core, `worker_cpus` the pool's.
+std::vector<int> derive_aux_cpus(const std::vector<std::vector<int>>& core_groups, int host_cpu,
+                                 const std::vector<int>& worker_cpus);
+
+/// Pins the calling thread to one logical processor. False on failure or where the OS does not expose it.
+bool pin_current_thread(int cpu);
+
+/// Marks the calling thread's id so `place_other_threads` never moves it (pool workers and the host mark
+/// themselves). Idempotent; a no-op where the OS has no thread ids to mark.
+void mark_thread_owned();
+
+/// Moves every thread of the process that is not owned to `cpus`. A thread whose whole current mask is a
+/// single CPU of `worker_cpus` is left alone: somebody pinned it to a worker on purpose. False when nothing
+/// moved, or where the OS does not expose the process's threads.
+bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& worker_cpus);
+
+/// Puts every thread `place_other_threads` moved back on the mask it had before the first move.
+void restore_placed_threads();
 
 /// Reduce the calling thread's CPU scheduling priority for optional background work.
 bool lower_thread_priority();

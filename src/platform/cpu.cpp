@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -16,8 +17,12 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <dirent.h>
+#include <map>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include "affinity_linux.hpp"
 #if defined(__aarch64__)
@@ -66,6 +71,75 @@ std::string arm_cpu_name(const std::string& cpuinfo) {
     std::stable_sort(counts.begin(), counts.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     std::string out;
     for (const auto& [name, n] : counts) out += (out.empty() ? "" : " + ") + std::to_string(n) + "x " + name;
+    return out;
+}
+
+bool parse_cpu_list(const std::string& text, std::vector<int>& cpus) {
+    cpus.clear();
+    if (text.empty()) return false;
+    std::vector<char> mark;
+    const auto num = [](const char*& s) -> long {
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s || v < 0 || v >= (1 << 20)) return -1;
+        s = end;
+        return v;
+    };
+    const char* s = text.c_str();
+    for (;;) {
+        const long lo = num(s);
+        if (lo < 0) return false;
+        long hi = lo;
+        if (*s == '-') {
+            ++s;
+            hi = num(s);
+            if (hi < 0 || hi < lo) return false;
+        }
+        if ((size_t) hi >= mark.size()) mark.resize((size_t) hi + 1, 0);
+        for (long c = lo; c <= hi; ++c) mark[(size_t) c] = 1;
+        if (*s == ',') {
+            s++;
+            continue;   // a trailing comma or an empty token fails the next number
+        }
+        if (*s != 0) return false;
+        break;
+    }
+    for (size_t c = 0; c < mark.size(); ++c)
+        if (mark[c]) cpus.push_back((int) c);
+    return !cpus.empty();
+}
+
+std::vector<int> derive_aux_cpus(const std::vector<std::vector<int>>& core_groups, int host_cpu,
+                                 const std::vector<int>& worker_cpus) {
+    const std::set<int> workers(worker_cpus.begin(), worker_cpus.end());
+    std::vector<int> out;
+    const std::vector<int>* host_group = nullptr;
+    if (host_cpu >= 0)
+        for (const auto& g : core_groups)
+            if (std::find(g.begin(), g.end(), host_cpu) != g.end()) {
+                host_group = &g;
+                break;
+            }
+    if (host_group) {   // the host core's siblings, minus the host and any worker
+        std::vector<int> sib;
+        for (int c : *host_group)
+            if (c != host_cpu && !workers.count(c)) sib.push_back(c);
+        std::sort(sib.begin(), sib.end());
+        out.insert(out.end(), sib.begin(), sib.end());
+    }
+    for (const auto& g : core_groups) {   // then every whole core no worker and not the host sits on
+        if (&g == host_group) continue;
+        bool taken = false;
+        for (int c : g)
+            if (workers.count(c) || c == host_cpu) {
+                taken = true;
+                break;
+            }
+        if (taken) continue;
+        std::vector<int> cpus = g;
+        std::sort(cpus.begin(), cpus.end());
+        out.insert(out.end(), cpus.begin(), cpus.end());
+    }
     return out;
 }
 
@@ -130,6 +204,8 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         }
         p += e->Size;
     }
+    // First-seen order, before any hybrid reordering below: aux placement finds the host's core by membership.
+    for (const auto& c : descs) topo.core_groups.push_back(c.lps);
     uint8_t min_eff = 255, max_eff = 0;
     for (const auto& c : descs) {
         min_eff = (std::min)(min_eff, c.efficiency);
@@ -243,6 +319,22 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
 }
 
+bool pin_current_thread(int cpu) {
+    if (cpu < 0 || cpu / 64 >= (int) GetActiveProcessorGroupCount()) return false;
+    GROUP_AFFINITY affinity{};
+    affinity.Group = static_cast<WORD>(cpu / 64);
+    affinity.Mask = KAFFINITY(1) << (cpu % 64);
+    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr) != 0;
+}
+
+// The process has no portable thread enumeration here, so the sweep places nothing: engine threads pin
+// themselves and the driver's threads keep the OS mask.
+void mark_thread_owned() {}
+
+bool place_other_threads(const std::vector<int>&, const std::vector<int>&) { return false; }
+
+void restore_placed_threads() {}
+
 bool lower_thread_priority() {
     return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) != 0;
 }
@@ -355,6 +447,15 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             }
         }
         all_cpus.push_back(cl);
+    }
+
+    // First-seen order, before the hybrid reordering below: aux placement finds the host's core by membership.
+    // A core whose identity the OS does not name is not a group at all.
+    for (const auto& key : seen_phys) {
+        std::vector<int> g;
+        for (const auto& cl : all_cpus)
+            if (cl.pkg == key.first && cl.core == key.second) g.push_back(cl.cpu);
+        topo.core_groups.push_back(std::move(g));
     }
 
     // x86 kernels publish no cpu_capacity (the file comes from the arch_topology driver, which x86 does not build), so
@@ -501,6 +602,81 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+}
+
+namespace {
+// The threads place_other_threads must not move, and the mask each moved thread had before its first move.
+// A tid is the kernel's per-thread id; /proc/self/task names the living ones, and tids get reused, so a tid
+// that is no longer listed is dropped by the next sweep. The owned marks outlive a restore: those threads are
+// never ours to move.
+std::mutex placed_mu;
+std::set<int> owned_tids;
+std::map<int, std::vector<unsigned long>> placed_masks;
+
+int self_tid() { return (int) syscall(SYS_gettid); }
+}  // namespace
+
+bool pin_current_thread(int cpu) {
+    if (cpu < 0) return false;
+    detail::LinuxCpuSet set(cpu + 1);
+    if (!set.set) return false;
+    CPU_SET_S(cpu, set.bytes, set.set);
+    return pthread_setaffinity_np(pthread_self(), set.bytes, set.set) == 0;
+}
+
+void mark_thread_owned() {
+    std::lock_guard<std::mutex> lk(placed_mu);
+    owned_tids.insert(self_tid());
+}
+
+bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& worker_cpus) {
+    if (cpus.empty()) return false;
+    int max_cpu = 0;
+    for (int c : cpus) max_cpu = (std::max)(max_cpu, c);
+    detail::LinuxCpuSet target(max_cpu + 1);
+    if (!target.set) return false;
+    for (int c : cpus) CPU_SET_S(c, target.bytes, target.set);
+    const std::set<int> workers(worker_cpus.begin(), worker_cpus.end());
+
+    std::vector<int> tids;
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return false;
+    dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        const char* p = e->d_name;
+        if (*p < '0' || *p > '9') continue;
+        int tid = 0;
+        for (; *p >= '0' && *p <= '9'; ++p) tid = tid * 10 + (*p - '0');
+        if (*p == 0) tids.push_back(tid);
+    }
+    closedir(d);
+
+    int moved = 0;
+    std::lock_guard<std::mutex> lk(placed_mu);
+    for (int tid : tids) {
+        if (owned_tids.count(tid)) continue;
+        std::vector<unsigned long> mask;
+        std::vector<int> cur;
+        if (detail::get_tid_affinity(tid, mask, &cur) != 0) continue;
+        if (cur.size() == 1 && workers.count(cur[0])) continue;   // pinned to one worker's CPU by somebody: not ours
+        detail::LinuxCpuSet original((int) mask.size() * 64);
+        if (!original.set) continue;
+        std::memcpy(original.set, mask.data(), mask.size() * sizeof(unsigned long));
+        placed_masks.emplace(tid, mask);   // a second move keeps the real original
+        if (sched_setaffinity(tid, target.bytes, target.set) == 0) ++moved;
+    }
+    return moved > 0;
+}
+
+void restore_placed_threads() {
+    std::lock_guard<std::mutex> lk(placed_mu);
+    for (const auto& [tid, mask] : placed_masks) {
+        detail::LinuxCpuSet set((int) mask.size() * 64);
+        if (!set.set) continue;
+        std::memcpy(set.set, mask.data(), mask.size() * sizeof(unsigned long));
+        sched_setaffinity(tid, set.bytes, set.set);
+    }
+    placed_masks.clear();
 }
 
 bool lower_thread_priority() {

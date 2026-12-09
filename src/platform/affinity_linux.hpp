@@ -47,4 +47,26 @@ inline int get_thread_affinity(std::vector<unsigned long>& mask, std::vector<int
     }
 }
 
+// The same query for another thread, named by its kernel id (the tid /proc/self/task lists). The size loop is
+// the same: a too-small buffer returns EINVAL even on a small machine.
+inline int get_tid_affinity(int tid, std::vector<unsigned long>& mask, std::vector<int>* cpus = nullptr) {
+    for (int count = CPU_SETSIZE;;) {
+        LinuxCpuSet current(count);
+        if (!current.set) return ENOMEM;
+        const int error = sched_getaffinity(tid, current.bytes, current.set);
+        if (error == 0) {
+            mask.resize(current.bytes / sizeof(unsigned long));
+            std::memcpy(mask.data(), current.set, current.bytes);
+            if (cpus) {
+                cpus->clear();
+                for (int cpu = 0; cpu < count; ++cpu)
+                    if (CPU_ISSET_S(cpu, current.bytes, current.set)) cpus->push_back(cpu);
+            }
+            return 0;
+        }
+        if (error != EINVAL || count > INT_MAX / 2) return error;
+        count *= 2;
+    }
+}
+
 }  // namespace basalt::platform::detail

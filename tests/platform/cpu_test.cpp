@@ -3,6 +3,8 @@
 #include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -51,6 +53,61 @@ int main() {
         const CpuTopology t = detect_cpu_topology(false, a);
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
+    {   // parse_cpu_list
+        std::vector<int> cpus;
+        check(parse_cpu_list("24,26,30-31", cpus) && (cpus == std::vector<int>{24, 26, 30, 31}),
+              "a list parses to a sorted deduplicated set");
+        check(parse_cpu_list("0-3", cpus) && (cpus == std::vector<int>{0, 1, 2, 3}), "a range fills in");
+        check(parse_cpu_list("5,5", cpus) && (cpus == std::vector<int>{5}), "duplicates collapse");
+        check(!parse_cpu_list("", cpus), "an empty name is refused");
+        check(!parse_cpu_list("a", cpus), "a non-number is refused");
+        check(!parse_cpu_list("31-30", cpus), "a reversed range is refused");
+        check(!parse_cpu_list("-1", cpus), "a negative CPU is refused");
+        check(!parse_cpu_list("24,", cpus), "a trailing comma is refused");
+        check(!parse_cpu_list("24,,26", cpus), "an empty token is refused");
+        check(!parse_cpu_list("1048576", cpus), "a CPU past the kernel's list is refused");
+    }
+    {   // derive_aux_cpus on made-up machines
+        const std::vector<std::vector<int>> g{{0, 28}, {1, 29}, {2, 30}};
+        check(derive_aux_cpus(g, 0, {1, 2}) == std::vector<int>({28}), "the host's siblings come first");
+        const std::vector<std::vector<int>> g2{{0, 28}, {1, 29}, {2, 30}, {3, 31}};
+        check(derive_aux_cpus(g2, 0, {1, 2}) == std::vector<int>({28, 3, 31}),
+              "a whole spare core comes after the siblings");
+        check(derive_aux_cpus(g2, 0, {1, 2, 3}) == std::vector<int>({28}), "with no spare core, only the siblings");
+        check(derive_aux_cpus({{0, 28}, {1, 29}}, 0, {28}) == std::vector<int>({1, 29}),
+              "a sibling a worker sits on is left, the spare core is taken");
+        check(derive_aux_cpus({{0, 28}, {1, 29}, {2, 30}}, 0, {28, 1, 2}).empty(), "every core taken leaves nothing");
+        check(derive_aux_cpus({{0}, {1}}, 0, {1}).empty(), "nothing spare gives nothing");
+        check(derive_aux_cpus({}, 5, {}).empty(), "an unnamed topology gives nothing");
+        check(derive_aux_cpus({{5, 3, 4}}, -1, {}) == std::vector<int>({3, 4, 5}),
+              "spare cores are sorted and the host's absence changes nothing");
+    }
+    {   // the real machine's groups and what derives from them
+        if (all.core_groups.empty()) {
+            std::printf("cpu the OS names no core identity here: the group and aux cases are skipped\n");
+        } else {
+            bool disjoint = true, covered = true;
+            for (size_t i = 0; i < all.core_groups.size(); ++i)
+                for (size_t j = i + 1; j < all.core_groups.size(); ++j)
+                    for (int c : all.core_groups[i])
+                        for (int d : all.core_groups[j]) disjoint &= c != d;
+            for (int c : all.worker_cores) {
+                bool in = false;
+                for (const auto& g : all.core_groups) in |= std::find(g.begin(), g.end(), c) != g.end();
+                covered &= in;
+            }
+            check(disjoint, "no CPU sits in two core groups");
+            check(covered, "every worker core is in a group");
+            const std::vector<int> aux = derive_aux_cpus(all.core_groups, skip.host_core, skip.worker_cores);
+            bool clean = true;
+            for (int c : aux) {
+                clean &= std::find(skip.worker_cores.begin(), skip.worker_cores.end(), c) == skip.worker_cores.end();
+                clean &= c != skip.host_core;
+                clean &= std::count(aux.begin(), aux.end(), c) == 1;
+            }
+            check(clean, "derived aux CPUs are none a worker's, not the host's, each listed once");
+        }
+    }
 
 #if defined(_WIN32)
     PROCESSOR_NUMBER target{};
@@ -73,6 +130,10 @@ int main() {
     start.set_value();
     worker.join();
     check(observed == cpu, "the pinned worker runs on the requested logical processor");
+    check(pin_current_thread(cpu), "Windows pins the calling thread to one logical processor");
+    mark_thread_owned();
+    check(!place_other_threads({cpu}, {}), "Windows places no threads: there is no thread enumeration there");
+    restore_placed_threads();
 #endif
 
 #if defined(__linux__)
@@ -105,6 +166,82 @@ int main() {
             check(all.e_cores == n_atom, "the efficient cores are the cpu_atom list's");
         } else {
             std::printf("cpu the kernel lists no hybrid classes here: the hybrid cases are skipped\n");
+        }
+    }
+    // Live placement. Every thread wears a single-CPU mask, so each outcome is observable: a moved thread
+    // runs on the target and nowhere else, an owned thread and one pinned to a worker's CPU stay where they
+    // were. Restore is observable the same way: the moved thread comes back to its pinned CPU.
+    {
+        int target = -1;
+        for (const auto& g : skip.core_groups)
+            for (int c : g)
+                if (c != skip.host_core &&
+                    std::find(skip.worker_cores.begin(), skip.worker_cores.end(), c) == skip.worker_cores.end()) {
+                    target = c;
+                    break;
+                }
+        if (target < 0 || skip.worker_cores.empty() || skip.host_core < 0) {
+            std::printf("cpu no spare CPU to place threads on: the placement cases are skipped\n");
+        } else {
+            const int worker_cpu = skip.worker_cores.front();
+            struct Watcher {
+                std::atomic<int> cpu{-1};
+                std::atomic<bool> ready{false}, stop{false};
+            };
+            const auto spin = [](Watcher* w) {
+                while (!w->stop.load(std::memory_order_relaxed)) {
+                    w->cpu.store(current_cpu(), std::memory_order_release);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            };
+            const auto wait_ready = [](Watcher* w) {
+                while (!w->ready.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+            Watcher moved_w, guard_w, owned_w;
+            std::thread moved_th, guard_th, owned_th;
+            const auto refused = [](Watcher* w) {
+                w->cpu.store(-2);
+                w->ready.store(true, std::memory_order_release);
+            };
+            moved_th = std::thread([&] {
+                if (!pin_current_thread(skip.host_core)) return refused(&moved_w);
+                moved_w.ready.store(true, std::memory_order_release);
+                spin(&moved_w);
+            });
+            guard_th = std::thread([&] {
+                if (!pin_current_thread(worker_cpu)) return refused(&guard_w);
+                guard_w.ready.store(true, std::memory_order_release);
+                spin(&guard_w);
+            });
+            owned_th = std::thread([&] {
+                if (!pin_current_thread(skip.host_core)) return refused(&owned_w);
+                mark_thread_owned();
+                owned_w.ready.store(true, std::memory_order_release);
+                spin(&owned_w);
+            });
+            wait_ready(&moved_w);
+            wait_ready(&guard_w);
+            wait_ready(&owned_w);
+            if (moved_w.cpu.load() == -2 || guard_w.cpu.load() == -2 || owned_w.cpu.load() == -2) {
+                std::printf("cpu the OS refused a placement: the placement cases are skipped\n");
+            } else {
+                mark_thread_owned();   // the main thread stays where it is
+                const bool placed = place_other_threads({target}, {worker_cpu});
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                check(placed, "the sweep moved at least one thread");
+                check(moved_w.cpu.load() == target, "a thread nobody owns moves to the aux set");
+                check(guard_w.cpu.load() == worker_cpu, "a thread pinned to a worker's CPU is left alone");
+                check(owned_w.cpu.load() == skip.host_core, "an owned thread is left alone");
+                restore_placed_threads();
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                check(moved_w.cpu.load() == skip.host_core, "restore puts the moved thread back on its original mask");
+            }
+            moved_w.stop.store(true, std::memory_order_relaxed);
+            guard_w.stop.store(true, std::memory_order_relaxed);
+            owned_w.stop.store(true, std::memory_order_relaxed);
+            moved_th.join();
+            guard_th.join();
+            owned_th.join();
         }
     }
 #endif
