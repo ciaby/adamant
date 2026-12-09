@@ -62,6 +62,16 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 | long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
 | all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
 
+### The IQ3_S pack on Ada
+
+The deployed IQ3_S pack (native GGUF expert blocks, no `dense_i8`) on the merged Ada build
+(`ed0a70750`), scored through `basalt-bench --quality` against a locally built BF16 reference
+(vLLM nightly; 417 conversations, 203,374 assistant rows) on one RTX 4070 Super at an enforced
+220 W limit, engine defaults (expert cache 0 slots, fp16 KV, `--prompt-cache 0`): KLD mean
+0.1215 ± 0.0059 (median 0.0008, p99 1.92, max 20.8), top-1 91.67 ± 0.31%, PPL ratio 1.1031 ±
+0.0053. This is a different reference run from the tables above — compare within this row only.
+Full provenance and configuration: [ada.md](ada.md).
+
 ### Activations
 
 Decode windows feed the routed experts 16-bit activations. Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)

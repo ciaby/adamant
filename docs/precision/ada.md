@@ -41,7 +41,7 @@ warnings as errors); still open on Ampere hardware:
 | Native GR RMSNorm weight prefetch | Loads gamma values before the original input reduction for supported row widths, then uses them in the output pass; the input accumulation loop is unchanged | `native_gr_norm_parity` matches the previous kernel bitwise and compares against a double-precision CPU reference. Development A/B at 450 W: 2560 columns, baseline→prefetch 2.769→2.493 µs; 4096 columns, 2.615→2.683 µs. Results vary by width; no end-to-end speed claim. Technique follows NInfer Apache-2.0 commit `9954867a`; no source was copied. |
 | Native MMQ expert gather and output map | One grouped gather handles each native expert group after waits on its staged slots; identity row destinations are derived from expert bounds instead of a per-run iota buffer | Weight bytes and MMQ arithmetic are unchanged. Grouped/per-expert parity passed; IQ4_XS focused memcheck and racecheck reported zero errors and hazards. A deployed-pack memcheck completed a 511-token prefill and reached verify capture, then timed out without a sanitizer summary; it is incomplete. |
 | Shared expert gate/up MMVQ pair | One launch handles two same-format Q8_0 or Q6_K projections over the same Q8_1 inputs; each output uses the existing exact-layout MMVQ row and reduction code | CPU reference and focused GPU parity pass; final-binary deployed-pack greedy check passed 900 tokens across 3 requests. Pair eligibility is restricted to 2–8 columns, exact multi-column mode, and a shared stream; other calls keep the prior launches. One matched development A/B at 450 W used the deployed IQ4_XS pack, profile `c31d790a…`, 7,461 resident slots, CPU share 0.60, PCIe share 0.55, context 262144, int8 KV, spec 4, chunk 32768, seed 1: 4096-token prefill 2777.34→2775.68 ms; decode conversion 152.396→153.537 ms, struct 232.277→234.923 ms, prose 152.182→152.530 ms; struct verify window 17.197→17.003 ms and verify 14.096→13.905 ms (58.15→58.81 tokens/s). This is one development pair with mixed small changes; it does not establish a general speedup. Full-model memcheck is incomplete. BF16 quality comparison is pending because a usable BF16 reference run was unavailable. |
-| Decode CPU/PCIe miss split (`ADAMANT_PCIE_BALANCE=1`) | The per-layer fit changes the fixed 1.85 factor to a linear pool-rate factor from 1.85 at 30 GB/s to 0.8 at 12 GB/s; the rounded PCIe share cap rises from 0.60 to 0.95 | Scheduling changes which expert misses run on CPU versus GPU. Expert arithmetic is unchanged, but accumulation order and output numerics may change. BF16 quality validation and Ada performance measurements are pending; no quality or speed claim is made. |
+| Decode expert miss path | Device-planned windows (solo decode) send every miss to the CPU pool; the probed PCIe share gates host-planned windows and layer-split stages, where below the all-bus threshold each window prices the bus against the pool's measured per-expert cost | Placement changes which experts the pool computes; CPU and GPU accumulation differ, so numerics can move with it. The all-bus threshold needs a ~36 GB/s link: a Gen3 x16 host (probe 10.3-11.7 GB/s) does no PCIe fetches in solo decode. |
 | GDN gating projection | Below sm_90 one block per tile adds the eight K slices in rank order into its own shared partials, then applies the gates to the tile's rows; sm_90+ keeps the GP_S-rank cluster with rank-ordered remote reads | Both forms add the fp32 slice partials in rank order and the per-slice MMA sequence is unchanged, so identity is intended. `dense_ops_parity` passes on sm_89 against the separate row-dot + gate path and a double-precision CPU reference. |
 | GDN decode recurrence | The batch window path runs the split forms — `dec_gdn_gates` then `dec_gdn_rec_seg_split` — on every target. Below sm_90 `dec_gdn_rec` runs `dec_gdn_rec_split` + `dec_gdn_rec_norm`, and `dec_gdn_rec_seg` runs the segments with the gates computed inside each block, then the norm; `a.o` (the raw output, laid out as y) is required there. sm_90+ keeps the fused cluster forms | The dispatches run the batch window's split kernels and norm, bitwise-pinned to the cluster forms; no new arithmetic. `dec_gdn_parity`, `gdn_head_split_parity` and `gdn_seg_split_parity` no longer skip below sm_90 and check every form on sm_89. The 32-row wide-dense window is sm_90's; below it the kernels take 16 rows and `dec_gdn_parity`'s 32-row section skips. |
 | Dense int8-row projections | Below sm_90 the wide int8-row kernels do not run, so `dense_tc`'s column tiles route every int8-row tile whose shape `dense_sk` takes to `dense_sk` | One float order at every window width: a row's bits no longer depend on the window, which the mma tiles' order does not promise on sm_89 (it differs from `dense_sk`'s there, so wide windows' columns diverged from narrow ones). `dense_tc_parity` passes bitwise on sm_89; shapes `dense_sk` does not take keep the mma tiles at every width. |
@@ -82,6 +82,37 @@ metadata, independently of the removed execution API. Its inherited cost model
 and chunk thresholds have not been calibrated for integer MMQ on Ada; neither
 split correctness nor its performance benefit has been established.
 
+## Quality against BF16 (sm_89)
+
+The first end-to-end quality measurement of the Ada port, on the merged build (`main` at
+`ed0a70750`): the deployed IQ3_S pack against a locally built BF16 reference, through
+`basalt-bench --quality`.
+
+- **Pack:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt` — native GGUF expert blocks, no `dense_i8`.
+- **Reference:** the BF16 `Qwen/Qwen4-35B-A3B` checkpoint (index sha256 `0e83dee4…e947`) in vLLM
+  `0.35.0rc1.dev443+g4fb7750de`, teacher-forced over the [quality suite](quality-suite.md)'s 417
+  conversations; the slimmed assistant-row file holds 203,374 rows (sha256 `978340ca…faf99`). The
+  file's metadata holds the generation and extraction settings (bf16, 96 GB CPU offload, triton MoE
+  backend, top-256 cut at 1e-6).
+- **Run:** `basalt-bench --model <pack> --quality <ref> --quality-max-context 34000`; the engine took
+  its defaults for everything else — expert cache 0 slots (no VRAM tier; experts stream from host
+  memory), fp16 KV, no resident experts, default prefill, `--prompt-cache 0`, teacher-forced with no
+  drafting. One RTX 4070 Super at an enforced 220 W limit, PCIe Gen3 x16 host (link probe 10.3-11.7
+  GB/s), Xeon E5-2680 v4 (AVX-2 expert kernels); 1490 s for the suite.
+- **Results** (assistant rows, conversation-bootstrap bars):
+
+| KLD mean | median | p99 | max | top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.121488 ± 0.005907 | 0.000804 | 1.919553 | 20.789546 | 91.67 ± 0.31% | 1.103119 ± 0.005278 |
+
+  Mean dp -3.62 ± 0.16%, RMS dp 15.14 ± 0.33%; PPL 1.2956 ± 0.0126 against the reference's
+  1.1745 ± 0.0063. 4,820,452 reference ids fell outside the engine's top-256 rows and were bounded
+  by the row minimum, per the method.
+- **Status:** a baseline, not a gate comparison — no previous build was scored against this
+  reference, so no paired "same or better" number exists yet; later changes pair against this run
+  ([paired mode](quality-suite.md)). The distribution is heavily right-tailed (median 0.0008, p99
+  1.92, max 20.8): most rows are near-identical, a few cascade.
+
 ## Required evidence
 
 The [contribution requirements](../../CONTRIBUTING.md) apply, in particular the
@@ -102,6 +133,8 @@ configuration, and enforced GPU power limit with results. Do not treat the
 short quality fixture as coverage of every prompt path.
 
 The gate is not complete. Kernel parity and memory, race, initialization and
-synchronization checks pass on sm_89; end-to-end quality results and performance
-claims have not been established. The development measurements taken so far, with
-their power limit and configuration, are in the [Strata comparison](../benchmarks/strata-comparison.md).
+synchronization checks pass on sm_89, and the end-to-end quality result against the BF16
+reference is established above — the first full-suite measurement, with no paired pre-merge
+baseline against this reference yet. MTP on/off checks and performance claims remain open.
+The development measurements taken so far, with their power limit and configuration, are
+in the [Strata comparison](../benchmarks/strata-comparison.md).
