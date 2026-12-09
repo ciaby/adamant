@@ -36,7 +36,7 @@ Hy4-flash 在哪里舍入、它的输出如何比较。导引：[Hy4-flash](../m
 
 | 阶段 | 格式 | 算术 |
 | --- | --- | --- |
-| 路由专家 | NVFP4 | GPU 上 q8_1 激活，CPU 上 Q8_0；提示词 chunk MMQ（int8 mma），每个矩阵的 FP32 缩放因子随后施加 |
+| 路由专家 | NVFP4 | GPU 上 q8_1 激活，CPU 上 Q8_0；256 行以上的提示词 chunk 且所有层专家都在 GPU 上时，在 FP4 块缩放 tensor core 上运行两项 FP4 激活（fp16 SwiGLU 与 down 中间值，截断的 SwiGLU 极限 10，fp32 累加）；更短的 chunk 与部分专家在 GPU 上的层回退到 MMQ（int8 mma） |
 | Q8_0 投影 | Q8_0 | q8_1 激活（decode）；MMQ（prompt） |
 | 输出头 | Q8_0 | q8_1 激活，fp32 logits |
 | Engram 行 | E4M3 | 解码到 fp32；逐头 norm 与之后的一切在 fp32 中，每个 norm 用 FP32 的机器 epsilon（[下面](#engram-门控的-epsilon)） |
@@ -79,9 +79,24 @@ decode 行的算术不取决于多少行共享它的窗口。
 
 ## 提示词路径
 
-提示词 chunk 把稠密与专家乘积作为 MMQ 运行（q8_1 行、int8 mma、fp32 累加），注意力在 fp16
-tensor core 上，所以它们的行与解码行舍入不同。chunk 尺寸也移动舍入：4,500 行的提示词按一个
-chunk 读取对按 1,024 行的 chunk 读取，末行 KL 0.0032。
+提示词 chunk 经 MMQ 运行稠密投影（q8_1 行、int8 mma、fp32 累加），注意力在 fp16 tensor core
+上；256 行及以上的 NVFP4 路由专家（当所有层专家都驻留在 VRAM 或提示词环中时）在 FP4 块缩放
+tensor core 上以两个 FP4 激活项运行（`fp4::run(..., two=true)`，fp16 SwiGLU 与 down 中间值，
+截断的 SwiGLU 极限 10），而更短的 chunk 与部分专家在 GPU 上的层留在 MMQ 上。在 100-chunk
+wikitext KLD 门槛上对照 MMQ 配对（25,500 行，T 1，`hy4flash-bf16-base.kld`，GB10 100% VRAM
+驻留）：KLD 均值 0.21089 对 0.20460（dKLD +0.00629，95% chunk-bootstrap CI [-0.00030,
++0.01293]），top-1 86.17% 对 86.22%（-0.05 pp，CI [-0.40, +0.28]），PPL 17.5391 对 17.6184
+（dNLL -0.00451，CI [-0.01469, +0.00606]）；三个 95% 区间都包含 0。chunk 尺寸也移动舍入：
+4,500 行的提示词按一个 chunk 读取对按 1,024 行的 chunk 读取，末行 KL 0.0032。
+
+- **FP8 提示词注意力：** `--kv fp8` 下，一个 chunk 的 QK 与 PV 乘积在每个 32 维对上以 fp16
+  累加，再刷入 fp32；softmax 统计量与输出保持 fp32。对照 FP32-epsilon 基准上以 fp32 累加的
+  kernel（100 个 chunk，25,500 行，`--kv fp8`，`--expert-cache 4800`，T 1）：平均 KLD 0.2072
+  对 0.2041（配对 +0.0030，95% 区间 -0.0034 到 +0.0097），top-1 86.19% 对 86.45%（-0.26 点，
+  -0.58 到 +0.07），PPL 17.562 对 17.534。两个差异都在它们的配对区间之内。
+- **Indexer 分数：** tensor-core 分数把每个 query 拆成一个以 fp32 累加的 fp16 高位部分与它的
+  舍入残差（以 fp16 累加）；parity 测试把它们放在 fp32 分数的 3e-7 相对之内。给定分数上的
+  top-K 选择是精确的，平局也包括在内。
 
 ## 起草
 

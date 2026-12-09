@@ -15,7 +15,7 @@
 | Chat、工具、思考 | 支持；`<tool_call>` 工具 | 支持；`<tool_call>` 工具，Qwen 自己的编码器 |
 | 推理力度 | `none`、`low`、`medium`、`high`、`max`（`high` = `max`）；数字会被拒绝 | `none`（关闭）、`low`、`medium` 与 `high`（`high`）、`max`（`xhigh`）；数字会被拒绝 |
 | 图像 | `--vision dynamic`、GPU 编号或 `cpu` | `--vision dynamic` |
-| `--kv` | fp16（默认）、int8、q4_0、k8v4 | fp16（默认）、int8（推荐） |
+| `--kv` | fp16（默认）、int8、q4_0、k8v4 | fp16（默认）、int8（推荐）、nvfp4；q4_0、k8v4 与 k8v5 会被接受但未测量 |
 | 卡 | 主卡加最多三张专家层卡 | 主卡加最多三张专家层卡 |
 | 层拆分 | 支持，需要匹配的卡，启动时定价 | 支持，需要匹配的卡，启动时定价 |
 | 并行槽位 | 支持；每个槽位都会 drafting | 支持；每个槽位都会 drafting；至多 64 个（`--max-running`，默认 1） |

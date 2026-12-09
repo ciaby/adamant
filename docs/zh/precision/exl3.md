@@ -2,8 +2,8 @@
 
 [English](../../precision/exl3.md)
 
-用 `convert.py --exl3` 构建的 Flash-Next pack 以 EXL3 形式运行路由专家。导引：[Flash-Next](../models/qwen38-flash-next.md)。
-转换：[Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)。
+用 `convert.py --exl3` 构建的 pack 以 EXL3 形式运行路由专家。导引：[Flash-Next](../models/qwen38-flash-next.md)、[Qwen4-35B-A3B](../models/qwen4-35b-a3b.md)。
+转换：[Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)、[Qwen4-35B-A3B EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack)。下面的测量是 Flash-Next 的。
 方法：[wikitext KLD](quality.md)；[质量套件](quality-suite.md)尚无 Flash-Next 参考。
 
 测试环境：RTX 5080 16 GB（PCIe 4.0 x16）396 W，Ryzen 9 5900X，62 GB 系统 RAM，一张卡，默认标志。每个数字都注明其 pack。
@@ -49,8 +49,7 @@ Basalt 拒绝 Arm64 构建上的 EXL3 专家，也拒绝第二块 GPU 处于 pee
 K 比特（K = 1 到 8，`2 + 20K` 字节），类型 `180 + K`，以及每个哈希头一个 160 个 fp16 偏置的
 向量，共 16 个头（`per_layer_token_embd.head_bias`）。转换器在对照基础 pack 检查文件的字节范围、
 行数与哈希常数之后逐字节复制这些行；表的末尾可能是超出最后一个 head 词表的填充行，它们取
-最后一个 head 的偏置，且没有哈希到达它们。`meta.exl3.n_gram_table` 记录 pack 有哪张表，
-转换时会打印它。
+最后一个 head 的偏置，且没有哈希到达它们。`meta.exl3.n_gram_table` 记录 pack 有哪张表，转换时会打印它。行宽度不同的表被拒绝；`--ngram-from-base` 改取基础 pack 的。
 
 CPU 把一个行解码为 fp32：该步状态处的 mul1 码本值，乘缩放因子，加该头的偏置。
 行的读取与其他任何表类型一样。

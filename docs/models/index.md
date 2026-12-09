@@ -13,7 +13,7 @@ switch. Several entries can share one address ([router](../configuration/models.
 | Chat, tools, thinking | yes; `<tool_call>` tools | yes; `<tool_call>` tools, Qwen's own encoder |
 | Reasoning effort | `none`, `low`, `medium`, `high`, `max` (`high` = `max`); a number is refused | `none` (off), `low`, `medium` and `high` (`high`), `max` (`xhigh`); a number is refused |
 | Images | `--vision dynamic`, a GPU number or `cpu` | `--vision dynamic` |
-| `--kv` | fp16 (default), int8, q4_0, k8v4 | fp16 (default), int8 (recommended) |
+| `--kv` | fp16 (default), int8, q4_0, k8v4 | fp16 (default), int8 (recommended), nvfp4; q4_0, k8v4 and k8v5 are accepted and not measured |
 | Cards | main card plus up to three expert-tier cards | main card plus up to three expert-tier cards |
 | Layer split | yes, matched cards, priced at start | yes, matched cards, priced at start |
 | Parallel slots | yes; each slot drafts | yes; each slot drafts; up to 64 (`--max-running`, default 1) |

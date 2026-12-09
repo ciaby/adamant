@@ -45,6 +45,8 @@ constexpr int kK64 = 2;                   // 64-value MMA steps per stage (stage
 constexpr int kScaleSlots = (kStages + 2) / 2;   // an activation scale tile (256 values) serves two stages
 constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
 
+int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
@@ -52,6 +54,15 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+#if BASALT_CUDA_CC < 120
+[[noreturn]] void refuse() {
+    // the NVFP4 dense product is Blackwell's: nothing below it launches these kernels
+    basalt::log::error("basalt", "fp4 dense: the NVFP4 dense product needs compute capability 12.0");
+    std::exit(1);
+}
+#endif
+
+#if BASALT_CUDA_CC >= 120
 // ------------------------------------------------------------------------------------------------- device
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
@@ -622,8 +633,6 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
     return d;
 }
 
-int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
-
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -671,6 +680,7 @@ void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens
         std::exit(1);
     }
 }
+#endif   // BASALT_CUDA_CC >= 120
 
 }  // namespace
 
@@ -679,6 +689,9 @@ size_t act_bytes(int64_t rows, int64_t cols) {
 }
 
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     if (rows <= 0) return;
     if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
         basalt::log::error("basalt", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
@@ -689,10 +702,14 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
     quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
     ck(cudaGetLastError(), "quantize");
+#endif
 }
 
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,
                    void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     if (rows <= 0) return;
     if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
         basalt::log::error("basalt", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
@@ -704,10 +721,14 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     quantize_kernel<false, true, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                           static_cast<float*>(nullptr), rowmax);
     ck(cudaGetLastError(), "quantize_amax");
+#endif
 }
 
 void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, float* xn,
                        void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     if (rows <= 0) return;
     if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
         basalt::log::error("basalt", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
@@ -718,10 +739,14 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
     quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
     ck(cudaGetLastError(), "rms_norm_quantize");
+#endif
 }
 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens,
              float* dst, int64_t ld, bool add, void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     check(w, w, rows, K, tokens, act, dst, ld, "product");
     Params p{};
     p.gs = gs;
@@ -730,10 +755,14 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ld = ld;
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+#endif
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     check(w, w, rows, K, tokens, act, dst, ld, "product_bf16", true, gs);
     Params p{};
     p.gs = gs;
@@ -741,10 +770,14 @@ void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, 
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+#endif
 }
 
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                       int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     check(w, w, rows, K, tokens, act, dst, ld, "product_add_bf16", true, gs);
     Params p{};
     p.gs = gs;
@@ -752,10 +785,14 @@ void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, true, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+#endif
 }
 
 void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs,
                        uint16_t* xn, void* stream) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     if (rows <= 0) return;
     if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15) ||
         (xn && (reinterpret_cast<uintptr_t>(xn) & 15))) {
@@ -769,10 +806,14 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
         reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, cols, rows, w, eps,
         reinterpret_cast<__nv_bfloat16*>(xn));
     ck(cudaGetLastError(), "rms_norm_quantize");
+#endif
 }
 
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
+#if BASALT_CUDA_CC < 120
+    refuse();
+#else
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs);
     Params p{};
     p.amax = amax;
@@ -784,6 +825,7 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+#endif
 }
 
 }  // namespace basalt::prefill::fp4_dense

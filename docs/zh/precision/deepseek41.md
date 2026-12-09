@@ -21,12 +21,13 @@ DeepSeek 在哪里舍入、它的输出如何比较。导引：[DeepSeek](../mod
 |---|---|---|
 | 路由专家（UD-IQ1_M） | IQ1_S、IQ2_XXS 或 IQ2_XS gate/up；IQ1_S、IQ2_XXS、IQ2_S 或 IQ2_XS down | q8_1 激活（GPU）、Q8_K（CPU）；fp32 缩放因子 |
 | 路由专家（UD-Q2_K_XL） | IQ2_XXS、IQ2_XS、IQ2_S 或 IQ3_XXS gate/up；IQ2_XXS、IQ3_XXS、IQ3_S 或 MXFP4 down | q8_1 激活（GPU）、Q8_K（CPU；MXFP4：Q8_0）；fp32 缩放因子 |
+| 路由专家（STQ PAIR1，布局 v8） | 16x16 Hadamard-128 旋转的 PAIR1 trellis tile（类型 192..212，1.50 到 4.00 bpw） | fp32 激活，fp16x2 码本解码与 fp32 累加（GPU）；带符号 15 位（`q15`）Hadamard-128 旋转激活、纯整数成对解码（在 scalar、AVX2、AVX2-VNNI 与 AVX-512 上逐位一致）、fp16 反量化与 fp16 GEMM（prompt）；截断的 SwiGLU 在 fp32 中 |
 | 注意力与共享专家投影 | Q6_K、Q5_K 或 Q8_0 | q8_1（decode）；fp16 块缩放 int8 mma（prompt） |
 | Engram 表 | IQ4_NL、Q5_K、Q6_K、MXFP4 或 MXFP8，每行 256 个值 | 在主机上反量化到 fp32 |
 | 压缩器与 indexer 投影 | BF16 | fp32 激活与累加 |
 | norm、router、超连接 | F32 | fp32 |
-| 窗口行（最新的 128 个潜变量） | E4M3，每 32 值一个 2 的幂缩放因子（`--kv fp16`：fp16） | 精确解码；fp32 分数、softmax 与累加 |
-| 压缩行 | E2M1，每 16 值一个 E4M3 缩放因子（`--kv fp16`：fp16） | 精确解码；fp32 分数、softmax 与累加 |
+| 窗口行（最新的 128 个潜变量） | E4M3，每 32 值一个 2 的幂缩放因子（`--kv fp16`：fp16） | 解码到 fp16；fp16 tensor-core MMA 按每 32 维 / 16 键 tile 刷入 fp32，fp32 softmax 与合并（相对 fp32 约 3e-4 相对 RMS） |
+| 压缩行 | E2M1，每 16 值一个 E4M3 缩放因子（`--kv fp16`：fp16） | 解码到 fp16；fp16 tensor-core MMA 按每 32 维 / 16 键 tile 刷入 fp32，fp32 softmax 与合并（相对 fp32 约 3e-4 相对 RMS） |
 | indexer 键与 query | E2M1，每 32 值一个 2 的幂缩放因子（`--kv fp16`：fp16 键、fp32 query） | fp32 分数 |
 | 输出头 | Q6_K | fp32 logits |
 
@@ -49,6 +50,8 @@ logits 与把这些舍入值保留在 fp16 缓存中的构建逐位相等（贪�
 - **可重复。** 放置只在 token 边界移动并跟随路由。固定内存预算下的固定提示词精确重复。
   不同的 RAM 层大小可能改变文本。
 - **截断的 SwiGLU**（路由与共享）：gate 设上限，up 截断到 ±limit，`silu(gate) * up` 在 fp32 中。
+- **STQ `v8` GPU 模式：** 单 GPU 与多 GPU `--gpu-mode split` 支持；`--gpu-mode peer` 被拒绝，因为 peer kernel
+  取 `q8_1` 激活与逐层统一的步长。
 
 ## 提示词路径
 
@@ -61,7 +64,7 @@ logits 与把这些舍入值保留在 fp16 缓存中的构建逐位相等（贪�
 | 注意力投影 | 每层约 2e-3 相对 RMS |
 | 压缩行 | 与 decode 相同的打包行（随机输入上逐位）；选中的 id 相同 |
 | 稀疏注意力 | 解码行上的 fp16 tensor core（fp16 中精确），相对 fp32 为 2.1e-4 相对 RMS；逐位不依赖 token 数 |
-| router logits | 相对 llama.cpp 批处理路径为 3.5e-4 相对 RMS |
+| router logits | chunk >= 256 token 时用 `f32_rows_dot` 分块 FP32 kernel（对 double 参考 1.6e-5 最大绝对误差；10-chunk KLD 0.25891 对 0.26042，PPL 1.8583 对 1.8688）；相对 llama.cpp 批处理路径为 3.5e-4 相对 RMS |
 
 有第二张卡时，每层的专家在两张卡之间切分，都走 MMQ。同一次 launch 中一个专家在任一张卡上给出
 同样的位，但 MMQ 的 stream-k 切分取决于多少专家共享一次 launch，所以在 launch 之间移动专家会移动
@@ -126,13 +129,26 @@ UD-Q2_K_XL 在一张卡上：
 | UD-IQ2_XXS（发布，fp16 缓存） | 3.1074 | 0.2408 | 0.0408 | 2.53 | 85.15% |
 | GSQ-RCO IQ2_XXS（测试，未发布） | 3.6353 | 0.4311 | 0.0894 | 4.39 | 79.97% |
 | UD-Q2_K_XL（已转换，未发布） | 2.7356 | 0.1501 | 0.0201 | 1.76 | 88.42% |
+| [STQ-1.75bpw-Q8Trunk](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt)（1.750 bpw，活跃 121.0 GiB） | 2.8691 | 0.2153 | 0.0304 | 2.59 | 86.23% |
+| [STQ-FullLoopCoda](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt)（平均 2.139 bpw，活跃 145.6 GiB） | 2.7332 | 0.1518 | 0.0202 | 1.79 | 88.56% |
 
 UD-Q2_K_XL 一行是一张 300 W 的 RTX PRO 6000 Blackwell Max-Q 配 121 GiB RAM（归属主卡 153、RAM 159、文件 72）。
+STQ 两行是两张 300 W 的 RTX 5070 Ti 16 GB 卡配 183 GiB RAM（`--gpu-mode split --kv fp8`，0% 溢出）。
 
 缓存舍入没有可测量的代价：同一运行加 `--kv fp16` 得 PPL 3.0387、KLD 0.2777、top-1 83.97%。
 
 把 Engram 投影作为一个 MMQ GEMM、indexer 分数在 tensor core 上，改变的是提示词的舍入而不是它的
 质量（有无这两项的相同行：PPL 3.0520 与 3.0492，KLD 0.2800 与 0.2791，top-1 83.81% 与 83.87%）。
+
+FP16 tensor core 上的 decode 稀疏 MQA（`--kv fp8` 与 `--kv fp16`）同样在标量 FP32 kernel 之上保持
+质量（`ppl_t=4`、固定放置下 40 个 chunk / 10,200 行：PPL 3.1531 对 3.1546，KLD 0.25867 对
+0.25980，top-1 84.42% 对 84.47%）。
+
+把 STQ CPU 激活直接量化到 `q15`（在 scalar、AVX2、AVX2-VNNI 与 AVX-512 上逐位一致）并在 prefill 中
+批处理驻留的小型 STQ 专家，同样保持在之前 Q8_0 CPU 路径的噪声之内（STQ-1.75bpw-Q8Trunk 上 100 个
+chunk / 25,500 行，一张 300 W 的 RTX 5070 Ti，`--expert-cache 520 --reproducible`，27% CPU 挑选：
+PPL 2.8699 对 2.8682，KLD 0.21620 对 0.21561，按 chunk 配对 +0.00060，95% CI -0.00054 到
++0.00174；top-1 86.21% 对 86.22%，-0.01 点，95% CI -0.17 到 +0.15）。
 
 提示词跳过不能用这种方式打分（512-token chunk）。在 64K 提示词上，其后的 200 个 token 与
 `--no-prompt-skip` 十分接近（两次运行之间 KL 均值 6.2e-4）。

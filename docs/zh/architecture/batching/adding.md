@@ -15,5 +15,5 @@
    用于那些区间的 graph。批处理路径尚未覆盖其状态的 session 从 `batch_ready` 返回 false，批的窗口逐个运行。`batch_end`
    （可选）在每次退出时于 `batch_stage` 之后运行一次，带每次抽取后 stream 同步的状态（更早的退出没有）；false 扣住窗口的结果。
 4. 运行检查：`basalt --model FILE --max-running 4 --tokens-file PROMPT --diag-batch-check`（每个组合的每一行与它从全新开始
-   的单独运行逐位），然后 `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8`（每个槽位的 token，单独与一起，
+   的单独运行逐位，并有重复同场轮的对照轮），然后 `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8`（每个槽位的 token，单独与一起，
    等于单槽位引擎的）。

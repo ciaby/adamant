@@ -11,7 +11,8 @@ Adamant 的 Ada 实现尚处于开发早期。Linux sm_89 Release 构建已在 C
 `include/basalt/cuda_target.hpp` 在 8.9 之外接受 compute capability 8.6；`CMAKE_CUDA_ARCHITECTURES`
 接受 `86`、`89` 或 `86;89`（默认 `89`），其他值为配置错误。`gpu "auto"` 选择每一块可见的 Ada 或
 Ampere 卡；显式指定的其他能力的卡会终止启动。任何 kernel 都不使用 FP8 或 FP4 tensor 指令
-（NVFP4 走整数 MMQ），因此按设计没有任何 weight pack 或 KV 格式在 8.6 上被排除。
+（NVFP4 走整数 MMQ），因此按设计没有任何 weight pack 或 KV 格式在 8.6 上被排除 —— MXFP8
+专家 pack 除外：compute capability 低于 12.0 的每个构建都会在加载时拒绝它（见下表）。
 
 Ampere 尚未经过验证。sm_86 与混合 `86;89` 构建可以编译（整棵树，警告视为错误）；
 Ampere 硬件上仍未完成的有：
@@ -45,6 +46,10 @@ Ampere 硬件上仍未完成的有：
 | 稠密 int8 行投影 | sm_90 以下不运行宽的 int8 行 kernel，因此 `dense_tc` 的列 tile 把 `dense_sk` 能接受的形状的每个 int8 行 tile 都路由到 `dense_sk` | 每个窗口宽度只有一种浮点顺序：一行的位不再依赖窗口——sm_89 上 mma tile 的顺序并不保证这一点（它与 `dense_sk` 的顺序不同，宽窗口的列因此与窄窗口分叉）。`dense_tc_parity` 在 sm_89 上逐位通过；`dense_sk` 不接受的形状在所有宽度下保留 mma tile。 |
 | 中链融合窗口 | `mid_chain_init` 拒绝 compute capability 低于 9.0 的设备；那里 `mid_chain_supported` 为假，引擎运行未融合 kernel | 该 kernel 的 tensor map 与 TMA 流水线属于 sm_90；在此拒绝存在之前，Ada 上状态的 tensor-map 构建失败。没有引入 Adamant 未融合路径之外的算术。`mid_chain_parity` 与 hold 测试在 sm_90 以下跳过。 |
 | NVFP4 与 MXFP8 分组 decode 专家 | 流式 kernel 是 sm_90+ 的 tensor-core 代码；在其之下 `native_expert_grouped` 对这些格式保留逐 tile 的整数 kernel | 逐 tile kernel 就是这些格式现有的整数路径，与上文 NVFP4 prompt 行同一设计。`native_grouped_parity` 在 sm_89 上报告零失败。 |
+| MXFP8 专家 pack | 在加载时拒绝：compute capability 低于 12.0 时，gate/up 或 down 行为 MXFP8 的 pack 会以加载错误终止启动 | 上游的 MXFP8 prompt 产物是 FP8 block-scaled tensor-core 代码（Blackwell 的），没有可移植回退，因此该 pack 在 Ada 上永远不会加载。MXFP8 decode tile kernel 是可移植的，但没有 pack 能到达它们。 |
+| NVFP4 稠密 prompt 产物 | `prefill/fp4_dense` 的入口在 compute capability 低于 12.0 时拒绝 | NVFP4 稠密产物没有可移植形式。引擎在 12.0 以下不会分派这些 kernel，因此该拒绝从引擎不可达。 |
+| Q8_0 原生稠密 prompt 产物 | 12.0 以下 Q8_0 稠密权重反量化为 FP16 并经 cuBLAS 相乘 —— 即合并前 Adamant 运行的路径 | int8 tensor-core 产物及其 TMA 流水线属于 Blackwell；反量化路径就是合并前的数值，因此上述基线不受影响。`prefill/q8` 的分段产物若被到达会拒绝。 |
+| NVFP4 KV 的 prompt attention | 12.0 以下不分派 v3 warp kernel，prompt attention 落到 decode attention 路径，后者原生读取 NVFP4 KV | warp kernel 用 `cvt.rn.f16x2.e2m1x2` 解码 E2M1 代码字节，那是 Blackwell 的指令；decode 路径的可移植整数解码读取同一份打包 KV，因此 NVFP4 KV pack 在 Ada 上仍能经另一 kernel 服务 prompt。 |
 
 ### 0.3.1 路径
 

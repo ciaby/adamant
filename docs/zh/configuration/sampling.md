@@ -131,8 +131,10 @@ curl -s localhost:8080/v1/answer_now -H 'Content-Type: application/json' -d '{"r
 
 ## 思考循环
 
-- **循环：** 当同一个 token 在思考中连续重复 256 次时，服务器收束思考并让模型作答（`thinking-loop-tokens`）。
-  只监视思考部分。`finish_reason` 保持如实。
+- **单 token 循环：** 当同一个 token 在思考中连续重复 256 次时，服务器收束思考并让模型作答
+  （`thinking-loop-tokens`，`0` 关闭）。只监视思考部分。`finish_reason` 保持如实。
+- **重复的代码块草稿：** `thinking-max-codeblocks`（默认 `0`，关闭；例如 `6` 到 `8`）在思考完成这么多个
+  围栏代码块（` ``` `）时收束思考，止住失控的草稿重写循环。解析器一旦离开思考状态，计数器就重置。
 
 ## 模型文件中的默认值
 

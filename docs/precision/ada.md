@@ -13,7 +13,9 @@ measurements in [qwen38-flash-next.md](qwen38-flash-next.md) and the pages besid
 `CMAKE_CUDA_ARCHITECTURES` takes `86`, `89` or `86;89` (default `89`), anything else is a
 configure error. `gpu "auto"` selects every visible Ada or Ampere card; an explicit card of
 another capability stops the start. No kernel uses FP8 or FP4 tensor instructions (NVFP4 runs
-as integer MMQ), so no weight pack or KV format is excluded on 8.6 by design.
+as integer MMQ), so no weight pack or KV format is excluded on 8.6 by design — except MXFP8
+expert packs, which every build below compute capability 12.0 refuses at load (see the table
+below).
 
 Ampere is not yet validated. The sm_86 and mixed `86;89` builds compile (the whole tree,
 warnings as errors); still open on Ampere hardware:
@@ -47,6 +49,10 @@ warnings as errors); still open on Ampere hardware:
 | Dense int8-row projections | Below sm_90 the wide int8-row kernels do not run, so `dense_tc`'s column tiles route every int8-row tile whose shape `dense_sk` takes to `dense_sk` | One float order at every window width: a row's bits no longer depend on the window, which the mma tiles' order does not promise on sm_89 (it differs from `dense_sk`'s there, so wide windows' columns diverged from narrow ones). `dense_tc_parity` passes bitwise on sm_89; shapes `dense_sk` does not take keep the mma tiles at every width. |
 | Mid-chain fused window | `mid_chain_init` refuses devices below compute capability 9.0; `mid_chain_supported` is false there and the engine runs the unfused kernels | The kernel's tensor maps and TMA pipeline are sm_90's; the state's tensor-map build failed on Ada before the refusal existed. No arithmetic the fork's unfused path does not already run. `mid_chain_parity` and the hold tests skip below sm_90. |
 | NVFP4 and MXFP8 grouped decode experts | The streaming kernels are sm_90+ tensor-core code; below that `native_expert_grouped` keeps the per-tile integer kernels for these formats | The per-tile kernels are the existing integer path for these formats, the same design as the NVFP4 prompt row above. `native_grouped_parity` reports zero failures on sm_89. |
+| MXFP8 expert packs | Refused at load: below compute capability 12.0 a pack whose gate/up or down rows are MXFP8 aborts the start with a load error | Upstream's MXFP8 prompt product is FP8 block-scaled tensor-core code (Blackwell's) with no portable fallback, so the pack never loads on Ada. The decode MXFP8 tile kernels are portable, but no pack reaches them. |
+| NVFP4 dense prompt product | `prefill/fp4_dense`'s entries refuse below compute capability 12.0 | The NVFP4 dense product has no portable form. Nothing in the engine dispatches these kernels below 12.0, so the refusal is unreachable from the engine. |
+| Q8_0 native dense prompt product | Below 12.0 the Q8_0 dense weights dequantize to FP16 and multiply through cuBLAS — the path Adamant ran before the merge | The int8 tensor-core product and its TMA pipeline are Blackwell's; the dequant path is the pre-merge numerics, so the baseline above is unaffected. `prefill/q8`'s segmented product refuses if ever reached. |
+| NVFP4 KV prompt attention | Below 12.0 the v3 warp kernel is not dispatched and the prompt attention falls to the decode attention path, which reads NVFP4 KV natively | The warp kernel decodes the E2M1 code bytes with `cvt.rn.f16x2.e2m1x2`, Blackwell's; the decode path's portable integer decode reads the same packed KV, so NVFP4 KV packs still serve prompts on Ada through a different kernel. |
 
 ### 0.3.1 paths
 

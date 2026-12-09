@@ -23,6 +23,25 @@ FP8 投影作为 Q8_0，MXFP4 Engram 表（UD 套的 Engram 可以是 IQ4_NL、Q
 [做法](../model-file/deepseek.md#deepseek-nvfp4-pack)）。它面向 RAM 装得下它大部分专家的机器（约 320 GB 或更多）；更少时，
 大部分专家从 SSD 读取，decode 很慢（专家 172.8 GiB 在 SSD 上、RAM 121 GiB、400 W + 180 W 时 2.8 tok/s）。
 
+### 社区 STQ pack
+
+STQ-Trellis（`PAIR1`、`experts.layout` v8）pack 把每个路由专家单独量化在 1.50 到 4.00 bpw 之间，同时保留 Q8_0 主干、
+Q6_K 输出头、Q5_K Engram 表（从磁盘读取）、Q8_0 DSpark drafter 与视觉 projector。发布在
+[Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt)
+（[精度](../precision/deepseek41.md#各阶段的舍入)）：
+
+| pack | 路由专家平均 bpw | 磁盘 | 加载（RAM + VRAM） | 系统 RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt` | 1.75 | 254.1 GiB | 121.0 GiB | 128 到 192 GB |
+| `DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt` | 2.14 | 278.7 GiB | 145.6 GiB | 192 GB |
+
+在一张 GPU 或两张 GPU 的 `split` 模式上运行（`--gpu-mode peer` 目前在加载前被拒绝；peer 支持随后跟进）：
+
+```sh
+bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt
+bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode split
+```
+
 ## 内存
 
 - **启动：** 专家按路由顺序分发，每次启动加载一次，一张卡与两张卡的方式相同。peer 卡（[卡](#卡)）持有别处
@@ -66,7 +85,7 @@ FP8 投影作为 Q8_0，MXFP4 Engram 表（UD 套的 Engram 可以是 IQ4_NL、Q
 
 - **Peer：** 主卡之后的每张卡持有一段连续层的第二卡专家，各段按每张卡的空闲内存（或由 `gpu-share`）定大小，
   使每层保持相同数量的 peer 槽位。将一无所持有的 peer 会被拒绝。peer 在每个 decode 窗口计算它的专家，并分担
-  每个提示词 chunk 的份额。sm_89 的 peer 在 `-DPEER_ADA=ON` 构建中可用（[较旧的 peer 卡](../configuration/gpus.md)）。
+  每个提示词 chunk 的份额。sm_89 的 peer 在 `-DPEER_ADA=ON` 构建中可用（[较旧的 peer 卡](../configuration/gpus.md#较旧的-peer-卡)）。
   最适合强烈不对称的组合（如大主卡配较小/较慢的 peer）或三到五张卡。
 - **Split：** 两卡层拆分：第一张卡运行嵌入、视觉与层 `0..cut-1`，第二张运行层 `cut..39` 以及输出头与采样；
   每张卡在一个共享 CPU 专家池上运行自己的专家层，DSpark drafter 动态放在内存更均衡的那张卡上（目标特征跨切点
@@ -105,7 +124,7 @@ pack 带 DSpark drafter 时开启。一次 block 过程至多起草 5 个 token�
 校准）与本机为每种窗口大小测出的轮次时间得出（`include/basalt/spec/draft_policy.hpp`）。block 至多比上一个窗口
 多用一个 token 起草，且至少 2 个。`--spec N` 给窗口封顶（默认 6：最后接受的 token 加整个 block；至多 8）。
 `--spec 0` 关闭它。每个 drafter 阶段保留它路由最多的 32 个专家（`--draft-experts`，默认 32；64、96、128 或 0
-为全部），按 `data/profiles/deepseek41-40x384-dspark.prof` 排名。启动行：
+为全部），按 `data/profiles/deepseek41-dspark-3x128.prof` 排名，自带更少路由专家的 pack 用同一个文件。启动行：
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
@@ -138,7 +157,7 @@ basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 在它自己会话上的窗口行，引擎只在测得每毫秒更多 token 的轮次保留草稿（`measured_rounds`）：宽窗口的代价是它未命中
 专家的字节，所以槽位多起来后草稿很少划得来。槽位共享一个 drafter。
 
-至多 64 个槽位无需任何设置同时运行，一张卡或两张卡都一样（`--max-running` 封顶）。空闲槽位不花什么：它的环、
+一次运行一个请求，除非 `--max-running N` 要求至多 64 个槽位，一张卡或两张卡都一样。空闲槽位不花什么：它的环、
 压缩器状态、logits 与 drafter 行是卡的 KV pool 中的一段，随它的第一个位置映射，压缩缓存随会话增长从同一个池出来；
 专家层按一个完整上下文的会话定大小，与单槽位时一样。槽位的提示词以规范网格的 4,096 token chunk 读取，其他槽位的
 窗口在它们之间（[连续批处理](../architecture/continuous.md#ram-中的专家)）。专家在 RAM 里时，批的行触及的专家与单槽位窗口不同，
@@ -147,7 +166,7 @@ basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 ## 有损标志
 
 默认关闭。`--route-prior` 与 `--route-tail-skip` 改变输出，各自在启动警告中点名。它们在每个 MoE 模型上做什么：
-[质量](../precision/quality.md)；在这里代价与收益：[精度](../precision/deepseek41.md#有损路由标志)。没有它们时，输出仍取决于
+[质量](../precision/quality.md#有损路由标志)；在这里代价与收益：[精度](../precision/deepseek41.md#有损路由标志)。没有它们时，输出仍取决于
 哪些专家驻留，所以不同的 RAM 层大小可能改变文本（[精度](../precision/deepseek41.md#专家与放置)）。
 
 ## 限制

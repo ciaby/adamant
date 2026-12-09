@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -8,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -15,6 +17,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <memory>
@@ -37,13 +40,22 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
+    constexpr int64_t kHcFp8MaxT = 512;   // hc_fp8_mix_read's widest window
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
     const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
     const void* w_fh = mtp.tensor_q8("fc_hidden.weight");
     const float* w_hn = mtp.tensor_f32("attn_hyper_connection.hc_norm.weight");
-    const uint16_t* w_dn = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_down.weight");
-    const uint16_t* w_up = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_up.weight");
+    // the hc matrices: the pack's FP8 rows (hc_fp8, read by the drafter's own FP8 read), else BF16
+    const uint16_t* w_dn = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_down.weight");
+    const uint16_t* w_up = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_up.weight");
+#if BASALT_CUDA_CC >= 120
+    const bool f8 = basalt::kernels::hc_fp8_mix_has(w_dn);
+    if (f8 != basalt::kernels::hc_fp8_mix_has(w_up)) return false;   // one FP8 and one BF16 matrix: no read takes both
+#else
+    const bool f8 = false;   // the FP8 hc rows are refused at load below 12.0 (hc8.cpp), so the BF16 read takes every pack
+#endif
+    const uint16_t* w_inj = f8 ? mtp.tensor_bf16("attn_hyper_connection.block_inject_weight.weight") : nullptr;
     const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
     const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
@@ -147,10 +159,38 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
         basalt::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
-        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
-        m.gemm.bf16_w(xn16, w_dn, lo, nb, LR, HCN);
-        gr_silu(lo, lo16, nb, m.cs);
-        up_mix(m.gemm, w_up, lo16, gated, Rm, grs, w_hn, mixed, nullptr, mixed_h, nb, m.cs);
+        if (f8) {
+#if BASALT_CUDA_CC >= 120
+            // the drafter's own read, as many tokens a call as it takes (a token's bits do not depend on its window);
+            // the injection dots land in grs, unused
+            for (int64_t t0 = 0; t0 < nb; t0 += kHcFp8MaxT) {
+                basalt::kernels::HcFusedArgs h;
+                h.T = (int) std::min<int64_t>(kHcFp8MaxT, nb - t0);
+                h.n_embd = (int) Nn;
+                h.R = Rm + (size_t) t0 * HCN;
+                h.R_out = Rm + (size_t) t0 * HCN;
+                h.w_norm = w_hn; h.w_down = w_dn; h.w_up = w_up; h.w_inject = w_inj;
+                h.eps = EPS;
+                h.inject_out = grs + (size_t) t0 * HC;
+                h.mixed = mixed + (size_t) t0 * Nn;
+                if (!basalt::kernels::hc_fp8_mix_read(h, m.cs)) {
+                    cudaStreamSynchronize(m.cs);
+                    err = "prefill: the draft layer's FP8 hc read refused its matrices";
+                    return false;
+                }
+            }
+            if (!q8) to_f16(mixed, mixed_h, nb * Nn, m.cs);
+#else
+            // unreachable: the FP8 hc rows are refused at load below 12.0
+            basalt::log::error("basalt", "draft kv: the FP8 hc read needs compute capability 12.0");
+            std::exit(1);
+#endif
+        } else {
+            gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+            m.gemm.bf16_w(xn16, w_dn, lo, nb, LR, HCN);
+            gr_silu(lo, lo16, nb, m.cs);
+            up_mix(m.gemm, w_up, lo16, gated, Rm, grs, w_hn, mixed, nullptr, mixed_h, nb, m.cs);
+        }
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);

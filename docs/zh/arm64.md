@@ -8,14 +8,14 @@ Windows on Arm 上是 RTX Spark 笔记本的 N1X。一个构建对应一种 CPU 
 
 ## 构建
 
-每个 release 都带一个为 12.1 构建的 `linux-arm64` 归档（[发布归档](platforms.md#发布归档)）；从源码构建：
+每个 release 都带一个 `linux-arm64` 与一个 `windows-arm64` 归档，都为 12.1 构建（[发布归档](platforms.md#发布归档)）；从源码构建：
 
-需要 CUDA 13、GCC 13+ 和 CMake 3.24+，与 x86 上一样。
+Linux 需要 CUDA 13、GCC 13+、CMake 3.24+ 和 Ninja，与 x86 上一样。
 
 ```sh
 export CUDACXX=/usr/local/cuda/bin/nvcc
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all
-cmake --build build -j
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all -DBUILD_TESTING=ON
+cmake --build build
 ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 ```
 
@@ -29,15 +29,27 @@ CMake 从机器认出 Arm64 并在那里把架构默认为 121，所以 `-DCMAKE
 
 ### Windows on Arm
 
-没有发布归档：照[在 Windows 上构建](platforms.md#在-windows-上构建)构建，从一个 Arm64 developer 命令提示符（`vcvarsarm64.bat`）
-出发，用面向 Windows on Arm 的 CUDA 13 工具包（13.5 与 MSVC 19.52 已测试），并用 Arm64 的 Python 服务。
+需要 CUDA 13.4 或更新（CUDA 对 Windows on Arm 的支持从 13.4 开始，它的 `windows-arm64` 软件包从 13.4.1 开始；
+13.5 与 MSVC 19.52 已测试），以及带 Arm64 编译器的 MSVC 工具链。从一个 Arm64 developer 命令提示符出发，或在
+`vcvarsarm64.bat` 之后，照[在 Windows 上构建](platforms.md#在-windows-上构建)：
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
+```
+
+在 Windows 上正是命令提示符选择架构：x64 提示符构建出 x86-64 二进制，它随后在启动时拒绝这个 GPU。NEON kernel 在 MSVC 下
+与在 GCC 下是同样的源码，CMake 自己找到工具包的 `lib/arm64` import 库。用 Arm64 的 Python 服务。
 
 ## Arm64 构建改变了什么
 
 - **CPU kernel 是 NEON。**pack 用到的每种格式的点积与激活量化器都由 llama.cpp 的 Arm 代码生成
   （`tools/port/extract_ggml_neon.py`），NVFP4、MXFP8 和 Q2_0 行是 Basalt 自己的，视觉编码器的 CPU 乘积按 AVX2 文件的顺序
-  折叠它的 lane。它们需要 Armv8.2 点积（`-march=armv8.2-a+dotprod`）。
-- **没有源码没有要求的融合乘加。**构建设置 `-ffp-contract=off`，所以标量参考按它在 x86 上的方式舍入；kernel 要求它们想要的 FMA。
+  折叠它的 lane。它们需要 Armv8.2 点积：GCC 与 Clang 传入 `-march=armv8.2-a+dotprod`，MSVC 没有这样的开关，所以它的
+  关卡是分派已经在查询的运行时段检测（`cpu_has_arm_dotprod`）。
+- **没有源码没有要求的融合乘加。**构建设置 `-ffp-contract=off`，所以标量参考按它在 x86 上的方式舍入；kernel 要求它们想要的
+  FMA。MSVC 自身不做任何收缩，不需要开关。
 - **内存序。**x86 保持加载与存储按序；Arm64 不。平台层（`compiler.hpp`）有 `store_fence`、`load_fence`、`prefetch` 和
   `cpu_relax`（`isb`）；轮询 GPU 或其他线程写入的一个字的主机线程，在读取该字覆盖的内容之前先取一个 load fence，而发布的一方
   先取一个 store fence。
@@ -47,8 +59,11 @@ CMake 从机器认出 Arm64 并在那里把架构默认为 121，所以 `-DCMAKE
 ## 内存
 
 CPU 与 GPU 共享一个内存池。GB10 的驱动把系统的空闲内存（MemFree）报告为 GPU 的空闲内存，所以页缓存算作已用：在一次大下载或
-文件读取之后不久，它可能报告系统可用量中的一小部分。它的分配按需把页缓存拿回来，所以规划器把集成 GPU 的空闲内存读作主机的
-MemAvailable（`core/gpu_mem_info.hpp`），至多是池的总量。启动时 Basalt 为每张集成卡记录一行，把驱动自己的数字放在主机的数字旁边：
+文件读取之后不久，它可能报告系统可用量中的一小部分。它的分配按需把页缓存拿回来，所以在 NVML 不给这张卡大小时，规划器把
+集成 GPU 的空闲内存读作主机的可用 RAM（`core/gpu_mem_info.hpp`），至多是池的总量：Linux 上是 `MemAvailable`，Windows 上是
+`GlobalMemoryStatusEx`，它把文件缓存排除在它所称的可用量之外，因此给出的是 OS 计算的余地，而不是分配能经逐出赢回的余地。
+NVML 确实报告大小时，每个数字至多是 NVML 的，主机的数字只是被记录。启动时 Basalt 为每张集成卡记录一行，把驱动自己的数字
+放在主机的数字旁边：
 
 ```
 basalt: gpu 0 is integrated: cudaMemGetInfo <free> MiB free of <total> MiB; host RAM <avail> MiB available of <total> MiB; --vram-reserve-mib <n>
@@ -65,9 +80,10 @@ GPU 上持有更多专家，留给 Windows 更少的 RAM。`cudaMemGetInfo` 把�
 
 ## 基准
 
-NVML 只读出集成 GPU 的名字：没有内存大小、功耗限制或 PCIe 链路。`basalt-bench --hardware` 把它显示为 `integrated`，Arm CPU 按
-它的核心类型从 `/proc/cpuinfo` 命名（`10x Cortex-A725 + 10x Cortex-X925`）。一个 `--community` 行把机器的内存记录为 GPU 的，
-并从 `--power-label W` 取它的功耗，集成 GPU 上该标志是必需的（SoC 的限制是系统的，不是 GPU 的），在独立卡旁边则拒绝它。
+NVML 对集成 GPU 读出得很少：Linux 上只有它的名字，没有内存大小、功耗限制或 PCIe 链路。`basalt-bench --hardware` 把这样的卡
+显示为 `integrated`，Arm CPU 按它的核心类型从 `/proc/cpuinfo` 命名（`10x Cortex-A725 + 10x Cortex-X925`）；Windows 则从注册表
+命名它（`NVIDIA RTX Spark N1X, 20 cores`）。一个 `--community` 行把机器的内存记录为 GPU 的，并从 `--power-label W` 取它的功耗，
+集成 GPU 上该标志是必需的（SoC 的限制是系统的，不是 GPU 的），在独立卡旁边则拒绝它。
 
 ## 质量
 
@@ -76,8 +92,9 @@ GPU kernel 是独立卡的，为 12.1 编译，给出与那张卡上相同的输
 
 ## 限制
 
-- Windows on Arm 没有发布归档，其质量未测量。`basalt-bench --community` 在那里不写行：NVML 给出 N1X 的内存大小，
-  所以 bench 把它当作独立卡，而它的功耗限制 NVML 读不到。
+- Windows on Arm 没有发布归档，其质量未测量。`basalt-bench --community` 在那里不写行：NVML 给出 N1X 的内存大小，所以 bench
+  把它当作独立卡——它的功耗限制 NVML 读不到——而 `--hardware` 显示的是一张不挂在任何链路上的卡被它虚构出的链路
+  （`PCIe 1.0 x1`），而不是 `integrated` 一词。
 - Windows on Arm：显示器关闭时（Modern Standby）驱动把 GPU 的内存移到 RAM 和页面文件，正在运行的引擎会停滞。Basalt 服务期间
   保持显示器开启。
 - GPU kernel 是独立卡的那些，为 12.1 编译；没有任何东西为集成 GPU 的内存调优。

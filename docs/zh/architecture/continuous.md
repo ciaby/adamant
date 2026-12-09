@@ -92,10 +92,10 @@ Qwen3.8-Flash-Next 把它的专家留在卡的层和 RAM 里，窗口未命中�
 | Hy4-flash | 64 行的窗口（`batch_rows`）；单独读取（`reads_beside` false、`prefill_window_rows` 0） | 比 session 自己的（8）行数多的窗口在卡的宽缓冲上运行，它的乘积以 8 列的 tile（每一行逐位等于它单独时）且它的专家向层一次性为它所有的行索取（`start_cpu_rows`、`fetch_rows`）；提示词路径出借窗口使用的专家层与 CPU 池 |
 | Hy4-flash | 批处理窗口的 graph 按行桶键控（8 的倍数） | 它各层的 graph 是卡的，为每个槽位共享；超出一个窗口自己行数的行运行 graph 的按行 kernel，绝不被读取 |
 | Qwen3.8-Flash-Next | 64 行的窗口（`batch_rows`）；超过 12 行的窗口在主机上规划它的专家 | 设备规划的 MoE 尾部（`dec_moe`）持有 12 行（`kDmCap` 个条目，一个线程一个条目）；8 列的 kernel（`hc_fused`、`dense_tc`、各 head）以 8 的 tile 运行更宽的窗口，每一行逐位等于它单独时 |
-| Qwen3.8-Flash-Next | 单独读取（`reads_beside` false） | 提示词路径出借专家缓存的尾部与 CPU 池，窗口使用它们；对等卡的提示词切分把整个部分作为两张卡上的流水线读取，而为窗口在 chunk 之间切分的网格切割会一次重启一个 chunk（未试过：解码器等待长的读取） |
+| Qwen3.8-Flash-Next、Qwen4-35B-A3B | 其他槽位 decode 时，窗口之间 8192 行的提示词 chunk（`prefill_beside_rows` 超出它的网格）；两个 chunk 或更少的读取保持一个部分（`prefill_between_min_rows`）；层拆分、对等卡或槽位轮流时单独读取 | 提示词路径出借专家缓存的尾部与窗口使用的 CPU 池，所以一个 chunk 在它结束时交还借走的槽位；16K 的读取使槽位停顿的时长与切分读取的最长停顿差不多；对等卡的提示词切分把整个部分作为两张卡上的流水线读取，而为窗口在 chunk 之间切分的网格切割会一次重启一个 chunk |
 | Qwen4-35B-A3B | 64 行的窗口，同 Flash-Next | 它的超连接读取（`hc8`，在 2048 宽度）以 8 行的 tile 运行更宽的窗口，每一行逐位等于它单独时 |
-| Qwen3.8-Flash-Next，`--kv` q4_0、nvfp4、k8v4 或 k8v5 | 每个槽位运行校验器的单独窗口，槽位轮流（`batch_rows` 0，无 `init_slots`） | 批处理窗口的分段 attention 读取未旋转的 INT8 或驻留的 FP16 K/V；旋转的 4-bit 与 K8Vx 格式还没有这样的 kernel，所以它们的轮是每槽位一个窗口，而不是一轮一个窗口 |
-| Qwen3.8-Flash-Next，`--kv-resident`、`--vram-elastic`、`--gpu-mode split` 或弹性基覆盖的上下文 | 无池：单槽位，`--max-running N` 给 N 个，每个持有它的整个上下文（或它的常驻 K/V 预算） | 弹性 KV 从共享池映射 cell；常驻预算是按槽位固定的 K/V 窗口，层拆分把每张卡的 session 整块划出 |
+| Qwen3.8-Flash-Next，`--kv` q4_0、k8v4 或流式 nvfp4 | 每个槽位运行校验器的单独窗口，槽位轮流（`batch_rows` 0，无 `init_slots`） | 批处理窗口的分段 attention 读取未旋转的 INT8、K8V5（驻留或流式）、驻留的 FP16 或驻留的 NVFP4 K/V；q4_0 与 k8v4 还没有这样的 kernel，流式 NVFP4 没有分段 stream resolve，所以它们的轮是每槽位一个窗口，而不是一轮一个窗口 |
+| Qwen3.8-Flash-Next，`--kv-resident`、`--vram-elastic` 或弹性基覆盖的上下文 | 无池：`--max-running N` 个槽位，每个持有它的整个上下文（或它的常驻 K/V 预算） | 弹性 KV 从共享池映射 cell；常驻预算是按槽位固定的 K/V 窗口 |
 
 `--diag-batch-check` 的混合步检查（一轮旁边的读取）只在窗口旁边读取的模型上运行。单独的槽位对每个模型取单独循环的查找
 规则（长匹配取窗口、可靠匹配后没有 drafter 趟）：`batch_round.cpp` 的 `lone_round`。
@@ -125,6 +125,8 @@ session。步策略是 vLLM 的 chunked prefill：每轮 `rows` 行后，chunk �
 窗口旁边的短片段在它们自己的侧暂存上运行。不能在窗口旁边读取的模型从 `prefill_window_rows` 返回 0，它的读取保持独占。
 短于模型 `prefill_beside_rows` 的 chunk（它作为 decode 窗口读取的，在窗口自己的暂存上）在 serving 线程上于轮之间读取，
 返回多于它网格行数的模型的每个 chunk 也一样（`PrefillRequest::between` 说窗口在它的 chunk 之间运行）。
+这些窗口也无论读取后面等着什么都继续。读取短于 `prefill_between_min_rows`（默认 0）时，模型把
+运行中槽位旁边的读取保持完整，一次读取决定一次。
 
 一行的代价在窗口行数上不平滑的模型，它的轮由测得的东西塑形（`measured_rounds`、`batch_plan.hpp`）；其他每个模型保留一个组
 到它的行限，并在每一轮起草。这样的轮的窗口被切成组（`GroupPolicy`）：对每个行数类别（4、8、12、16、24、32、48 及更多行），

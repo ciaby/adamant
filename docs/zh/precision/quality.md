@@ -45,7 +45,8 @@ chunk、T 3、int8 KV、专家常驻、层级固定。
 ## 贪心一致性
 
 先固定放置，否则在 CPU 池与 GPU 之间移动的专家会舍入不同：`--adapt-swaps 0 --peer-adapt-swaps 0`、固定的
-`--expert-cache N`，以及固定的对等层级。
+`--expert-cache N`，以及固定的对等层级。在 Flash-Next 上，这一固定的设置还会在下一个 decode 窗口之前交还提示词的
+专家缓存借额。
 
 强制窗口一致性（同样的窗口宽度必须给出同样的行）：
 

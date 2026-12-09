@@ -6,28 +6,43 @@
 
 ## 启动
 
-页面立刻就绪，模型在它后面加载。加载权重时顶部显示 `Loading` 和进度条上的百分比；启动把 n-gram 表锁进 RAM
-（`--ple-io ram`）时显示 `Loading n-gram table` 和那张表自己的百分比与条；在选择器里选一个模型就是加载它，模型名旁边的
+页面立刻就绪，模型在它后面加载。顶部显示 `Loading` 和整个启动的百分比，走一条进度条，从 0 到 100 走一次；在选择器里选一个模型就是加载它，模型名旁边的
 Unload 按钮把已加载的模型卸下来，直到下一个请求；各自显示 `Loading…` 或 `Unloading…`，直到服务器显示出变化，被拒绝的
-在顶部显示它的错误。`/metrics`（`live.load`）与 `/v1/status`（`load`）显示加载：`kind` 是现在在加载什么（`weights`，
-或那张表的 `ngram`），`percent` 与 `gib` 是它的数字；对权重，gib 是已放好的 GiB，对模型加载的全部字节（一张卡、第二张
-卡、RAM）是一个数字。`/health` 携带 `percent`。启动时加载失败会结束服务器。加载期间请求会等待，失败则得到 503。
+在顶部显示它的错误。`/health` 与 `/metrics` 显示加载：`load.percent` 与 `load.gib`，gib 是已放好的 GiB，对模型加载的全部字节
+（一张卡、第二张卡、RAM、用 `ple-io ram` 留在 RAM 里的 n-gram 表）是一个数字。启动时加载失败会结束服务器。加载期间请求会等待，失败则得到 503。
 引擎从可执行文件自身的位置找到安装根目录，因此 `data/` 必须在 `bin/` 旁边（或传入 `--expert-profile`）。
 
 ## 并发请求
 
-多槽位的模型都从它的 KV 池里造槽位，无需任何设置就同时服务多个请求，vLLM 风格：只要池还放得下整个 `--max-context`
-的一段会话，它就造到最多的槽位数（64），单卡多卡一样；池放得下某个请求的提示词时就接纳它。`--max-running N`
-限制同时运行的请求数（vLLM 的 `max_num_seqs`）；更多请求按到达顺序等待。一个长的 agent 会话可以占住池的大部分，
-短请求在它旁边运行；单独的请求像单槽位时那样用得到整个上下文。启动日志的 `KV pool` 一行给出池的大小和它
-持有的位置数。池不够用时，空闲会话先移入会话缓存（最久未用的先移），然后新请求等待运行中的请求结束，无法增长的
-运行槽位会被抢占（它的 cell 移入 RAM，之后原样回来）。`--no-kv-pool`（配置 `"kv-pool": false`）给 `--max-running`
-个槽位（2 个或以上）各自的、整个 `--max-context` 的 KV，启动时定死：槽位不等空间也不停放，代价是 N 倍的 KV。
+多槽位的模型一次运行一个请求，除非 `--max-running N`（配置 `"max-running"`）要求更多，至多它的槽位数上限（64）：
+vLLM 的 `max_num_seqs`。`--max-running 1` 与不写它相同。它从它的 KV 池造这 N 个槽位，条件是池还放得下整个
+`--max-context` 的一段会话，单卡多卡一样；池放得下某个请求的提示词时就接纳它；更多请求按到达顺序等待。启动为它
+得到的 N 付费：批处理窗口与槽位共享的缓冲按 N 个槽位的行数定尺寸，所以 8 个槽位比 64 个保留得少，一个槽位保留得
+最少（启动日志的专家缓存或 KV pool 一行按省下的量变大）。一个长的 agent 会话可以占住池的大部分，短请求在它旁边
+运行；单独的请求像单槽位时那样用得到整个上下文；启动日志的 `KV pool` 一行给出池的大小和它持有的位置数。池不够用
+时，空闲会话先移入会话缓存（空闲最久的先移），然后新请求等待运行中的请求结束，无法增长的运行槽位会被抢占（它的
+cell 移入 RAM，之后原样回来）。`--no-kv-pool`（配置 `"kv-pool": false`）给 `--max-running` 个槽位（2 个或以上）
+各自的、整个 `--max-context` 的 KV，启动时定死：槽位不等空间也不停放，代价是 N 倍的 KV。
+
+当每个路由专家都在一侧计算时——全在 GPU 上（Qwen4-35B-A3B 驻留）或全在 CPU 上——一个请求的 token 单独与批量相同
+（贪心）。专家 split 在 VRAM 与 RAM 之间（专家缓存、CPU 池、PCIe share）时，一个 token 的位可能取决于它的专家在哪里
+运行，这又取决于缓存的历史，所以输出在不同运行之间、单独与批量之间可能差在最后几位
+（[批处理](architecture/batching/identity.md#无损一致性)）。
 
 GLM 和 ERNIE 运行一个槽位，不接受任何槽位标志。每个槽位都能达到整个 `--max-context`；比它长的请求以 400
 拒绝，并指出长度。
 
-每个槽位保留两个 checkpoint（系统提示词末尾、最后一轮），因此共用长系统提示词的请求只读一次。
+每个槽位保留三个 checkpoint（系统提示词末尾、最后两轮），因此共用长系统提示词的请求只读一次；同一槽位里跟着客户端
+side request 之后的轮次（对下一条消息的猜测，连同目前的聊天一起发出）从它之前的轮次恢复。单槽位且没有会话缓存
+（`--conversation-cache-mib 0`，默认）时，另一个前缀的请求把它挤掉的会话移入 RAM，一次一个，条件是空闲 RAM 保持在
+`--conversation-cache-min-free-mib`（默认 2560）与 `--ram-reserve-mib` 中较大者之上。该会话的下一轮从它恢复。
+
+两个会话层都没启用时，Qwen4 可以把旧停放的完整 host K/V 分配喂给它的替换者，并在 decode 或空闲时间准备缺失的分配。
+备用存储受活跃 image 的需要与停放的空闲 RAM 下限约束。没有活跃 image 的空闲会丢掉备用存储；RAM 守卫也可以在不丢
+会话的情况下释放它。引擎在提示词读取与停放之前通知 worker 停止，不等待。停放接纳把 worker 在途的段算进去。
+
+启用 RAM 会话缓存时，接着最新一轮继续不会把同一个会话再次停放。挤掉时 RAM 缓存可以复用一个覆盖被移出 token、图像
+与 checkpoint 的 image。它成为最新的停放；恢复它用的是较早一次 capture 的运行状态，不必与被移出状态逐位相同。
 
 引擎为每个提示词分词，并与每个槽位持有的内容比对。客户端原样发回的回复接着该槽位自己的 token 继续，即使模型
 写出它们的分片与分词器切分同样的字节的方式不同（图像除外）。
@@ -51,7 +66,23 @@ OpenCode 的 `X-Session-Id` 和 `x-session-affinity`，它们指明父会话）�
 ## 控制台日志
 
 每行都以 `[server]` 开头，值是 `key=value`。启动时打印一份图例、每个模型一行，以及 `ready`、`loaded`、`kv`、`slots`。
-读取提示词时，槽位打印 `pp=<已读>/<总数>` 和速率。请求生成时每 2 秒出现一行 `live`。每个请求以一行 `done` 结束：
+读取提示词时，槽位打印 `pp=<已读>/<总数>` 和速率。请求生成时每 2 秒出现一行 `live`。
+`kv` 一行给出每张卡 backing 的会话状态（KV 缓存与递推状态）。槽位从开始就持有整个上下文的模型打印它的大小与 token。
+KV 随会话增长的模型打印 `elastic`：
+
+```
+[server] kv       0.1/10.6GiB cuda0 elastic slots=16 ceiling=936960
+```
+
+- `0.1/10.6GiB`：现在 backing 的量，对照上限：卡为所有槽位一起 backing 的最大量，超过它的请求被拒绝。引擎在一切
+  加载完之后给出它，来自卡真正能给的东西：保留量之上的空闲 VRAM，加上从专家缓存取到其下限的量。它绝不是各槽位
+  整个上下文的加总。
+- `ceiling`：所有槽位在那上限上一起持有的 token 数，`/v1/status` 把它作为 `context.elastic_kv_ceiling` 给出，并在
+  其他分配取用或释放 VRAM 时保持最新。槽位的首个会话也 backing 该槽位自己的状态，所以分布在多个槽位上的会话比
+  一个长会话持有的 token 略少。
+- DeepSeek 的一行给出一个完整会话的缓存。
+
+每个请求以一行 `done` 结束：
 
 ```
 [server] s1 done  pp=96/89c 0.1s  tg=1720 119.6t/s acc=65% dl=2.9  ttft=0.1s  end=stop  hit=89.7%  pcie=39.3%
@@ -62,7 +93,7 @@ OpenCode 的 `X-Session-Id` 和 `x-session-affinity`，它们指明父会话）�
   以及每一遍）的窗口计数。多个槽位时，一个窗口以固定的行数服务每个忙碌的槽位，所以槽位越满 `dl` 越接近 1.0。
   请求没有 draft 时两者都不出现。
 - `end`：`stop`、`length`、`cancelled`、`disconnect` 或 `error`。
-- `hit`：专家缓存命中率。`pcie`：路由专家中经 PCIe 读取的比例。
+- `hit`：专家缓存命中率。`pcie`：路由专家中经 PCIe 读取的比例。引擎没有为该请求送出值时两者都省略。
 
 ### 请求计时字段
 
@@ -115,11 +146,14 @@ API 的 `timings` 对象和对应的 `done` 行值是请求级的墙钟总量，
   每秒一个样本）；带路由专家的模型还有 `hit`：它那些窗口的查找分为 `vram`、`peer`（总线复制或另一张卡）和 `cpu`，
   外加每秒的 `lookups_s`、`peer_s` 和 `ram_s`。多个槽位共享的批处理窗口为其中每一个计数它的查找；槽位经
   `gpu-mode split` 各阶段运行的模型不按槽位计数。
+- `/metrics` `history.gpus[]`：每张卡的序列 `util`、`power`、`temp`、`mem_used`、`pcie_rx_mb` 与 `pcie_tx_mb`，
+  60 个样本、每个 1 秒。
 - `/metrics` `engine`：`commit`（构建的）和 `expert_slots`，每张卡现在持有的专家数（休眠时更少）。
 - `/metrics` `hardware`：每张卡的 `sm_clock` 和 `mem_clock`（MHz）、`throttle`（压住时钟的原因，没有时为空）、
   `expert_slots` 和 `h2d_gbps`（主机到设备的链路，按启动时的测量；Flash-Next 测量它，其他模型不提供）；
-  `cpu_ccd`（共享 L3 缓存的每组核心的负载）、`ram_parts`（`experts` 引擎持有在 RAM 中的、`page_cache`、`other`；
-  仅 Linux）和 `disk_hist`（读取速率最近 60 秒）。
+  `cpu_ccd`（共享 L3 缓存的每组核心的负载）、`ram_parts`（仅 Linux：`experts` 引擎持有在 RAM 中的专家权重、
+  `page_cache`、`other`，其中 `experts` 与 `other` 加总为 `ram_used`；单独的 `page_cache` 读数可能包含操作系统
+  算作可用的内存）和 `disk_hist`（读取速率最近 60 秒）。
 - Flash-Next 对等卡的 `hardware.gpus[].peer_slots` 在上一个请求边界报告已分配、已映射、在途和借出的专家槽位。
   被逐出的专家仍可能处于映射中，补充也可能在自己的映射发布前就拥有一个槽位。`unaccounted` 从分配量中减去已映射
   与传输中槽位的并集以及借出的槽位。累计的 `skipped_refills` 计数主卡到对等卡重新分配期间的覆盖拒绝，随引擎重置。
@@ -137,6 +171,23 @@ API 的 `timings` 对象和对应的 `done` 行值是请求级的墙钟总量，
 `0` 表示关闭。给定预算后，至少 8,192 个 token 的会话在离开 RAM、离开会话或退出时写入模型缓存目录下的 `conversations`。
 只存系统提示词和最后三轮的状态。文件与创建时的模型和设置绑定，并按哈希校验；坏文件会被删除。目录受预算限制
 （最久未用的先删），并且每次写入总是给卷留下 4 GiB 空闲。重启后，以已存会话开头的提示词会把它读回来。
+进入休眠的模型先写出它的会话。
+
+会话在去磁盘的路上整个待在 RAM 里，从它离开卡的副本起直到它的文件写完，读回时再一次。
+`--conversation-cache-disk-queue-mib`（默认 4096，Qwen4-35B-A3B 配 int8 KV 约 35 万个 token）是一次能同时在去
+磁盘路上的会话占用的最多 RAM；比它大的不存。更长的上下文就调高它（Qwen4-35B-A3B 配 int8 KV 的一百万 token 约
+12 GiB），或调低它让那块 RAM 空闲。它是一个上限、不是预留：只有当 `conversation-cache-min-free-mib` 之上还空着
+那么多 RAM 时才复制会话，文件写完后 RAM 交还。比整个预算还大的会话也不存。当队列或预算（它点名设置）、RAM 或
+卷挡住一个会话不上磁盘时，日志会说明。
+
+Qwen3.8-Flash-Next 把空闲 RAM 放不下整个 image 的会话从会话里每次几 MiB 地写入磁盘层，并把空闲 RAM 整体放不下的
+会话的 K/V 从文件直接送进会话：两者都不需要整个会话的 RAM，只需要写缓冲或运行状态的（layer split 像以前一样复制
+整个 image）。这样的写不在 writer 的队列里持有 image，所以队列的上限不适用于它；预算适用。批处理槽位在为请求做的
+这种写的碎片之间解码（它的停放，或让出 VRAM 给它的地方的空闲会话），除非它有一层在他们窗口写入的地方被读取（不带
+批处理起草的服务器的草稿层 K/V）；每个槽位为专为某槽位窗口或请求之间做的那次等待，也为写在之前腾出的地方等待。
+image 放得进 RAM 的会话被 capture，由磁盘层的 writer 线程写出。当连写缓冲或运行状态都在 RAM 守卫的下限之上不空闲
+时，先腾地方：为下一次停放留着的 K/V 被丢掉，排队的 image 被写出，停在 RAM 里的会话离开它，停得最久的先走，直到
+有地方。这些里面一步至多为磁盘写一个；其余的只在磁盘层已经持有它们时才离开。仍然找不到地方的一步被拒绝。
 
 ## 睡眠：`--idle-sleep`
 
@@ -153,6 +204,10 @@ API 的 `timings` 对象和对应的 `done` 行值是请求级的墙钟总量，
 相同的同源/受信任来源检查。`/sleep` 经与空闲睡眠相同的 Linux 驱动挂起路径给当前模型做 checkpoint，并停止它的
 vision sidecar。`200 {"status": "asleep"}` 确认两者都已释放它们的 VRAM。它的进程、RAM 和会话保留。重复的
 sleep/wake 调用是幂等的。
+
+被拒绝的控制保留它的状态与码（`409 busy`、`501 unsupported`、`503 no ram` 或 `503 not loaded`）并加上一个
+`reason`。`no ram` 还返回 `ram_free_mib`（空闲 host RAM）、`state_mib`（要留住的 GPU 状态）与 `keep_mib`（要留作
+空闲的 RAM）。`/wake` 只在路由器忙碌时给原因；`not loaded` 没有。
 
 显式睡眠之后，推理、自动模型换入和 `/load` 在 `/wake` 成功之前返回 `503`。仅空闲睡眠仍会在下一个请求时唤醒。
 外部 GPU 所有者必须等到 sleep 的 `200` 再接手卡，并在唤醒之前释放卡。`/wake` 在回复 `200 {"status": "awake"}`
@@ -192,7 +247,7 @@ curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/v
 
 Basalt 会拒绝让机器没有内存可用的设置，并且绝不会缩小你要求的量：
 
-- `--vram-reserve-mib` 低于 256 时在 Windows 和 WSL2 上被拒绝（Linux 上 128）：空闲 VRAM 更少会让驱动把 GPU 内存换页。
+- `--vram-reserve-mib` 低于 256 时在 Windows 和 WSL2 上被提高到 256（Linux 上 128），启动日志会说明：空闲 VRAM 更少会让驱动把 GPU 内存换页。
 - `--ram-reserve-mib`（默认 2048）是留给系统其余部分的空闲 RAM。引擎先分配自己的 host 缓冲，或者在之后页锁定时占住它们的
   RAM；专家层随后取得空闲 RAM 减去保留量、再减去驱动对其 pin 住页面的跟踪（启动日志里的 `RAM floor ...`）。
   Flash-Next 的复制与补充还在保留量之外留 2 GiB，给它们读完空闲 RAM 之后引擎要拿的主机内存（CUDA graphs、第一个
@@ -223,14 +278,18 @@ Basalt 会拒绝让机器没有内存可用的设置，并且绝不会缩小你�
 | `dynamic` | 引擎内，主 GPU 上 | 静息时不占（0.85 GiB pinned RAM） |
 | `cpu` | CPU 上的 sidecar | 无 |
 
-`dynamic` 为每张图借用缓存的最后几个槽位，之后再填回，所以之后缓存完全一致。
-Hy4-flash 只用 `dynamic` 读图像：它主卡的专家槽位为请求的图片让回去，并像读完提示词之后那样重新填满。Gemma 4
+`--vision-exe PATH`（配置：模型条目中的 `"vision-exe"`）指明 GPU 编号或 `cpu` 模式的 sidecar 可执行文件；默认是
+引擎二进制旁边的 `basalt-vision`（带引擎的后缀，Windows 上 `.exe`）。
+
+`dynamic` 为每张图借用缓存的最后几个槽位，之后再填回，所以之后缓存完全一致。在 layer split（`gpu-mode split`）上
+它借出主卡的槽位，后面的卡保留自己的缓存；图片的行于是走 split 提示词路径。Hy4-flash 只用 `dynamic` 读图像：
+它主卡的专家槽位为请求的图片让回去，并像读完提示词之后那样重新填满。Gemma 4
 只用 `dynamic` 读图像，用的是它在缓存之外保留的空闲地方。请求可以命名哪些图像：
 [图像来源](configuration/image-sources.md)。图像不能放在系统提示词里。
 
 ## 视频
 
-图像输入开启时，Qwen3.8-Flash-Next 和 Qwen3.8-27B 能读视频（DeepSeek、Hy4-flash、Inkling 2 Mini、ERNIE-5.5-Flash
+图像输入开启时，Qwen4-35B-A3B、Qwen3.8-Flash-Next 和 Qwen3.8-27B 能读视频（DeepSeek、Hy4-flash、Inkling 2 Mini、ERNIE-5.5-Flash
 和 Gemma 4 不能）。用户消息命名视频的方式与命名图像相同，来自同样的
 [来源](configuration/image-sources.md)：
 

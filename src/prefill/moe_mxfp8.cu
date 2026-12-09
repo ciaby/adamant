@@ -53,6 +53,7 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if BASALT_CUDA_CC >= 120   // the block-scaled mma is Blackwell's; below it an MXFP8 pack is refused at load
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
@@ -64,6 +65,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
+#endif
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 
@@ -105,13 +107,15 @@ __device__ __forceinline__ float gelu_tanh(float g) {
 
 // One warp processes 128 contiguous elements (4 MXFP8 32-element blocks): 4 elements per thread via vectorized
 // float4 / uint2 loads, packed uint32_t (4x E4M3) stores, and 1 coalesced uint32_t (4x UE8M0) scale store per warp.
+// `first` / `end` (device): only rows [*first, *end), block x being row *first + x; null: rows [0, rows)
 template <typename T>
 __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
-                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                      const int32_t* __restrict__ first, const int32_t* __restrict__ end) {
     const int gpr = (int) (cols >> 7);   // 128-element groups per row
-    const int64_t r = (int64_t) blockIdx.x;
+    const int64_t r = (int64_t) blockIdx.x + (first ? (int64_t) *first : 0);
     const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= rows || g >= gpr) return;
+    if (r >= (end ? (int64_t) *end : rows) || g >= gpr) return;
     const int lane = threadIdx.x & 31;
     const int col = (g << 7) + (lane << 2);
 
@@ -156,6 +160,7 @@ __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int
 }
 
 // ---------------------------------------------------------------------------------------- GEMM
+#if BASALT_CUDA_CC >= 120
 
 struct GemmArgs {
     const uint8_t* base;
@@ -375,6 +380,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     }
 }
 
+#endif   // BASALT_CUDA_CC >= 120
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
@@ -401,7 +407,7 @@ void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, voi
     const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
     auto* codes = static_cast<uint8_t*>(act);
     quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
-        x, rows, cols, ld, codes, codes + scale_off(rows, cols));
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr);
     ck("quantize_tokens");
 }
 
@@ -416,11 +422,49 @@ void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, voi
     const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
     auto* codes = static_cast<uint8_t*>(act);
     quantize_mxfp8_kernel<uint16_t><<<grid, threads, 0, (cudaStream_t) stream>>>(
-        x, rows, cols, ld, codes, codes + scale_off(rows, cols));
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr);
     ck("quantize_f16");
 }
 
+void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
+                    const int32_t* end, int64_t max_rows, void* stream) {
+    if (max_rows <= 0) return;
+    if (cols % 128 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: quantize_range cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int gpr = (int) (cols >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) max_rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
+        x, act_rows, cols, ld, codes, codes + scale_off(act_rows, cols), first, end);
+    ck("quantize_range");
+}
+
+namespace {
+__global__ void write_table_kernel(const BlobTable t, unsigned long long* __restrict__ dst) {
+    if ((int) threadIdx.x < t.n) dst[threadIdx.x] = (unsigned long long) (uintptr_t) t.blob[threadIdx.x];
+}
+}  // namespace
+
+void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
+    if (t.n <= 0) return;
+    if (t.n > kTableMax) {
+        basalt::log::error("basalt", "prefill mxfp8: write_table n=%d", t.n);
+        std::exit(1);
+    }
+    write_table_kernel<<<1, kTableMax, 0, (cudaStream_t) stream>>>(t, dst);
+    ck("write_table");
+}
+
 void run(const Product& p, void* stream) {
+#if BASALT_CUDA_CC < 120
+    // unreachable: an MXFP8 pack is refused at load below 12.0 (the refusal is where a pack is read)
+    (void) p; (void) stream;
+    basalt::log::error("basalt", "prefill mxfp8: the FP8 block-scaled product needs compute capability 12.0");
+    std::exit(1);
+#else
     if (p.blocks <= 0 || p.n <= 0) return;
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
@@ -470,6 +514,7 @@ void run(const Product& p, void* stream) {
     else if (p.ids && !p.swiglu) gemm_kernel<true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
+#endif
 }
 
 }  // namespace basalt::prefill::mxfp8

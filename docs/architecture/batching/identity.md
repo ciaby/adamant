@@ -50,6 +50,7 @@ rows.
   batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
   window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
   solo window and a batch window run one after the other on the same state are not comparable.
+  The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
   prompts: one slot is unchanged.
 - **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine, then in an engine
