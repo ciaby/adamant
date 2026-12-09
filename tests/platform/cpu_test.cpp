@@ -275,6 +275,20 @@ int main() {
                 again_th.join();
                 set_aux_placement({}, {});
                 check(!place_current_thread() && !sweep_aux_threads(), "an empty placement leaves both no-ops");
+                {   // a mark that outlives its thread is dropped once its tid leaves the listing — the kernel
+                    // can lag a joined thread's release, so the drop is polled for, and a listed tid cannot be
+                    // reused, so keeping the mark until then shields nobody by mistake
+                    const size_t marks = owned_thread_count();
+                    std::thread dead([] { mark_thread_owned(); });
+                    dead.join();
+                    bool dropped = false;
+                    for (int i = 0; i < 100 && !dropped; ++i) {
+                        place_other_threads({target}, {worker_cpu});
+                        dropped = owned_thread_count() == marks;
+                        if (!dropped) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                    check(dropped, "a placement drops the mark of a thread that died");
+                }
             }
         }
     }

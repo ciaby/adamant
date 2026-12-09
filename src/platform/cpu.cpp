@@ -391,6 +391,8 @@ bool pin_current_thread(int cpu) {
 // themselves and the driver's threads keep the OS mask.
 void mark_thread_owned() {}
 
+size_t owned_thread_count() { return 0; }
+
 bool place_other_threads(const std::vector<int>&, const std::vector<int>&) { return false; }
 
 void restore_placed_threads() {}
@@ -674,13 +676,41 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
 namespace {
 // The threads place_other_threads must not move, and the mask each moved thread had before its first move.
 // A tid is the kernel's per-thread id; /proc/self/task names the living ones, and tids get reused, so a tid
-// that is no longer listed is dropped by the next sweep. The owned marks outlive a restore: those threads are
-// never ours to move.
+// that is no longer listed is dropped by the next sweep, and by a mark once the registry grows past its cap.
+// The owned marks outlive a restore: those threads are never ours to move.
 std::mutex placed_mu;
 std::set<int> owned_tids;
 std::map<int, std::vector<unsigned long>> placed_masks;
+constexpr size_t kOwnedCap = 4096;   // transient helpers mark per request; past this the dead marks go
 
 int self_tid() { return (int) syscall(SYS_gettid); }
+
+/// The tids /proc/self/task names right now; empty where the listing fails.
+std::vector<int> living_tids() {
+    std::vector<int> tids;
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return tids;
+    dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        const char* p = e->d_name;
+        if (*p < '0' || *p > '9') continue;
+        int tid = 0;
+        for (; *p >= '0' && *p <= '9'; ++p) tid = tid * 10 + (*p - '0');
+        if (*p == 0) tids.push_back(tid);
+    }
+    closedir(d);
+    return tids;
+}
+
+/// Drops the owned marks whose tid is not in `living`. The caller holds placed_mu.
+void prune_owned_dead(const std::vector<int>& living) {
+    std::vector<int> sorted = living;
+    std::sort(sorted.begin(), sorted.end());
+    for (auto it = owned_tids.begin(); it != owned_tids.end();) {
+        if (!std::binary_search(sorted.begin(), sorted.end(), *it)) it = owned_tids.erase(it);
+        else ++it;
+    }
+}
 }  // namespace
 
 bool pin_current_thread(int cpu) {
@@ -694,6 +724,17 @@ bool pin_current_thread(int cpu) {
 void mark_thread_owned() {
     std::lock_guard<std::mutex> lk(placed_mu);
     owned_tids.insert(self_tid());
+    // Transient helpers mark and die per request: past the cap the dead marks are pruned, so the registry
+    // cannot grow over an uptime and a stale mark cannot shield a thread the kernel later names its tid.
+    if (owned_tids.size() > kOwnedCap) {
+        std::vector<int> living = living_tids();
+        if (!living.empty()) prune_owned_dead(living);
+    }
+}
+
+size_t owned_thread_count() {
+    std::lock_guard<std::mutex> lk(placed_mu);
+    return owned_tids.size();
 }
 
 bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& worker_cpus) {
@@ -705,23 +746,14 @@ bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& w
     for (int c : cpus) CPU_SET_S(c, target.bytes, target.set);
     const std::set<int> workers(worker_cpus.begin(), worker_cpus.end());
 
-    std::vector<int> tids;
-    DIR* d = opendir("/proc/self/task");
-    if (!d) return false;
-    dirent* e;
-    while ((e = readdir(d)) != nullptr) {
-        const char* p = e->d_name;
-        if (*p < '0' || *p > '9') continue;
-        int tid = 0;
-        for (; *p >= '0' && *p <= '9'; ++p) tid = tid * 10 + (*p - '0');
-        if (*p == 0) tids.push_back(tid);
-    }
-    closedir(d);
+    std::vector<int> tids = living_tids();
+    if (tids.empty()) return false;
 
     std::vector<int> target_cpus = cpus;   // sorted: what the comparison below reads
     std::sort(target_cpus.begin(), target_cpus.end());
     int moved = 0;
     std::lock_guard<std::mutex> lk(placed_mu);
+    prune_owned_dead(tids);   // dead marks go first: a stale one would shield the tid's next owner
     for (int tid : tids) {
         if (owned_tids.count(tid)) continue;
         std::vector<unsigned long> mask;

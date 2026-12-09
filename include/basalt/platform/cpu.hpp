@@ -82,6 +82,10 @@ bool pin_current_thread(int cpu);
 /// themselves). Idempotent; a no-op where the OS has no thread ids to mark.
 void mark_thread_owned();
 
+/// How many threads are marked owned right now — the registry's own count, which dead marks inflate until a
+/// sweep or a mark prunes them.
+size_t owned_thread_count();
+
 /// Moves every thread of the process that is not owned to `cpus`. A thread whose whole current mask is a
 /// single CPU of `worker_cpus` is left alone: somebody pinned it to a worker on purpose. False when nothing
 /// moved, or where the OS does not expose the process's threads.
