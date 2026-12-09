@@ -41,11 +41,10 @@ floats lands on a worker's core and preempts it.
 
 Ordering at start-up, and it matters:
 
-1. the NUMA restriction ([numa](numa.md)) narrows the process mask — it runs before any thread exists;
-2. `--aux-cpus` is configured: the set is resolved and remembered before the start spawns anything, so the threads
+1. `--aux-cpus` is configured: the set is resolved and remembered before the start spawns anything, so the threads
    that place themselves land on it from their first statement;
-3. the pool is built; its workers pin at spawn;
-4. the host thread pins to `host_core`, and the sweep runs again — it catches what the start spawned beside the
+2. the pool is built; its workers pin at spawn;
+3. the host thread pins to `host_core`, and the sweep runs again — it catches what the start spawned beside the
    pool, the CUDA driver's threads above all.
 
 The grouped mode (`split_by_groups`, hy4flash's L3 groups) re-pins the workers after `wait_parked` and wins over the
@@ -57,14 +56,22 @@ one pool: its workers are pinned once.
 `--aux-cpus off|auto|LIST`, default `off`.
 
 - `auto` takes the SMT siblings of the host's core first, then every CPU of a physical core that no worker and not the
-  host sits on. It never takes a CPU sharing a core with a worker — that would steal the worker's cycles — and with
-  nothing spare the feature does nothing and says so in one line.
+  host sits on. It never takes a CPU sharing a core with a worker — that would steal the worker's cycles.
 - `LIST` (for example `24,26,30-31`) is taken as given, minus the host's and the workers' CPUs, restricted to the CPUs
   the process may run on. A list the process may not use is a parse error.
 
-Threads the engine creates call `place_current_thread` — pin to the next CPU of the set, round-robin — as their first
-statement: the loader's transient fill threads, the tier copy threads, the prefill helpers, the conversation copy. The
-sweep catches what nobody marks — the CUDA driver's threads above all — at start-up and, for the server, at every
+A set below 2 CPUs — nothing spare, or a lone sibling — is not placed on: one CPU would serialize every thread placed
+on it. The feature does nothing and says so in one line.
+
+Threads the engine creates place themselves as their first statement, split by the weight of the work:
+
+- the tier copy threads and the conversation copy call `place_current_thread` — pin to the next CPU of the set,
+  round-robin;
+- the loader's fill threads and the prefill helpers do heavy work beside the pool (weight processing, quantize and
+  pool drive): they mark themselves owned and float, never swept — crammed onto a small set they serialize the very
+  work the pool waits for.
+
+The sweep catches what nobody marks — the CUDA driver's threads above all — at start-up and, for the server, at every
 request, so a thread the driver spawns mid-run still ends up on the aux set.
 
 ## Interactions

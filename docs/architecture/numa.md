@@ -2,15 +2,12 @@
 
 [简体中文](../zh/architecture/numa.md) — the thread-pinning side is [cpu-pinning](cpu-pinning.md).
 
-On a machine with two or more memory nodes the engine places its threads and its RAM-tier memory deliberately
-instead of letting first touch decide. Two mechanisms, in order of confidence:
+On a machine with two or more memory nodes the engine places the tier's memory deliberately against its readers
+instead of letting first touch decide. One mechanism, opt-in:
 
-- **card-node restriction** — at start-up the process confines itself to the node the graphics card sits on, before
-  any thread and allocation exists. Default on two-node machines, behind guards, opt-out with `--numa-card off`.
-  Upstream Strata measured this: decode with CPU experts on a two-socket host read 1.11-1.18 of the two-node default
-  over three rounds (their RTX 5090 host — an upstream number, not ours).
 - **NUMA split** — `--numa-split on`, default off. The pool's workers divide into one slice per node, each slice
   computes a row range of every expert, and the tier's memory is placed per slice so a slice reads its own node.
+  Every core stays active: the split divides the workers over the nodes they already sit on, it confines nothing.
   Opt-in because Strata's own benches record it winning on one two-socket box and losing on another.
 
 The kernel's automatic NUMA balancing is not tuned here (no `MPOL_LOCAL`, no `numa_balancing` seam). That is a
@@ -29,39 +26,14 @@ New seams in `src/platform/`, each with a Linux and a Windows body and an inject
   `GetLogicalProcessorInformationEx(RelationNumaNode)` across groups, the cpu named `group * 64 + index` as
   everywhere else. (Strata records `GetNumaNodeProcessorMaskEx` misreporting on one Windows build; the
   `RelationNumaNode` walk is the body.)
-- the card's node — the CUDA host-NUMA id the engine already reads for the host-VMM path
-  (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`, `src/core/vmm.cpp`), cross-checked on Linux against the card's sysfs
-  `numa_node`.
 
 The decisions themselves are pure functions of these answers — no threads, no globals — so a test feeds them a
 made-up machine (fake sysfs tree, mock core lists) and asserts the plan and the refusal text.
 
-## Card-node restriction
-
-At start-up, before the pool, the host thread and the helper threads exist, the engine confines the process to the
-card's node. It runs only when every condition holds; otherwise nothing changes and the startup line says which one
-failed:
-
-- Linux;
-- two or more nodes with CPUs, and the process's CPUs span more than one node — a `taskset`, `numactl` or cpuset
-  restriction is kept, never widened;
-- every card the run uses reports the same known node;
-- that node has free memory for the pinned host buffers the engine allocates once threads sit there (the K/V host
-  copy and the staging buffers, counted at the full context even when part stays in VRAM);
-- no hand placement was asked for (`--aux-cpus` with a list, or `--numa-split on`);
-- the CPU is not hybrid;
-- the pool keeps its worker count on that node alone: with `--pool-workers N`, the node has N + 1 physical cores; a
-  cgroup quota bounds the count alike and is kept.
-
-The restriction is `sched_setaffinity` on the calling thread's process mask at start-up. Everything downstream follows
-from it: `detect_cpu_topology` reads the process's own mask, so the pool sizes on the node's cores; the loader's fill
-threads first-touch the tier on that node; the workers read locally. One-node machines read the node folder and
-nothing else, and behave exactly as before — first-token logits included.
-
 ## NUMA split
 
-`--numa-split on`, decided once when the pool is built, before any worker starts, never revised. It suppresses the
-card-node restriction (the two want opposite masks). The decision refuses, with its reason, when:
+`--numa-split on`, decided once when the pool is built, before any worker starts, never revised. The decision refuses,
+with its reason, when:
 
 - fewer than two threads, or the threads span other than exactly two nodes;
 - the pool's threads are not pinned (a slice is meaningless on a floating thread);
@@ -120,35 +92,32 @@ would find. It only lowers the number; it never refuses and never caps.
 
 The host-VMM allocation path already places host memory on the current adapter's host NUMA node
 (`CU_MEM_LOCATION_TYPE_HOST_NUMA`), so allocation is node-aware there today. The detection seam has a Windows body
-(`RelationNumaNode`), but the split and the restriction are Linux-tested only; on Windows the split stays off until
-someone measures it there.
+(`RelationNumaNode`), but the split is Linux-tested only; on Windows it stays off until someone measures it there.
 
 ## Ordering
 
-1. card-node restriction (when it runs) — before any thread exists;
+1. `--aux-cpus` is configured — the set is resolved and remembered before the start spawns anything
+   ([cpu-pinning](cpu-pinning.md));
 2. the pool is built; the split decision happens in its constructor;
-3. the host thread pins ([cpu-pinning](cpu-pinning.md));
-4. aux CPUs configure and sweep;
-5. tier memory placement reads the pool's live split plan — the pool is built before the tier, as today.
+3. the host thread pins, then the sweep runs again ([cpu-pinning](cpu-pinning.md));
+4. tier memory placement reads the pool's live split plan — the pool is built before the tier, as today.
 
 ## Flags plumbing
 
-`--numa-card auto|off` (default `auto`) and `--numa-split off|on` (default `off`) follow the same chain as
-`--aux-cpus` (see [cpu-pinning](cpu-pinning.md)): options fields, parser and validation, help, `LoadRequest`,
-`ExpertTierSpec`, pool constructor. The decision lines are plain log lines — one line with the inputs and the
-decision when the restriction runs, one for the split's plan or its refusal — and the `auto flags:` line the server
-parses keeps its shape.
+`--numa-split off|on` (default `off`) follows the same chain as `--aux-cpus` (see [cpu-pinning](cpu-pinning.md)):
+options fields, parser and validation, help, `LoadRequest`, `ExpertTierSpec`, pool constructor. The decision line is
+a plain log line — one for the split's plan or its refusal — and the `auto flags:` line the server parses keeps its
+shape.
 
 ## Tests and the gate
 
-- Pure decisions on fake trees: node counting (memory-only nodes skipped), the restriction's condition matrix with
-  each refusal text, the split's refusal matrix (one node, three nodes, unbalanced, unpinned, promotion active), and
-  the sizing arithmetic.
+- Pure decisions on fake trees: node counting (memory-only nodes skipped), the split's refusal matrix (one node,
+  three nodes, unbalanced, unpinned, promotion active), and the sizing arithmetic.
 - Pool parity under the split: `pool_native_test`'s bitwise comparison against the serial reference, with the split's
   test mode (slice `j % 2`, no memory placement) — same rows, same math, byte-identical outputs.
 - A made-up two-node machine through the injected sysfs root: the split runs, the off switch wins, a one-node
   machine's worker count and cores are unchanged with the split code present.
 - Real machine, single node: every log line and every output identical to the split code being absent.
 - A/B on the dual-socket dev box (labeled with the GPU power limit): decode tokens/s and the per-layer pool time for
-  restriction off / on and split off / on. The numbers gate the defaults; greedy identity is the quality check, since
-  no kernel or reduction order changes — if numerics move at all, the paired PPL/KLD run decides.
+  split off / on. The numbers gate the default; greedy identity is the quality check, since no kernel or reduction
+  order changes — if numerics move at all, the paired PPL/KLD run decides.
