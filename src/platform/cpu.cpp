@@ -718,6 +718,8 @@ bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& w
     }
     closedir(d);
 
+    std::vector<int> target_cpus = cpus;   // sorted: what the comparison below reads
+    std::sort(target_cpus.begin(), target_cpus.end());
     int moved = 0;
     std::lock_guard<std::mutex> lk(placed_mu);
     for (int tid : tids) {
@@ -726,6 +728,7 @@ bool place_other_threads(const std::vector<int>& cpus, const std::vector<int>& w
         std::vector<int> cur;
         if (detail::get_tid_affinity(tid, mask, &cur) != 0) continue;
         if (cur.size() == 1 && workers.count(cur[0])) continue;   // pinned to one worker's CPU by somebody: not ours
+        if (cur == target_cpus) continue;   // already on exactly the target: nothing to move, nothing to remember
         detail::LinuxCpuSet original((int) mask.size() * 64);
         if (!original.set) continue;
         std::memcpy(original.set, mask.data(), mask.size() * sizeof(unsigned long));
