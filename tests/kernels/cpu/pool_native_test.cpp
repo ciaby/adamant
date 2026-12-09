@@ -1,13 +1,15 @@
 // tests/kernels/cpu/pool_native_test.cpp - the pool's multi-token native path against a serial reference.
 //
-//     build/pool_native_test [--bench]
+//     build/pool_native_test [--bench] [--slices]
 //
 // `run_split_multi_native` cuts a layer's experts into row ranges and hands them to the workers; whatever the
 // cut, every output row must be bitwise what one thread computes alone (the gate/up rows, the intermediate's
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and fails on the first differing word or untouched output.
-// `--bench` prints the time and rate of one layer of 15 experts.
+// `--bench` prints the time and rate of one layer of 15 experts.  `--slices` runs the same check under the NUMA
+// split's test mode: a made-up two-node machine where worker j sits on node j % 2, so every expert's rows divide
+// over the two slices and the outputs must still be bitwise identical.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -130,7 +132,12 @@ double now_ms() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+    bool bench = false, slices = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--bench") bench = true;
+        else if (a == "--slices") slices = true;
+    }
     if (!cpu::cpu_avx2_ok()) {
         std::printf("pool_native_test SKIPPED: this CPU lacks AVX2\n");
         return 0;
@@ -165,7 +172,13 @@ int main(int argc, char** argv) {
 
     const int hw = (int) std::thread::hardware_concurrency();
     const int W = std::max(3, std::min(15, hw - 1));
-    cpu::ExpertPool pool(W);
+    // the split's test mode: the made-up machine's node answers replace the OS's, so the plan runs anywhere
+    std::vector<int> split_nodes;
+    if (slices)
+        for (int i = 0; i < W; ++i) split_nodes.push_back(i % 2);
+    cpu::ExpertPool pool(W, cpu::PoolAffinity::All, true,
+                         slices ? basalt::platform::NumASplit::On : basalt::platform::NumASplit::Off, false,
+                         std::move(split_nodes));
     const float kSentinel = -1.2345e30f;
     const int ns[] = {1, 2, 3, 7, 15, 16, 33, 64, 96, 97, 130};
     int checked = 0, bad = 0;
@@ -239,7 +252,8 @@ int main(int argc, char** argv) {
                     }
         }
     }
-    std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+    std::printf("pool_native_test: %d runs over %zu formats%s, %d mismatches\n", checked, formats.size(),
+                slices ? " (slices)" : "", bad);
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {

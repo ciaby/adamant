@@ -23,6 +23,7 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/numa.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -97,9 +98,17 @@ public:
     /// processor inside its thread body and marks itself owned, so the aux sweep never moves it; a refused pin logs one
     /// warn and the worker floats.  `split_by_groups` re-pins the workers to its groups over the spawn pin.
     ///
+    /// `numa_split` plans the workers into one slice per memory node here, before any worker starts, and the plan is
+    /// never revised (see platform/numa.hpp): a running plan gives every slice its own claim head and its own park and
+    /// done counters, and a native batch's rows divide over the slices.  `tier_promotes` says the tier moves experts
+    /// between its slots, which the split refuses.  `split_nodes`, naming every worker, replaces the OS's node answers
+    /// for the decision - the test mode; the pool otherwise behaves identically.
+    ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool pinning = true);
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool pinning = true,
+                        platform::NumASplit numa_split = platform::NumASplit::Off, bool tier_promotes = false,
+                        std::vector<int> split_nodes = {});
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -111,7 +120,9 @@ public:
     int active_workers() const { return active_.load(std::memory_order_relaxed); }
     /// Change the active worker count live, clamped to 1..workers(); returns the count in effect.  The threads stay as
     /// created.  Host thread only, between batches: it waits for every worker to park first.  Work is split by the
-    /// active count, so a given count always cuts the same tasks, and outputs do not depend on the count.
+    /// active count, so a given count always cuts the same tasks, and outputs do not depend on the count.  Under a
+    /// running split the count clamps to the slice count (2) and up, and the cut falls across the slices by their
+    /// size: a slice with no active worker would never have its tasks claimed.
     int set_active_workers(int k);
     bool is_hybrid() const { return topo_.is_hybrid; }
     int p_cores() const { return topo_.p_cores; }
@@ -215,6 +226,21 @@ private:
     static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t limit);
     /// The grouped native batch (mode 9): `id` >= 0 a worker, -1 the host thread.
     void drain_groups(int id, uint32_t epoch);
+    /// The slice batch (mode 8 under a running split): `id` >= 0 a worker, -1 the host thread; each takes tasks of
+    /// its own slice's head alone - a slice never steals another's, so its reads stay on its node.
+    void drain_slices(int id, uint32_t epoch);
+    /// Task `i` of slice `s`: its gate/up part's rows within the slice's window of the expert's rows, the
+    /// expert's quantization on the last gate/up part, then its down part's rows.
+    void run_slice_task(int s, int i);
+    /// Publish a slice batch: reset each slice's done counter, store each slice head with its tasks under the epoch,
+    /// and give the shared head the epoch with no tasks, so only slice claims answer until the next idle batch.
+    uint32_t publish_slice_batch();
+    /// The threads a slice's part counts scale with: its active workers, plus the host when the host's core sits
+    /// on the slice's node.
+    int slice_threads(int s) const;
+    /// The progress a wait reads: the slices' done summed during a slice batch, `done_` otherwise.
+    uint32_t done_total() const;
+    uint32_t parked_total() const;
     /// Task i of group g's list: its gate/up parts of every expert, then its down parts.
     void run_group_task(int g, int i, uint32_t epoch);
     /// Before a down part of expert e: gate/up tasks of any group until e's intermediate is ready, then its `down_bytes`
@@ -298,6 +324,25 @@ private:
     };
     GroupHead ghead_[kMaxGroups];
     int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
+    // the NUMA split (platform/numa.hpp): the plan, and each slice's claim head and counters. The slices exist only
+    // when the plan runs; nothing else reads them, so an unsplit pool never touches a word here.
+    int n_slices_ = 0;
+    platform::NumASplitPlan split_;
+    std::vector<int> slice_of_, slice_rank_;   ///< per worker: its slice, and its rank inside it (id order)
+    int slice_workers_[2] = {0, 0};
+    int host_slice_ = -1;                      ///< the slice of the host's core, -1 when the OS does not name it
+    struct alignas(64) SliceHead {
+        std::atomic<uint64_t> h{0};
+    };
+    SliceHead shead_[2];
+    struct alignas(64) SliceCounters {
+        std::atomic<uint32_t> done{0};
+        std::atomic<uint32_t> parked{0};
+    };
+    SliceCounters scount_[2];
+    std::atomic<int> active_slice_[2];
+    int slice_gu_parts_[2] = {1, 1}, slice_d_parts_[2] = {1, 1}, slice_tail_[2] = {1, 1};
+    int slice_tasks_[2] = {0, 0};   ///< the tasks the last slice batch published, for the diagnostics
     /// part_row over `rows` rows with `tail` quarter-size parts at the end.
     static int part_row_tail(int part, int parts, int rows, int tail);
     // warming: per group its byte spans in the order they are read and the next one to claim
@@ -312,10 +357,10 @@ private:
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     int fused_gu_gran_ = 1, fused_d_gran_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
-    /// `fused_tail_` quarter-size ones.
-    int part_row(int part, int parts, int rows) const;
+    /// `tail` quarter-size ones.
+    int part_row(int part, int parts, int rows, int tail) const;
     /// Granularity-aligned variant for STQ/EXL3 (exact multiples of `gran`, single-block tail, zero empty tasks).
-    int part_row_gran(int part, int parts, int rows, int gran) const;
+    int part_row_gran(int part, int parts, int rows, int gran, int tail) const;
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
