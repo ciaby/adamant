@@ -137,6 +137,8 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `ple-row-cache` | engine | 行数 | 1048576（`0` = 关闭） | Qwen4-35B-A3B。已取回 n-gram 行的有界缓存，每行 90 字节。 |
 | `ple-inflight` | engine | 整数，至少 1 | 256 | Qwen4-35B-A3B。`ple-io direct` 下 n-gram 表未完成的 SSD 读取数。 |
 | `expert-cache` | engine | `auto` 或数量 | `auto` | 保留在 VRAM 中的专家块。`auto` 取权重、session 与保留量之后装得下的部分。数量被精确遵守，否则启动被拒绝并给出一行消息（装得下的量、空闲 VRAM、保留量）；它从不被裁剪。 |
+| `no-pool-pinning` | engine | 开关 | 关 | CPU 池的工作线程与宿主线程默认固定到各自的核心的；开启时它们随 OS 放置浮动，如同没有固定之时。[CPU 固定](../zh/architecture/cpu-pinning.md) |
+| `aux-cpus` | engine | `off`、`auto` 或 CPU 列表 | `off` | 引擎的其余线程（驱动、拷贝、loader）运行之处：`auto` 取宿主核心的 SMT 兄弟线程与整个空闲核心，不与工作线程共享；形如 `24,26,30-31` 的列表照单接收，减去池的 CPU。[CPU 固定](../zh/architecture/cpu-pinning.md) |
 | `ram-reserve-mib` | engine | MiB | 2048 | 留给系统其余部分的空闲 RAM。专家层取引擎自身主机缓冲之上多于它的部分，服务的 RAM 守卫守住它。`0` 不保留任何东西并关闭守卫。[内存下限](../running.md#内存下限) |
 | `adapt-every` | engine | 窗口数 | 服务器上 1，`gpu-mode split` 时 4（`0` = 关闭） | 仅 Flash-Next。每 N 个窗口做一次自适应轮。[自适应层](adaptive.md) |
 | `adapt-swaps` | engine | 整数 | 96（`0` = 关闭） | 仅 Flash-Next。一轮最多换入主 GPU 的专家数。[自适应层](adaptive.md) |

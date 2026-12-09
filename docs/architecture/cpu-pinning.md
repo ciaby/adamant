@@ -17,8 +17,8 @@ still calls it. This design puts pinning back, with the guards Strata's measurem
 - `pin_current_thread(int cpu)` — pins the calling thread to one logical processor. Linux: `sched_setaffinity` on self
   through the sized-mask helpers already in `src/platform/affinity_linux.hpp`. Windows: `SetThreadGroupAffinity` on
   self, false when the cpu names no group or the OS refuses.
-- `place_other_threads(const std::vector<int>& cpus)` — moves every thread of the process that is not marked owned to
-  `cpus`. Linux: walk `/proc/self/task`, skip the owned tids and dead tids, `pthread_setaffinity_np` the rest. Windows:
+- `place_other_threads(cpus, worker_cpus)` — moves every thread of the process that is not marked owned to `cpus`.
+  Linux: walk `/proc/self/task`, skip the owned tids and dead tids, `pthread_setaffinity_np` the rest. Windows:
   no thread enumeration exists there, so the body places nothing and returns false; engine-created threads pin
   themselves and driver threads keep the OS mask.
 
@@ -34,16 +34,19 @@ never handed out). A refused pin logs one warn line and the worker runs unpinned
 `split_by_groups` today. `set_active_workers` leaves threads as created, so a pin survives it; an inactive worker keeps
 its core and claims nothing.
 
-The host thread pins itself to `topo_.host_core` once, at engine start-up, before the pool is built. The reservation is
-a fiction unless the host is actually put there: the host drains jobs itself between batches, and a host that floats
-lands on a worker's core and preempts it.
+The host thread pins itself to `topo_.host_core` once, at engine start-up, after the pool is built: the pool's
+affinity resolution names the reserved core, and the thread that goes on to run the loop claims it. The reservation
+is a fiction unless the host is actually put there: the host drains jobs itself between batches, and a host that
+floats lands on a worker's core and preempts it.
 
 Ordering at start-up, and it matters:
 
 1. the NUMA restriction ([numa](numa.md)) narrows the process mask — it runs before any thread exists;
-2. the pool is built; its workers pin at spawn;
-3. the host thread pins to `host_core`;
-4. `--aux-cpus` is configured (it snapshots the allowed CPUs before anything else moves) and sweeps.
+2. `--aux-cpus` is configured: the set is resolved and remembered before the start spawns anything, so the threads
+   that place themselves land on it from their first statement;
+3. the pool is built; its workers pin at spawn;
+4. the host thread pins to `host_core`, and the sweep runs again — it catches what the start spawned beside the
+   pool, the CUDA driver's threads above all.
 
 The grouped mode (`split_by_groups`, hy4flash's L3 groups) re-pins the workers after `wait_parked` and wins over the
 spawn pin; the two never fight over the same thread twice in one batch. A shared pool (a split card's second tier) is
@@ -59,10 +62,10 @@ one pool: its workers are pinned once.
 - `LIST` (for example `24,26,30-31`) is taken as given, minus the host's and the workers' CPUs, restricted to the CPUs
   the process may run on. A list the process may not use is a parse error.
 
-Threads the engine creates call `pin_current_thread` as their first statement: the loader's transient fill threads, the
-tier copy threads, the prefill helpers, the conversation copy. The sweep catches what nobody marks — the CUDA driver's
-threads above all — at start-up and, for the server, at every request, so a thread the driver spawns mid-run still ends
-up on the aux set.
+Threads the engine creates call `place_current_thread` — pin to the next CPU of the set, round-robin — as their first
+statement: the loader's transient fill threads, the tier copy threads, the prefill helpers, the conversation copy. The
+sweep catches what nobody marks — the CUDA driver's threads above all — at start-up and, for the server, at every
+request, so a thread the driver spawns mid-run still ends up on the aux set.
 
 ## Interactions
 
