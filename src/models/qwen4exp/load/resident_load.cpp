@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/numa.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -68,7 +69,16 @@ int resident_load(Context& context) {
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
-            const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
+            uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
+            // With the split running, the figure the tier is sized against is what an even spread would find: the
+            // smallest node's free memory times the node count, bounded by the global figure.  It only lowers.
+            if (context.pool && context.pool->split_plan().runs && avail > 0) {
+                const int nodes = basalt::platform::numa_node_count();
+                std::vector<long long> node_free(nodes > 0 ? (size_t) nodes : (size_t) 0);
+                for (int i = 0; i < nodes; ++i) node_free[(size_t) i] = basalt::platform::numa_node_mem_free(i);
+                const long long target = basalt::platform::numa_split_mem_target(node_free, (long long) avail);
+                if (target >= 0 && (uint64_t) target < avail) avail = (uint64_t) target;
+            }
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t physical = std::min(total > 0 ? total : avail, cgroup);

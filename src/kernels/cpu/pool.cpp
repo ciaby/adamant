@@ -218,6 +218,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
             for (int i = 0; i < n_; ++i) {
                 const int s = slice_of_[(size_t) i];
                 slice_rank_[(size_t) i] = slice_workers_[(size_t) s]++;
+                if (slice_rank_[(size_t) i] == 0) slice_first_cpu_[(size_t) s] = worker_cpu_[(size_t) i];
                 active_slice_[(size_t) s].store(slice_workers_[(size_t) s]);
             }
             const int hnode = platform::cpu_numa_node(topo_.host_core);

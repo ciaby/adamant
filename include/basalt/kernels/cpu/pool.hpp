@@ -129,6 +129,11 @@ public:
     int p_threads() const { return topo_.p_threads; }
     int e_cores() const { return topo_.e_cores; }
     PoolAffinity affinity() const { return affinity_; }
+    /// The split plan the constructor decided: `runs` is false when the split does not run.  The tier's memory
+    /// placement reads the live plan from here - the pool is built before the tier, as everywhere.
+    const platform::NumASplitPlan& split_plan() const { return split_; }
+    /// The logical processor of slice `s`'s first worker, -1 when the slice has no worker: a slice's first toucher.
+    int slice_first_cpu(int s) const { return s >= 0 && s < 2 ? slice_first_cpu_[(size_t) s] : -1; }
 
     /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
     /// The batch paths take turns: the protocol holds ONE batch at a time, so a pool shared by two tiers
@@ -330,6 +335,7 @@ private:
     platform::NumASplitPlan split_;
     std::vector<int> slice_of_, slice_rank_;   ///< per worker: its slice, and its rank inside it (id order)
     int slice_workers_[2] = {0, 0};
+    int slice_first_cpu_[2] = {-1, -1};        ///< each slice's first worker's processor, -1 when it has none
     int host_slice_ = -1;                      ///< the slice of the host's core, -1 when the OS does not name it
     struct alignas(64) SliceHead {
         std::atomic<uint64_t> h{0};
