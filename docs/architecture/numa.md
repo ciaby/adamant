@@ -53,11 +53,11 @@ pick up short work, the gate/up-then-quantize-then-down dependency per expert th
 both slices' parts are in the one batch, so the per-expert ready flag works across slices unchanged.
 
 Each slice gets its own claim head: an `alignas(64)` block with the pool's existing packed `epoch << 32 | njobs << 16
-| index` word and the same epoch-tagged CAS (the grouped mode's `ghead_`/`claim_from` is the working pattern). A batch
-stores every slice head with its epoch and leaves the shared head alone; a worker claims its own slice first, then the
-shared head — the epoch tag makes the wrong family's claim fail, so no worker reads the mode. Park and done are
-counted per slice and summed for `wait_parked` and `wait_done`; the diagnostics dump and both stall messages carry the
-per-slice counters.
+| index` word and the same epoch-tagged CAS (the grouped mode's `ghead_`/`claim_from` is the working pattern). A slice
+batch stores every slice head with its epoch and gives the shared head the epoch with no tasks — only the slices'
+claims answer during it, and an idle batch still claims through the shared head. A slice's workers claim their own
+slice alone: a slice never steals another's, so its reads stay on its node. Park and done are counted per slice and
+summed for `wait_parked` and `wait_done`; the diagnostics dump and both stall messages carry the per-slice counters.
 
 The grouped L3 mode and the split do not run together: grouped mode re-pins the workers per L3 group, which is a
 different partition of the same threads.
@@ -80,8 +80,8 @@ follows the touching thread at run granularity:
    freezes the placement: registered and locked pages are unmigratable, and the balancing scanner skips them.
 
 After registration the engine samples pages per slice with a `move_pages` query and logs each node's share; under
-95% on the intended node it logs that the split runs with remote reads, with the cause it could see (the paced loop
-stopped early, the registration refused, a toucher's pin failed).
+95% on the intended node it logs that the split runs with remote reads, with the cause it could see (a faulting
+thread was not pinned, the layout did not name the blobs).
 
 ### Sizing
 
@@ -93,7 +93,8 @@ would find. It only lowers the number; it never refuses and never caps.
 
 The host-VMM allocation path already places host memory on the current adapter's host NUMA node
 (`CU_MEM_LOCATION_TYPE_HOST_NUMA`), so allocation is node-aware there today. The detection seam has a Windows body
-(`RelationNumaNode`), but the split is Linux-tested only; on Windows it stays off until someone measures it there.
+(`RelationNumaNode`), but the split is Linux-tested only; on Windows it stays off until someone measures it there,
+and the engine says so when the flag is on.
 
 ## Ordering
 
