@@ -397,9 +397,16 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
+// The cluster-dims attribute only parses for sm_90 targets; below that the same kernel runs one block per tile (the launch
+// guards pick grid.z accordingly), so the attribute is compiled out.
+#if BASALT_CUDA_CC >= 90
+#define GP_CLUSTER_DIMS __cluster_dims__(1, 1, GP_S)
+#else
+#define GP_CLUSTER_DIMS
+#endif
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
-__global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+__global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
