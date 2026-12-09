@@ -64,7 +64,7 @@ uint64_t fnv1a(const void* p, size_t bytes) {
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
     if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
-        int dev = 0, major = 0;
+        int dev = 0, major = 0, minor = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
@@ -72,6 +72,14 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                         fmt == 3 ? "nvfp4" : "q4_0",
                         (long long) ctx, major);
             return 0;
+        }
+        if (fmt == 3) {   // the NVFP4 prompt kernel's E2M1 fragments are Blackwell's; below 12.0 it is not dispatched
+            ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "cc");
+            if (major < 12) {
+                std::printf("SKIP nvfp4 ctx %lld: the NVFP4 prompt kernel needs compute capability 12.0 (this device: %d.%d)\n",
+                            (long long) ctx, major, minor);
+                return 0;
+            }
         }
     }
     const k::QsaShapes s = k::qsa_real_shapes();
