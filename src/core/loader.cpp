@@ -766,8 +766,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         const int n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
         std::vector<std::thread> pool;
         for (int i = 1; i < n; ++i)
-            pool.emplace_back([&work, i, &tasks, &next] {   // transient fill threads place themselves off the pool's cores
-                basalt::platform::place_current_thread();
+            pool.emplace_back([&work, i, &tasks, &next] {   // the fill threads do the load's heavy work: owned, floating, never swept
+                basalt::platform::mark_thread_owned();
                 work(i, tasks, next);
             });
         work(0, tasks, next);   // the caller stays: it is the engine's host thread, pinned at start-up

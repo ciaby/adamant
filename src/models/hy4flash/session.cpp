@@ -2903,7 +2903,7 @@ private:
         }
         n_cpu_exp_ += (int64_t) s.jobs.size();
         s.th = std::thread([this, tl, &s, L, tc = now_ms()] {
-            basalt::platform::place_current_thread();   // the prefill helper places itself off the pool's cores
+            basalt::platform::mark_thread_owned();   // heavy work beside the pool: owned, floating, never swept
             const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
             for (size_t i = 0; i < s.act_tokens.size(); ++i)
                 kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) s.act_tokens[i] * L, cpu_act_ + i * kernels::cpu::kNativeActBytes);
