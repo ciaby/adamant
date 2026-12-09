@@ -261,6 +261,30 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     return topo;
 }
 
+std::vector<int> allowed_cpus() {
+    // The OS's processor set, read as the topology reads it: every logical processor of every core it names.
+    std::vector<int> cpus;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return cpus;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return cpus;
+    std::vector<bool> seen(1u << 20, false);
+    for (const char *p = buf.data(), *end = buf.data() + len; p < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore)
+            for (WORD g = 0; g < e->Processor.GroupCount; ++g)
+                for (int bit = 0; bit < 64; ++bit)
+                    if (e->Processor.GroupMask[g].Mask & (KAFFINITY(1) << bit))
+                        seen[(size_t) e->Processor.GroupMask[g].Group * 64 + bit] = true;
+        p += e->Size;
+    }
+    for (size_t c = 0; c < seen.size(); ++c)
+        if (seen[c]) cpus.push_back((int) c);
+    return cpus;
+}
+
 CpuInfo cpu_info() {
     CpuInfo info;
     char name[256] = {};
@@ -537,6 +561,13 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
     }
     return topo;
+}
+
+std::vector<int> allowed_cpus() {
+    std::vector<unsigned long> mask;
+    std::vector<int> cpus;
+    if (detail::get_thread_affinity(mask, &cpus) != 0) return {};
+    return cpus;   // the query lists them in order already
 }
 
 CpuInfo cpu_info() {

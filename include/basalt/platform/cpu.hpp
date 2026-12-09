@@ -17,6 +17,10 @@ enum class CpuAffinity {
     All,       ///< The default: one worker per physical core in the OS's order, without hybrid distinction
 };
 
+/// Where the engine's threads that are not the pool's go (`--aux-cpus`): Off leaves them where the OS places them
+/// (the default), Auto takes what `derive_aux_cpus` derives, List takes the operator's CPUs.
+enum class AuxCpus { Off, Auto, List };
+
 struct CpuTopology {
     bool is_hybrid = false;
     int p_cores = 0;                ///< Physical performance cores
@@ -58,6 +62,11 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 /// Parses "24,26,30-31" into a sorted, deduplicated CPU list. False on an empty name, a malformed token, a
 /// negative CPU, or one past the largest the kernel lists (2^20).
 bool parse_cpu_list(const std::string& text, std::vector<int>& cpus);
+
+/// The logical processors this process may run on, sorted. Linux answers with the process's own affinity mask;
+/// Windows with the OS's processor set, as the topology reads it (a self-imposed process mask is not modelled
+/// there). Empty when the OS does not say.
+std::vector<int> allowed_cpus();
 
 /// The CPUs the engine's other threads go to, pure: the host core's SMT siblings first, then every CPU of a
 /// physical core that no worker and not the host sits on, each list sorted. A CPU whose core the OS does not

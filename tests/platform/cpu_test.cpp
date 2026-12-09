@@ -53,6 +53,18 @@ int main() {
         const CpuTopology t = detect_cpu_topology(false, a);
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
+    {   // allowed_cpus
+        const std::vector<int> allowed = allowed_cpus();
+        bool sorted_unique = !allowed.empty();
+        for (size_t i = 1; i < allowed.size(); ++i) sorted_unique &= allowed[i - 1] < allowed[i];
+        check(sorted_unique, "the allowed CPUs come sorted and deduplicated");
+        const int here = current_cpu();
+        check(here < 0 || std::find(allowed.begin(), allowed.end(), here) != allowed.end(),
+              "the processor this thread runs on is one it may run on");
+        bool covers = true;
+        for (int c : all.worker_cores) covers &= std::find(allowed.begin(), allowed.end(), c) != allowed.end();
+        check(covers, "every worker core is one the process may run on");
+    }
     {   // parse_cpu_list
         std::vector<int> cpus;
         check(parse_cpu_list("24,26,30-31", cpus) && (cpus == std::vector<int>{24, 26, 30, 31}),
