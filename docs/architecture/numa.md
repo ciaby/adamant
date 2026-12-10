@@ -75,7 +75,8 @@ twice as fast as base pages, and `cuMemHostRegister` does not split them. Making
 rearranging the arena into per-slice partial blobs, but the GPU cache fill, the prefill gather, the loan, the peer
 and the RAM homes all copy a whole blob's contiguous bytes and would read the wrong layout; the only slice-pure
 layout that keeps them working assigns whole experts to slices, trading the row split's guaranteed balance for
-per-expert variance. Huge pages stay off under the split. The pages are then placed by first touch, not `mbind` —
+per-expert variance. Huge pages stay off under the split — upstream converges: Strata advises `MADV_NOHUGEPAGE` on
+its NUMA arena for the same reason. The pages are then placed by first touch, not `mbind` —
 binding ~100k ranges would split the arena into more VMAs than `vm.max_map_count` allows, and Strata's measurement
 is that first touch follows the touching thread at run granularity:
 
