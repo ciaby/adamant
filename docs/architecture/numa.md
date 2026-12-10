@@ -72,8 +72,9 @@ included, and is only taken after it is measured. The pages are then placed by f
 would split the arena into more VMAs than `vm.max_map_count` allows, and Strata's measurement is that first touch
 follows the touching thread at run granularity:
 
-1. one helper thread per slice, each pinned to its slice's first core, faults in its slice's page ranges (a byte per
-   4 KiB page) before the loader writes;
+1. one helper thread per slice, each pinned to its slice's first core, faults in its slice's page ranges before the
+   loader writes — a byte per 4 KiB page, and the byte is written, not read: a read fault on a fresh anonymous page
+   maps the shared zero page and allocates no page;
 2. the loader's fill threads copy the pack bytes into the already-resident pages — a copy into a resident page never
    migrates it;
 3. the ordinary registration (`cudaHostRegister`, or the lock fallback) then pins the pages where they are, which

@@ -964,9 +964,10 @@ void FileExpertSource::fault_complement_slices(const kernels::cpu::ExpertPool& p
         }
     }
     // One helper per slice, pinned to its slice's first core, faults a byte per page of its ranges before the pass
-    // fills them: a copy into a resident page never migrates it.
+    // fills them: a copy into a resident page never migrates it.  The byte is written, not read: a read fault on a
+    // fresh anonymous page maps the shared zero page and allocates nothing, so a read would place no page.
     const uint64_t page = (uint64_t) basalt::platform::page_bytes();
-    const uint8_t* arena = (const uint8_t*) complement_arena_;
+    uint8_t* arena = (uint8_t*) complement_arena_;
     uint64_t faulted[2] = {0, 0};
     std::thread helpers[2];
     for (int s = 0; s < 2; ++s) {
@@ -980,8 +981,7 @@ void FileExpertSource::fault_complement_slices(const kernels::cpu::ExpertPool& p
             uint64_t n = 0;
             for (const auto& r : ranges[(size_t) s])
                 for (uint64_t at = r.first / page * page; at < r.second; at += page) {
-                    const volatile uint8_t b = arena[at];   // fault the page in; the fill overwrites the byte
-                    (void) b;
+                    arena[at] = 0;   // fault the page in on this thread's node; the fill overwrites the byte
                     ++n;
                 }
             faulted[(size_t) s] = n;

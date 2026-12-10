@@ -280,8 +280,9 @@ public:
         bool numa_placement = false);
     bool finish_complement(bool unbuffered, std::string& err);
     /// The split's placement, before the pass fills the copy: each slice's helper thread, pinned to its slice's
-    /// first core, faults its slice's page ranges of the complement (a byte per page) - a copy into a resident page
-    /// never migrates it.  A no-op when the split does not run or the layout does not name the blobs.
+    /// first core, faults its slice's page ranges of the complement - a byte per page, written, since a read fault
+    /// maps the zero page and allocates none - and a copy into a resident page never migrates it.  A no-op when the
+    /// split does not run or the layout does not name the blobs.
     void fault_complement_slices(const kernels::cpu::ExpertPool& pool);
     /// After the copy's reads have landed and registered: sample each slice's pages and log where they landed;
     /// under 95% on the slice's node it says the split runs with remote reads.  A no-op when the split does not run.
