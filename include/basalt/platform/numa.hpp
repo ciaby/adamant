@@ -12,9 +12,10 @@
 
 namespace basalt::platform {
 
-/// `--numa-split` as the operator leaves it: Off (the default) lets the OS place the tier's memory, On plans the
-/// pool's workers into one slice per memory node when the pool is built.
-enum class NumASplit { Off, On };
+/// `--numa-split` as the operator leaves it: Auto (the default) plans the pool's workers into one slice per memory
+/// node when the pool is built and stays off, without a line, when the machine or the model does not allow it; On
+/// forces the plan and says why it cannot run; Off never plans.
+enum class NumASplit { Off, Auto, On };
 
 /// The memory nodes that have at least one processor: a node whose cpulist holds no digit is a memory-only node
 /// (CXL and friends) and does not count. 0 when the OS does not say.

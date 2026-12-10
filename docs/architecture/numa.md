@@ -3,12 +3,14 @@
 [简体中文](../zh/architecture/numa.md) — the thread-pinning side is [cpu-pinning](cpu-pinning.md).
 
 On a machine with two or more memory nodes the engine places the tier's memory deliberately against its readers
-instead of letting first touch decide. One mechanism, opt-in:
+instead of letting first touch decide. One mechanism:
 
-- **NUMA split** — `--numa-split on`, default off. The pool's workers divide into one slice per node, each slice
+- **NUMA split** — `--numa-split auto`, the default. The pool's workers divide into one slice per node, each slice
   computes a row range of every expert, and the tier's memory is placed per slice so a slice reads its own node.
   Every core stays active: the split divides the workers over the nodes they already sit on, it confines nothing.
-  Opt-in because Strata's own benches record it winning on one two-socket box and losing on another.
+  Auto splits when the machine and the model allow it — pinned workers spanning exactly two nodes with balanced
+  slices, and a tier that keeps its slots — and stays off without a line when they do not.  `on` forces the plan
+  and says why it cannot run; `off` never plans.
 
 The kernel's automatic NUMA balancing is not tuned here (no `MPOL_LOCAL`, no `numa_balancing` seam). That is a
 deliberate exclusion: the tier's pages are driver-registered or locked once they land, which makes them unmigratable
@@ -32,8 +34,8 @@ made-up machine (fake sysfs tree, mock core lists) and asserts the plan and the 
 
 ## NUMA split
 
-`--numa-split on`, decided once when the pool is built, before any worker starts, never revised. The decision refuses,
-with its reason, when:
+Decided once when the pool is built, before any worker starts, never revised.  The refusal is logged when the
+operator forced the flag (`--numa-split on`); auto stays silent.  The decision refuses when:
 
 - the pool's threads are not pinned (a slice is meaningless on a floating thread) — checked first: pinning is
   what makes the node map exist at all;
@@ -107,10 +109,10 @@ and the engine says so when the flag is on.
 
 ## Flags plumbing
 
-`--numa-split off|on` (default `off`) follows the same chain as `--aux-cpus` (see [cpu-pinning](cpu-pinning.md)):
+`--numa-split off|auto|on` (default `auto`) follows the same chain as `--aux-cpus` (see [cpu-pinning](cpu-pinning.md)):
 options fields, parser and validation, help, `LoadRequest`, `ExpertTierSpec`, pool constructor. The decision line is
-a plain log line — one for the split's plan or its refusal — and the `auto flags:` line the server parses keeps its
-shape.
+a plain log line — one for the split's plan, and a refusal's one only when the flag was forced (`on`) — and the
+`auto flags:` line the server parses keeps its shape.
 
 ## Tests and the gate
 

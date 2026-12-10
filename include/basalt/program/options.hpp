@@ -42,9 +42,10 @@ struct CommonOptions {
     basalt::kernels::cpu::PoolAffinity pool_affinity = basalt::kernels::cpu::PoolAffinity::Auto;
     /// --no-pool-pinning: the pool's workers and the host thread float where the OS places them, as before pinning
     bool pool_pinning = true;
-    /// --numa-split on|off: the pool's workers divide into one slice per memory node and the tier's memory is
-    /// placed per slice; off by default (Strata's own benches won it on one two-socket box and lost on another)
-    basalt::platform::NumASplit numa_split = basalt::platform::NumASplit::Off;
+    /// --numa-split off|auto|on: the pool's workers divide into one slice per memory node and the tier's memory is
+    /// placed per slice; auto by default - it splits when the workers pin, span exactly two nodes with balanced
+    /// slices and the tier keeps its slots, and stays off without a line when they do not
+    basalt::platform::NumASplit numa_split = basalt::platform::NumASplit::Auto;
     /// --aux-cpus off|auto|LIST: where the engine's other threads run; the CPUs of the List form, validated against
     /// the ones the process may run on at parse time
     basalt::platform::AuxCpus aux_cpus = basalt::platform::AuxCpus::Off;

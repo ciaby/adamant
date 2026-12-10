@@ -195,9 +195,11 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
     if (pinning_)
         for (int i = 0; i < n_ && i < (int) topo_.worker_cores.size(); ++i)
             worker_cpu_[(size_t) i] = topo_.worker_cores[(size_t) i];
-    // The split's decision, before any worker starts and never revised: one log line for the plan or the refusal.
+    // The split's decision, before any worker starts and never revised: one log line for the plan, and a refusal's
+    // line only when the operator forced the flag - auto stays silent when the machine or the model does not allow it.
     // the test's node list stands in for the OS's answers, so it runs the plan on any platform
-    if (numa_split == platform::NumASplit::On && (platform::numa_split_usable() || !split_nodes.empty())) {
+    const bool forced = numa_split == platform::NumASplit::On;
+    if (numa_split != platform::NumASplit::Off && (platform::numa_split_usable() || !split_nodes.empty())) {
         std::vector<int> nodes;
         if (!split_nodes.empty()) {
             nodes = split_nodes;
@@ -225,10 +227,10 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
             host_slice_ = hnode == split_.nodes[0] ? 0 : hnode == split_.nodes[1] ? 1 : -1;
             basalt::log::info("basalt", "--numa-split: %d workers split %d/%d over nodes %d and %d", n_,
                               slice_workers_[0], slice_workers_[1], split_.nodes[0], split_.nodes[1]);
-        } else {
+        } else if (forced) {
             basalt::log::warn("basalt", "--numa-split: %s", split_.refusal.c_str());
         }
-    } else if (numa_split == platform::NumASplit::On) {
+    } else if (forced) {
         basalt::log::warn("basalt", "--numa-split: not measured on this platform, the split stays off");
     }
     threads_.reserve((size_t) n_);
