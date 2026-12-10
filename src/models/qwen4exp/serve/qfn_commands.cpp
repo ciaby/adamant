@@ -43,18 +43,21 @@ bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vec
     if (!m.is_open()) m.open((int) g.n_layers, (int) g.n_expert);
     total = m.total();
     const bool ram_ok = srcp == &src && src.complement_ready(), arena = srcp != &src;
-    homes.clear();
-    for (const int32_t p : m.pairs()) {
-        const int64_t l = p / g.n_expert, e = p % g.n_expert;
-        bool on_gpu = (size_t) p < host_res.size() && host_res[(size_t) p] >= 0;
-        for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
-        bool on_peer = peer.valid() && peer.has(l, e);
-        for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
-        homes.push_back((uint8_t) (on_gpu ? basalt::core::ExpertHome::Vram : on_peer ? basalt::core::ExpertHome::Peer
-                                   : arena || (ram_ok && src.has_resident(l, e)) ? basalt::core::ExpertHome::Ram
-                                                                                 : basalt::core::ExpertHome::File));
-    }
-    m.take(routed);
+    std::vector<uint8_t> pair_home((size_t) total);
+    for (int l = 0; l < (int) g.n_layers; ++l)
+        for (int e = 0; e < (int) g.n_expert; ++e) {
+            const int64_t p = (int64_t) l * g.n_expert + e;
+            bool on_gpu = (size_t) p < host_res.size() && host_res[(size_t) p] >= 0;
+            for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
+            bool on_peer = peer.valid() && peer.has(l, e);
+            for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
+            pair_home[(size_t) p] = (uint8_t) (on_gpu ? basalt::core::ExpertHome::Vram : on_peer ? basalt::core::ExpertHome::Peer
+                                               : arena || (ram_ok && src.has_resident(l, e)) ? basalt::core::ExpertHome::Ram
+                                                                                             : basalt::core::ExpertHome::File);
+        }
+    std::vector<uint32_t> lookups;
+    m.take(lookups);
+    basalt::core::expert_map_build(pair_home, lookups, homes, routed);
     return true;
 }
 
