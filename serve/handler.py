@@ -602,10 +602,20 @@ def make_handler(target: Service | Router):
                                             "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
                 shown = router.shown()
                 load = shown.load_progress()
-                self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                                 "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                                 "percent": load.get("percent") if load else None, "swap": router.swap_status()})
+                body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                        "images": shown.vision is not None, "api_key": bool(shared.api_key),
+                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                        "percent": load.get("percent") if load else None, "swap": router.swap_status()}
+                if shown.loading and getattr(shared, "health_loading_503", False):
+                    # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
+                    pct = body["percent"]
+                    message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
+                        (load or {}).get("kind"), "loading the model's weights")
+                    return self._json(503, {**body, "status": "loading",
+                                            "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
+                                            "message": message},
+                                      {"Retry-After": str(RETRY_AFTER_S)})
+                self._json(200, body)
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return
@@ -694,7 +704,7 @@ def make_handler(target: Service | Router):
                     self._take_turn()
                     router.load(self.svc)
                     self._json(200, {"status": "loaded"})
-                except (GpuBusy, EngineDied) as e:
+                except (GpuBusy, EngineStuck, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 except ClientGone:
                     pass
@@ -928,7 +938,7 @@ def make_handler(target: Service | Router):
             try:
                 if not router.multi:
                     svc.wait_load()                          # a load in progress is waited for, not refused
-            except (GpuBusy, EngineDied) as e:
+            except (GpuBusy, EngineStuck, EngineDied) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
@@ -1227,8 +1237,9 @@ def make_handler(target: Service | Router):
                 self.svc.foreign_compaction_noted = True
                 print("[server] warning: /v1/responses skipped compaction history it cannot decode", flush=True)
             tools, names, skipped = responses_api.request_tools(req)
+            tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
             try:
-                tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+                tools, force = forced_call(choice, tools, self.svc.dialect.forced_opening)
             except ValueError as e:
                 raise ResponsesError(str(e), "tool_choice") from None
             kw = responses_api.template_kwargs(req)
@@ -1242,7 +1253,7 @@ def make_handler(target: Service | Router):
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             try:
                 req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                    tools, req.get("tool_choice"), req.get("tools"), responses_api.text_format(req)))
+                    tools, choice, req.get("tools"), responses_api.text_format(req)))
             except ValueError as e:
                 raise ResponsesError(str(e), "grammar") from None
             noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
@@ -1330,7 +1341,7 @@ def make_handler(target: Service | Router):
             for k in ("temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty",
                       "repetition_penalty", "penalty_last_n", "seed", "tfs", "typical", "top_a",
                       "xtc_threshold", "xtc_probability", "dynatemp_min", "dynatemp_max", "dynatemp_exponent",
-                      "smoothing_factor", "smoothing_curve"):
+                      "smoothing_factor", "smoothing_curve", "thinking_temperature"):
                 v = g(k)
                 if v is not None:
                     s[k] = v

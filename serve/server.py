@@ -369,6 +369,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if missing:                                     # the tokenizer is built at the first request: a pack without
             raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
                              else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+        try:
+            import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
+        except ModuleNotFoundError as e:
+            raise ModelError(f"the tokenizer needs the Python package {e.name} "
+                             f"({sys.executable} -m pip install -r requirements.txt)") from None
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)
@@ -577,6 +582,7 @@ def main() -> int:
     if a.max_payload_mib < 1:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
     shared.max_payload = a.max_payload_mib << 20
+    shared.health_loading_503 = a.health_loading == "503"
     if a.api_key_file:
         if a.api_key:
             print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)

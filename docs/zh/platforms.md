@@ -23,7 +23,8 @@ Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelac
 - R580 分支或更新的 NVIDIA 驱动。归档用 CUDA 13.0.2 构建，其 Linux 最低版本是 580.95.05；NVIDIA 自 13.0 起不再给出
   Windows 最低版本，所以在 Windows 上请用较新的驱动。
   Linux 上 615.71.09 之前的 615 构建让每个回复无休止地循环：若输出循环或看起来乱码，先更新驱动再做其他事。
-- 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。
+- 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。没有它们，`basalt.exe` 会立即退出，没有任何
+  消息，退出码 -1073741515（0xC0000135，找不到 DLL）。
 - Linux 归档需要 glibc 2.38 与提供 `GLIBCXX_3.4.32`（GCC 13 的）的 libstdc++。两者都构建于
   Ubuntu 24.04，所以不会在 Ubuntu 22.04（glibc 2.35）上启动，并以
   `version 'GLIBC_2.38' not found` 与 `version 'GLIBCXX_3.4.32' not found` 失败。在这样的主机上从源码构建，或使用

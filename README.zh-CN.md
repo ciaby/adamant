@@ -68,7 +68,7 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt", "gpu": "0", "kv": "int8" }],
+  "models": [{ "alias": "qwen4", "model": "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.basalt", "gpu": "0", "kv": "int8" }],
   "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true },
   "server": { "port": 8080 }
 }

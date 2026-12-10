@@ -55,6 +55,7 @@ Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 
 - 仓库里不放笔记、草稿文件或生成的报告。
 - 文档：单个文件不超过 300 行；更长的主题拆成一个文件夹里的多个文件；文档保持简短、无状态、不重复。网页 UI 文案使用正确的大小写（"Adamant"），且不使用长破折号。
 - 文档是双语文档：每个英文文档都有一个简体中文对应文件（`docs/` 镜像到 `docs/zh/`，另有 `README.zh-CN.md`、`CONTRIBUTING.zh-CN.md`），在顶部互相链接。一对文件要在同一个 commit 里一起改。完整规则见 `AGENTS.md`。
+- **Agent 写的 PR 必须完整使用模板。** 撰写 PR 描述的 AI agent 要读取 `.github/PULL_REQUEST_TEMPLATE.md` 并按顺序填写每一节。改动没有触及的节写“n/a”并说明原因；不要删除这些节，也不要用自己写的摘要替换模板。
 - PR 描述要列出：改了什么、一致性测试结果、microbench 和 `basalt-bench` 的前后对比（注明功耗限制），以及质量检查结果。要链接或附上底层证据；仅有 summary 结论不够。
 - 性能证据包括候选与基线的 revision、命令与配置、按运行顺序的 ABBA 测量、功耗限制与专家放置，外加原始输出或可持久保存的产物链接。
 - 对改变了数值的改动，要包含完整的质量套件结果（不只是 `--smoke`）：确切命令、候选与基线的 revision、参考的名称与校验和、平均 KLD、top-1 一致率与带误差棒的 PPL 比值，外加原始输出或可持久保存的产物链接。[Basalt 质量数据集](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main)与 [KLD bases 数据集](https://huggingface.co/datasets/jesdga/basalt-kld-bases)持有已发布的质量数据与参考基。

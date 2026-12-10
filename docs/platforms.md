@@ -25,7 +25,8 @@ They hold no CUDA libraries and no Python environment. Needs:
   publishes no Windows minimum since 13.0, so use a current driver there.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
+- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows). Without them `basalt.exe` exits at
+  once with no message and exit code -1073741515 (0xC0000135, a DLL not found).
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a

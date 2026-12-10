@@ -84,7 +84,7 @@ Qwen3.8-Flash-Next 把它的专家留在卡的层和 RAM 里，窗口未命中�
 | 模型 | 它声明什么 | 为什么 |
 | --- | --- | --- |
 | DeepSeek-V4.1-Flash | 窗口之间的提示词 chunk（`prefill_beside_rows` 超出它的网格） | 提示词路径拿走窗口使用的专家层的副本、CPU 池和第二张卡的份额；chunk 在它结束时交还它们 |
-| DeepSeek-V4.1-Flash | 64 行的窗口，槽位的至多 8（`batch_rows`）；轮由测量塑形（`measured_rounds`） | 投影在每一行上运行，每个槽位的环形缓冲、压缩器、indexer 与稀疏 attention 在它自己的行上运行（`kMaxT`）；宽窗口的代价是它未命中专家的字节，所以组与草稿跟随它们测得的 |
+| DeepSeek-V4.1-Flash | 64 行的窗口，槽位的至多 8（`batch_rows`）；轮由测量定价（`measured_rounds`、`routed_experts`） | 投影在每一行上运行，每个槽位的环形缓冲、压缩器、indexer 与稀疏 attention 在它自己的行上运行（`kMaxT`）；宽窗口的代价是它未命中专家的字节，所以 `DraftCost` 在一个不拆分的批处理窗口里为每个草稿行定价 |
 | Gemma 4 26B A4B，专家不在卡上 | 16 行的窗口，窗口之间的提示词 chunk | 主机对一个窗口专家对的交接持有 16 行（`kMoePairs`）；chunk 的暂存收缩层（`PromptPath::begin`） |
 | 带对等卡的 Qwen3.8-27B | 单独读取（`prefill_window_rows` 0） | 提示词切分把整个提示词作为两张卡上的流水线读取（两个 chunk 在飞行中）；一次调用一个网格 chunk 会让第二张卡空闲 |
 | Qwen3.8-27B 层拆分 | 无池：`--max-running N` 个槽位，每个带整个上下文 | 每张卡的 session 持有它自己那些层的 cell；池是一张卡的 |
@@ -129,17 +129,13 @@ session。步策略是 vLLM 的 chunked prefill：每轮 `rows` 行后，chunk �
 运行中槽位旁边的读取保持完整，一次读取决定一次。
 
 一行的代价在窗口行数上不平滑的模型，它的轮由测得的东西塑形（`measured_rounds`、`batch_plan.hpp`）；其他每个模型保留一个组
-到它的行限，并在每一轮起草。这样的轮的窗口被切成组（`GroupPolicy`）：对每个行数类别（4、8、12、16、24、32、48 及更多行），
-一个到四个近等大组每毫秒行数的滚动平均；一轮取跑得最快的数字，还没测过的数字每第 8 轮试一次、每第 24 轮试下一个，所以
-平均跟随状态；一次让它的数字明显落后的重试把下一次之前的等待翻倍（至多 16 次）。Flash-Next 的设备规划尾部持有 12 行、
-每行比它主机规划的宽窗口便宜，它拆分它的中等大小的轮；稠密或常驻模型光探测就亏（Qwen3.6 在 8 个流时），所以它保留默认值。
-模型只声明它的行限（`batch_rows`）。池只在预留之上有它状态的 VRAM 和几个窗口 graph 的空间时接纳一个槽位，所以超出内存
-所能接纳的请求等待（BWAIT）而不是失败。
-
-这样的轮的槽位是否起草以同样方式测量（`SpecPolicy`）：对每个运行中槽位的类别，带草稿与每槽位一行时整个一轮（窗口、提交
-与草稿）每毫秒的 token，每个臂持有一串四个 run、第一个不计入，另一个臂每第 32 个 run 重试（以同样方式退避，至多 8 次）。
-只有在一个窗口的行在 drafter 趟旁边便宜的地方，草稿行才值得它的代价；在 Flash-Next 上（它的窗口代价是它未命中专家的每行
-字节，drafter 一次运行一个槽位），中等大小的轮不带草稿运行。窗口的位依赖它的 drafter 看过每个窗口的模型保留默认值。
+到它的行限，并在每一轮起草。当模型还报告它路由到的专家（`routed_experts`）时，`DraftCost` 拟合 `t(R) = a + b R + c U(R)`
+（`U(R)` 是 `R` 行之间预期不重复的专家数），加上 drafter 趟的时间，按接受概率从高到低在各槽位间挑选草稿行，只要每毫秒的
+预期 token 还在上升就继续挑，运行一个不拆分的批处理窗口（取代 `GroupPolicy` 与 `SpecPolicy`）。宽窗口的代价是它未命中
+专家的字节的 DeepSeek-V4.1-Flash 用这条路径；Flash-Next 每一轮都起草（`full_draft_windows`），稠密或常驻模型保留默认值。
+对于没有 `routed_experts` 的 `measured_rounds` 模型，`GroupPolicy` 按每个行数类别测得的每毫秒行数，把一轮的窗口切成一个到
+四个近等大的组，`SpecPolicy` 按每个运行中槽位类别测得的每毫秒 token 开关草稿。池只在预留之上有它状态的 VRAM 和几个窗口
+graph 的空间时接纳一个槽位，所以超出内存所能接纳的请求等待（BWAIT）而不是失败。
 
 每一轮运行每个就绪的槽位（vLLM 的调度器）：每个活跃的槽位在任何槽位得到草稿行之前先得到一行，没有槽位等待另一个的轮次。
 
@@ -152,7 +148,7 @@ session。步策略是 vLLM 的 chunked prefill：每轮 `rows` 行后，chunk �
 | `running_state(pos, save, rs)`、`running_restored(pos, head)` | 循环状态的检查点 |
 | `prefill_window_rows()`、`prefill_beside_rows()`、带 `r.beside` 的 `prefill_chunk(r)` | 规范网格、在窗口旁边读取的最短 chunk，以及在窗口旁边的读取 |
 | `batch_rows()`、`round_rows(slots)`、`ModelAdapter::max_slots()` | 批处理窗口持有的行、这么多槽位的一轮填充的草稿行、最多的槽位 |
-| `measured_rounds()` | 引擎按测得的代价把一轮切成组（`GroupPolicy`）、并在测得每毫秒更多 token 时让它每槽位运行一行（`SpecPolicy`）时为 true |
+| `measured_rounds()`、`routed_experts()` | `measured_rounds()` 为 true 且 `routed_experts()` 非零时，`DraftCost` 按测得的窗口时间在一个不拆分的批处理窗口里给草稿行定价；没有 `routed_experts()` 时，`GroupPolicy` 与 `SpecPolicy` 塑形组与整轮起草 |
 | `BatchSession` 钩子（`batch_stage`、`batch_forward`、……） | decode 行，如[批处理解码](batching/index.md)中 |
 | `round_begin(slots)` | 一轮的窗口之前模型的工作（自适应层跟随槽位路由什么）；模型的轮是逐个窗口时也运行（`batch_rows` 0） |
 | `slot_logit_bias()` | 每个槽位自己的 `logit_bias` 适用于它的窗口时为 true（槽位轮流的 Flash-Next） |
