@@ -67,12 +67,17 @@ different partition of the same threads.
 ### Memory placement
 
 Linux, and only when the split runs. The tier's spans are allocated without huge pages when placement is on: a 2 MiB
-huge page belongs wholly to the node of whoever faults it, and the slices' byte ranges share pages, so huge pages put
-several slices on one toucher's node. TODO: 2 MiB-aligned role padding — pad each expert's role offsets so no huge
-page straddles a slice — would keep huge pages under the split; it changes the span geometry, the v8 compact path
-included, and is only taken after it is measured. The pages are then placed by first touch, not `mbind` — binding ~100k ranges
-would split the arena into more VMAs than `vm.max_map_count` allows, and Strata's measurement is that first touch
-follows the touching thread at run granularity:
+huge page belongs wholly to the node of whoever faults it, and the split's row ranges interleave inside every blob —
+the row midpoint and each role region's size are slice boundaries the model's geometry fixes — so a huge page always
+holds bytes of both slices and lands on the node that faulted it first, leaving the other slice reading it remotely.
+This is geometry, not mechanism: on the dual-socket dev box transparent huge pages realize fully and fault roughly
+twice as fast as base pages, and `cuMemHostRegister` does not split them. Making the pages slice-pure would mean
+rearranging the arena into per-slice partial blobs, but the GPU cache fill, the prefill gather, the loan, the peer
+and the RAM homes all copy a whole blob's contiguous bytes and would read the wrong layout; the only slice-pure
+layout that keeps them working assigns whole experts to slices, trading the row split's guaranteed balance for
+per-expert variance. Huge pages stay off under the split. The pages are then placed by first touch, not `mbind` —
+binding ~100k ranges would split the arena into more VMAs than `vm.max_map_count` allows, and Strata's measurement
+is that first touch follows the touching thread at run granularity:
 
 1. one helper thread per slice, each pinned to its slice's first core, faults in its slice's page ranges before the
    loader writes — a byte per 4 KiB page, and the byte is written, not read: a read fault on a fresh anonymous page
