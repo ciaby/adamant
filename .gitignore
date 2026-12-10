@@ -13,6 +13,7 @@ __pycache__/
 /.venv/
 /models/
 /packs/
+/data/profiles/*.saved-*.prof
 /mtp/
 /tmp/
 /.ccache/
