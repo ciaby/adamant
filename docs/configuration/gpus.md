@@ -3,7 +3,7 @@
 [简体中文](../zh/configuration/gpus.md)
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
-in `basalt` itself, in `basalt-bench` and in `basalt-probe`. The server also supports `gpu-mode pool`.
+in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode pool`.
 
 | Setting | Values | Default |
 | --- | --- | --- |

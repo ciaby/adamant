@@ -6,7 +6,7 @@
 
 ## 仓库里有什么
 
-- `src/`、`include/`：引擎（`basalt`、`basalt-bench`、`basalt-probe`、`basalt-vision`）。
+- `src/`、`include/`：引擎（`basalt`、`basalt-bench`、`basalt-vision`）。
 - `serve/`：带 OpenAI 与 Anthropic API 以及统计页面的 Python 服务器。
 - `tools/`：转换器（`tools/convert/convert.py`）、`.basalt` 读取器（`model_file.py`）、质量套件（`quality_suite/`）、wikitext KLD 门槛（`ppl_gate.py`）、贪心一致性检查和分词器。
 - `tests/`：一致性与单元测试。`data/`：专家 profile（`data/profiles`）和基准 fixture（`data/bench`）。

@@ -17,8 +17,7 @@ and performance on Ampere are still to be measured.
 
 ## Release archives
 
-`tools/package_release.py` packs a built tree into `basalt-vX.Y.Z-linux-x64.tar.gz` or `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
+`tools/package_release.py` packs a built tree into `basalt-vX.Y.Z-linux-x64.tar.gz` or `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
 - An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA

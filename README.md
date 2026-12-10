@@ -34,7 +34,7 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 ```sh
 git clone <adamant remote> && cd adamant
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-vision
                                         # Windows: from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
                                         # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
@@ -119,7 +119,7 @@ See [configuration](docs/configuration/index.md) and [example configurations](do
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
+  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
