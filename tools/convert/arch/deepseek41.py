@@ -5,6 +5,10 @@ experts in `experts`, and the Engram table (`per_layer_token_embd.weight`, rows 
 MXFP4 or MXFP8 values) in a section of its own so it can be read by row with O_DIRECT. There is no hc8 section.
 `--mmproj` adds the vision projector GGUF as the `vision/mmproj` section, `--dspark` the DSpark drafter GGUF as
 `dspark/gguf` (meta.dspark).
+
+The engine reads its tensors from the `gguf` section (it has no dense-pool reader), and the kernels read the raw
+F32/BF16 tensors (`form_table`) with no quantized path: a source that stored one in another form is refused, or
+`--compat-bf16` dequantizes it to the engine's form in `gguf` and `dense` alike (recorded in meta.conversions).
 """
 from __future__ import annotations
 
@@ -130,8 +134,16 @@ class DeepSeek41(Arch):
         "attn_compressor_kv.weight", "attn_compressor_gate.weight",
         "indexer.attn_k.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
     })
+    # the pool and the `gguf` section hold these in the float form the engine reads them in; a source that stored
+    # one quantized is dequantized by --compat-bf16 (recorded in meta.conversions) and refused without it
+    form_table = {**dict.fromkeys(F32_GLOBAL | F32_LAYER | F32_OR_BF16_LAYER, "F32"),
+                  **dict.fromkeys(BF16_LAYER, "BF16")}
+    # the engine reads its tensors from the `gguf` section meta.tensors names (it has no dense-pool reader)
+    gguf_section_is_read = True
 
-    def check_tensors(self, tensors: dict) -> None:
+    def check_tensors(self, tensors: dict, compat_bf16: bool = False) -> None:
+        if compat_bf16:
+            return   # the pool and the published copy dequantize to the engine's form, recorded in meta.conversions
         from model_sections import ConvertError
         for name, t in tensors.items():
             want = None

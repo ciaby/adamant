@@ -208,7 +208,15 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             pass
         else:
             e = loc[3]
-            if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            rec = converted.get(name)
+            dst = rec.get("dst_type") if rec else None
+            if dst in S.FORM_TYPE_ID and e.get("type") == dst and e.get("type_id") == S.FORM_TYPE_ID[dst] \
+                    and [int(x) for x in e["shape"]] == [int(x) for x in t.shape]:
+                # a copy in the engine's form published with --compat-bf16, pinned by the conversion record
+                want = t.elements * {"F32": 4, "F16": 2, "BF16": 2}[dst]
+                if e["bytes"] != want:
+                    bad(f"{name}: the published {dst} copy holds {e['bytes']} bytes, the form holds {want}")
+            elif e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
@@ -234,17 +242,22 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         a = sha(raw)
         t = src.where[name][1]
         conv_res = None
+        rec = converted.get(name)
+        dst = rec.get("dst_type") if rec else None
         for loc in where[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
+            # a `gguf` copy in the engine's form (--compat-bf16), pinned by the same record as the pool's
+            published_form = dst in S.FORM_TYPE_ID and loc[0] == "gguf" \
+                and loc[3].get("type") == dst and loc[3].get("type_id") == S.FORM_TYPE_ID[dst]
+            if name in converted and (loc[0] in ("dense", "mtp/dense") or published_form):
                 if conv_res is None:
                     got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
                     if isinstance(got, str):
                         return name, False
                     conv_res = (got[0], len(got[1]), hashlib.sha256(got[1]).hexdigest())
                 exp_k, exp_len, exp_sha = conv_res
-                src_sha = converted[name].get("source_sha256")
-                if loc[3] != exp_k or loc[2] != exp_len or exp_sha != pack_bytes_hash(name, loc) \
-                        or (src_sha is not None and src_sha != a):
+                src_sha = rec.get("source_sha256")
+                if (loc[0] in ("dense", "mtp/dense") and loc[3] != exp_k) or loc[2] != exp_len \
+                        or exp_sha != pack_bytes_hash(name, loc) or (src_sha is not None and src_sha != a):
                     return name, False
             elif a != pack_bytes_hash(name, loc):
                 return name, False

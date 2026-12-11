@@ -38,6 +38,9 @@ class Arch:
     needs_hf_dir = False
     # takes a DSpark drafter GGUF (--dspark) as the dspark/gguf section
     dspark_ok = False
+    # the engine reads this architecture's dense tensors from the `gguf` section meta.tensors names, not from the
+    # dense pool: a tensor stored in another form goes into `gguf` in the engine's form too (--compat-bf16)
+    gguf_section_is_read = False
     # the model's sampling defaults, for a GGUF that does not carry them (llama.cpp's general.sampling.* keys)
     sampling_kv: dict = {}
 
@@ -81,8 +84,10 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
-    def check_tensors(self, tensors: dict) -> None:
-        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
+    def check_tensors(self, tensors: dict, compat_bf16: bool = False) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture.
+        `compat_bf16`: the pool and the published copy dequantize a quantized tensor to the engine's form and
+        record every conversion, so a form mismatch is not an error."""
 
 
 REGISTRY: dict[str, Arch] = {}

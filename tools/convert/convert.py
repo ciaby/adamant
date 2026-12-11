@@ -1074,7 +1074,7 @@ def convert(a) -> None:
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
-        arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        arch.check_tensors({n: t for n, _, _, _, t in tensors}, compat_bf16=a.compat_bf16)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
@@ -1102,6 +1102,23 @@ def convert(a) -> None:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+        # the engine reads this architecture's tensors from the `gguf` section meta.tensors names (it has no
+        # dense-pool reader): with --compat-bf16 a tensor stored in another form goes there in the engine's
+        # form, as it goes to the pool, and meta records the form the engine reads
+        published = {}
+        if a.compat_bf16 and arch.gguf_section_is_read:
+            from gguf_reader import TensorInfo
+            for i, (name, src, off, size, t) in enumerate(tensors):
+                form = arch.form_of(name)
+                if form is None or t.type_name == form:
+                    continue
+                got = S.convert_tensor(name, t.type_name, model.bytes(name), True, arch)
+                if isinstance(got, str):
+                    raise S.ConvertError(got)
+                _, data, dst_bytes, _ = got
+                published[name] = data
+                tensors[i] = (name, src, off, dst_bytes,
+                              TensorInfo(name, t.shape, S.FORM_TYPE_ID[form], form, off))
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -1140,7 +1157,8 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            offs = w.add_parts("gguf", [(published[n] if n in published else (src, off, size))
+                                        for n, src, off, size, _ in tensors], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}

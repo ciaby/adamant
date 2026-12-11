@@ -68,6 +68,8 @@ EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|sca
 EXPERT_ANY_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.")
 STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix"})
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
+# the ggml type ids of the float forms a dense tensor is stored in
+FORM_TYPE_ID = {"BF16": 30, "F16": 1, "F32": 0}
 QWEN = for_architecture("qwen4exp")
 
 

@@ -47,8 +47,9 @@ class DeepSeek41Test(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def write_model(self, path, table_type="IQ4_NL"):
-        """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
+    def write_model(self, path, table_type="IQ4_NL", extra_raw=None):
+        """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw.
+        `extra_raw`: one more (name, shape, type, bytes) tensor."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
         P = "deepseek41."
@@ -83,6 +84,8 @@ class DeepSeek41Test(unittest.TestCase):
             raw(f"blk.{l}.attn_q_a.weight", [256, 2], "Q6_K", 2)
             for role, ty in (("gate", GU[l]), ("up", GU[l]), ("down", DOWN[l])):
                 raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, 2 * N_EXPERT)
+        if extra_raw:
+            g.add_raw(*extra_raw)
         return g.write(path)
 
     def args(self, **kw):
@@ -189,6 +192,39 @@ class DeepSeek41Test(unittest.TestCase):
                     self.assertIn(name, str(cm.exception))
                     self.assertIn(want, str(cm.exception))
                     self.assertFalse(out.exists())
+
+    def test_compat_bf16_stores_a_quantized_raw_read_tensor_in_the_engine_s_form(self):
+        # the engine reads attn_compressor_kv from the `gguf` section as BF16: a Q8_0 source is refused without
+        # --compat-bf16, and with it stored dequantized in `gguf` and in the pool, the conversion recorded
+        def tokenizer_files(first, out_dir):     # what --verify reads next to tokenizer.json
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "tokenizer.json").write_bytes(b"{}")
+            (d / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(TOKENS)}))
+            (d / "merges.txt").write_text("")
+            (d / "token_type.json").write_text("{}")
+            (d / "chat_template.jinja").write_text(CHAT_TEMPLATE)
+            return sorted(d.iterdir())
+
+        gguf = self.write_model(self.t / "compat-00001-of-00001.gguf",
+                                extra_raw=("blk.0.attn_compressor_kv.weight", [32, 2], "Q8_0", bytes(68)))
+        out = self.t / "compat.basalt"
+        with self.assertRaises(SystemExit):
+            convert.convert(self.args(gguf=[str(gguf)], out=str(out)))
+        self.assertFalse(out.exists())
+        orig, convert.export_tokenizer = convert.export_tokenizer, tokenizer_files
+        try:
+            convert.convert(self.args(gguf=[str(gguf)], out=str(out), compat_bf16=True))
+        finally:
+            convert.export_tokenizer = orig
+        m = ModelFile(str(out))
+        meta = json.loads(m.read("meta"))
+        e = meta["tensors"]["blk.0.attn_compressor_kv.weight"]
+        self.assertEqual((e["type"], e["type_id"], e["shape"], e["bytes"]), ("BF16", 30, [32, 2], 128))
+        rec = [c for c in meta["conversions"]["tensors"] if c["name"] == "blk.0.attn_compressor_kv.weight"]
+        self.assertEqual(len(rec), 1)
+        self.assertEqual((rec[0]["src_type"], rec[0]["dst_type"]), ("Q8_0", "BF16"))
+        self.assertTrue(verify_pack.verify(str(out), str(gguf)))
 
     def test_gguf_section_holds_the_quantized_tensors_but_not_the_table(self):
         convert.convert(self.args())
@@ -439,6 +475,34 @@ class DenseTypeValidationTest(unittest.TestCase):
             "blk.0.attn_kv.weight": self._t(8, "Q8_0"),
         }
         self.arch.check_tensors(tensors)
+
+    def test_quantized_sources_pass_with_compat_bf16(self):
+        # --compat-bf16: the pool and the published copy dequantize to the engine's form, recorded in meta.conversions
+        for name, tid, tname in (
+            ("blk.0.hc_attn_fn.weight", 8, "Q8_0"),
+            ("blk.0.attn_compressor_gate.weight", 13, "Q5_K"),
+            ("blk.0.attn_compressor_kv.weight", 8, "Q8_0"),
+            ("blk.0.indexer.attn_q_b.weight", 8, "Q8_0"),
+            ("blk.0.ffn_gate_inp.weight", 8, "Q8_0"),
+        ):
+            with self.subTest(name=name):
+                self.arch.check_tensors({name: self._t(tid, tname)}, compat_bf16=True)
+
+    def test_form_table_holds_the_form_the_engine_reads(self):
+        for name, form in (
+            ("output_norm.weight", "F32"),
+            ("blk.3.attn_norm.weight", "F32"),
+            ("blk.3.hc_attn_fn.weight", "F32"),
+            ("blk.3.ffn_gate_inp.weight", "F32"),
+            ("blk.3.attn_compressor_gate.weight", "BF16"),
+            ("blk.3.attn_compressor_kv.weight", "BF16"),
+            ("blk.3.indexer.attn_q_b.weight", "BF16"),
+            ("blk.3.indexer.attn_k.weight", "BF16"),
+            ("blk.3.indexer.proj.weight", "BF16"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.arch.form_of(name), form)
+        self.assertIsNone(self.arch.form_of("blk.3.attn_kv.weight"))   # a quantized-path tensor is stored as published
 
     def test_mismatched_native_tensors_raise(self):
         from model_sections import ConvertError
