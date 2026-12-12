@@ -470,7 +470,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
-        lreq.kv_pool = o.kv_pool;
+        lreq.kv_floor = o.kv_floor;
         lreq.diag_rows = o.diag_rows;
         if (desc.n_expert > 0) {   // a pool exists: the engine's other threads are placed off its cores before the start spawns anything
             const auto aff = lreq.pool_affinity_given ? lreq.pool_affinity : basalt::kernels::cpu::PoolAffinity::All;
