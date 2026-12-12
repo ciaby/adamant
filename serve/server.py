@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import faulthandler
 import json
+import math
 import os
 import signal
 import sys
@@ -509,6 +510,31 @@ def check_model_cache(a, models: int) -> None:
              "asleep in RAM (idle-sleep uses the same)")
 
 
+def check_router_limits(a) -> None:
+    """The router's own settings, before the server listens; fail() for one out of range."""
+    if a.max_loaded_models < 1:
+        fail(f"--max-loaded-models {a.max_loaded_models} must be at least 1")
+    if a.max_queue < 0:
+        fail(f"--max-queue {a.max_queue} must be 0 (no limit) or more")
+    if not (a.queue_timeout >= 0 and math.isfinite(a.queue_timeout)):
+        fail(f"--queue-timeout {a.queue_timeout} must be 0 (no limit) or more seconds")
+
+
+def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
+    """Why `max-loaded-models` above 1 cannot work with these models (name -> the cards it uses), or None. Two loaded
+    models never share a card: no engine setting caps what an engine takes of a card's VRAM, so a second engine on it
+    would take what the first needs. With no two models on separate cards, a second one could never load beside the first."""
+    if max_loaded < 2:
+        return None
+    names = list(cards)
+    if any(not cards[x] & cards[y] for i, x in enumerate(names) for y in names[i + 1:]):
+        return None
+    used = ",".join(str(c) for c in sorted(set().union(*cards.values())))
+    return (f"--max-loaded-models {max_loaded}: no two models run on separate cards (GPU {used}), and two loaded models "
+            f"never share a card, as no engine setting caps a model's VRAM; give the models separate cards (\"gpu\") "
+            f"or leave the setting at 1")
+
+
 def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
     off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
@@ -622,6 +648,8 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
+    router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
+                    queue_timeout=a.queue_timeout)
     router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
