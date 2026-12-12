@@ -73,6 +73,9 @@ public:
     model::PeerHooks* peer() const override;
     /// What each card holds of a split, for the start line (model/multi_gpu.hpp gpu_parts_line).
     std::string gpu_report(int card) const override;
+    /// The learned placement as a profile (--expert-profile-save): the tiers' residency and look counts, ranked with
+    /// the start's profile order as the tie-break.  A no-op without the flag.
+    void save_expert_profile(const char* why) override;
     /// Fixes the context from --max-context (`set`) or the model's maximum, bounded by the free device memory. Called
     /// once the dense tensors are allocated, before a session is made. False with `err` when the request cannot be honoured.
     bool resolve_context(int64_t requested, std::string& err);
@@ -205,6 +208,8 @@ private:
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
+    /// The profile the start placed from (its pairs in order), the tie-break of a save's ranking; empty without one.
+    std::vector<std::pair<int32_t, int32_t>> profile_prior_;
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;

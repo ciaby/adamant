@@ -735,6 +735,38 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     set_diag_dump(req.diag_dump);
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
+    // --expert-profile-save's file from an earlier run of this model: the start places from what that run learned
+    // instead of the model's profile (the same format; another model's file is refused by its shape).  The pairs the
+    // start places from are the tie-break of a later save's ranking (profile_prior_).
+    if (!tiers_.expert_profile.empty()) {
+        uint64_t bytes = 0;
+        std::string perr;
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        int64_t pslots = 0;
+        bool learned = false;
+        if (!tiers_.expert_profile_save.empty() && platform::file_size(tiers_.expert_profile_save, bytes) && bytes > 0) {
+            if (core::read_expert_profile(core::FileRange(tiers_.expert_profile_save), g.n_layers, g.n_expert, pairs,
+                                          pslots, perr)) {
+                learned = true;
+                tiers_.expert_profile = tiers_.expert_profile_save;
+            } else {
+                basalt::log::warn("basalt deepseek41", "%s not used (%s): the engine's profile instead",
+                                  tiers_.expert_profile_save.c_str(), perr.c_str());
+                pairs.clear();
+            }
+        }
+        if (!learned) {   // the engine's profile is the prior too
+            pairs.clear();
+            const bool read = platform::file_size(tiers_.expert_profile, bytes) && bytes > 0 &&
+                core::read_expert_profile(core::FileRange(tiers_.expert_profile), g.n_layers, g.n_expert, pairs,
+                                          pslots, perr);
+            if (!read) pairs.clear();   // a profile the tier refuses at its open is the tier's to refuse: not fatal here
+        }
+        profile_prior_ = std::move(pairs);
+        if (learned)
+            basalt::log::info("basalt deepseek41", "placing from the profile an earlier run saved to %s (%zu ranked pairs)",
+                              tiers_.expert_profile_save.c_str(), profile_prior_.size());
+    }
     {
         const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
         program::log_vram_reserve("basalt deepseek41", reserve);
@@ -830,5 +862,43 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
 
 model::PeerHooks* DsModel::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }
 
+// The placement this run learned, as a profile: every card's tier gives its slice's residency and look counts, the
+// pairs are ranked resident-first then by counts with the start's profile order as the tie-break, and the ranking is
+// written in the format of data/profiles (core::write_expert_profile).  A peer card's fetched experts are not this
+// tier's residency and stay ranked by their counts alone.
+void DsModel::save_expert_profile(const char* why) {
+    if (tiers_.expert_profile_save.empty()) return;
+    const Geometry& g = pack_.geo;
+    std::vector<uint8_t> resident((size_t) g.n_layers * g.n_expert, 0);
+    std::vector<double> heat((size_t) g.n_layers * g.n_expert, 0.0);
+    bool any = false;
+    for (int c = 0; c < cards(); ++c) {
+        const std::shared_ptr<core::ExpertTier>& t = shared_tier_[c].tier;
+        if (!t) continue;
+        any = true;
+        int lo = 0;
+        std::vector<uint8_t> res;
+        std::vector<uint16_t> looks;
+        t->learned(lo, res, looks);
+        const int n = (int) (res.size() / (size_t) g.n_expert);
+        for (int l = 0; l < n; ++l) {
+            const int gl = lo + l;
+            if (gl < 0 || gl >= g.n_layers) continue;   // a tier outside the profile's layers has nothing to rank
+            for (int e = 0; e < g.n_expert; ++e) {
+                const size_t i = (size_t) l * g.n_expert + e;
+                const size_t gi = (size_t) gl * g.n_expert + e;
+                resident[gi] = res[i] != 0 ? 1 : resident[gi];
+                if (!looks.empty()) heat[gi] = std::max(heat[gi], (double) looks[i]);
+            }
+        }
+    }
+    if (!any) return;   // no tier ever opened: nothing routed, and a file from an earlier run stays as it is
+    std::string e;
+    const auto ranked = core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat, profile_prior_);
+    if (core::write_expert_profile(tiers_.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
+        basalt::log::info("basalt deepseek41", "expert profile saved to %s (%s)", tiers_.expert_profile_save.c_str(), why);
+    else
+        basalt::log::warn("basalt deepseek41", "the expert profile was not saved: %s", e.c_str());
+}
 
 }  // namespace basalt::models::deepseek41

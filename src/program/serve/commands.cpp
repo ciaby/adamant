@@ -356,6 +356,7 @@ Flow Runtime::dispatch() {
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
+    save_expert_profile(false);   // due: the placement this run counted, as a profile (a no-op without --expert-profile-save)
     between_requests(line);
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends

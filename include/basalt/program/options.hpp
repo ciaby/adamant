@@ -78,6 +78,12 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// --expert-profile-save: where a serving run writes the expert placement it learned (the format of
+    /// data/profiles), on exit and every --expert-profile-save-every minutes; a start places from it when it is there.
+    /// Empty (the default): nothing is written.  A model that saves one says so in its docs.
+    std::string expert_profile_save;
+    /// --expert-profile-save-every: minutes between the periodic saves (0: on exit only).
+    double expert_profile_save_min = 10.0;
     /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
     /// takes its own default (models/vram_reserve.hpp).
     int vram_reserve_mib = 0;

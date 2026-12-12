@@ -62,6 +62,13 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
+- **Learned placement:** `--expert-profile-save FILE` (a server run) writes the placement it learned to `FILE` on exit and
+  every `--expert-profile-save-every` minutes (10, `0`: on exit only); a later start places from `FILE` when it is there, in
+  the format of `data/profiles` — another model's file is refused by its shape, and the start then keeps the engine's profile
+  with a warning. The ranking holds the experts the tier has in VRAM first, then the lookups the tier counts to pick the
+  experts it replaces (they start again at each prompt and halve every 256 tokens), then the profile the start placed from.
+  Placement decides which experts the GPU and the CPU compute, and their rounding differs, so a learned placement does not
+  give the same tokens as the profile a start placed from.
 - **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
   expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
   computes the experts already in RAM; the CPU then computes the ones read. A pinned expert the CPU keeps computing takes a VRAM

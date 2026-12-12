@@ -128,8 +128,8 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `mmap-experts` | engine | 开关 | 关闭 | 仅 Flash-Next。用文件映射代替 RAM 副本。重启后的前几轮在页 fault 入时跑得更慢，基准测试时丢掉它们。 |
 | `shared-expert-arena` | engine | 文件路径 | 关闭 | 仅 Flash-Next。多个进程共用一份常驻 arena 文件（放在 `/dev/shm`）。 |
 | `expert-profile` | engine | 文件 | `data/profiles/<arch>-<layers>x<experts>.prof` | 哪些专家起步就放在 VRAM。 |
-| `expert-profile-save` | engine | 文件 | 关闭 | 仅 Flash-Next。退出时与定期保存学到的放置；启动时据此放置。需要自适应层。 |
-| `expert-profile-save-every` | engine | 分钟 | 10（`0` = 只在退出时） | 仅 Flash-Next。保存周期。 |
+| `expert-profile-save` | engine | 文件 | 关闭 | Flash-Next 与 DeepSeek。退出时与定期保存学到的放置；启动时据此放置。Flash-Next 需要自适应层；DeepSeek 按其层自身的路由计数排名（[指南](../models/deepseek41.md#内存)）。 |
+| `expert-profile-save-every` | engine | 分钟 | 10（`0` = 只在退出时） | Flash-Next 与 DeepSeek。保存周期。 |
 | `resident-cpu-experts` | engine | 开关 | 关闭（`resident-experts` 隐含） | 仅 Flash-Next。配合 `mmap-experts`：把常驻 RAM 的专家放在普通 RAM 里。 |
 | `vram-elastic` | engine | 开关 | 关闭 | 仅 Flash-Next。把专家缓存分成段，让 `POST /v1/vram` 能在请求之间出借 VRAM（[请求运行时排队](../running.md#借出-vram-post-v1vram)）。 |
 | `vram-segment-mib` | engine | MiB，至少 64 | 512 | 仅 Flash-Next。`vram-elastic` 的段大小。 |

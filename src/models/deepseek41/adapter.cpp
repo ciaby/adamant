@@ -93,6 +93,9 @@ public:
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--expert-profile-save") o.expert_profile_save = args.next("--expert-profile-save");
+        else if (a == "--expert-profile-save-every")
+            o.expert_profile_save_min = std::atof(args.next("--expert-profile-save-every"));
         else return false;
         return true;
     }

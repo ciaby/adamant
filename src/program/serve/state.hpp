@@ -110,6 +110,13 @@ public:
     virtual void after_input_start() {}
     virtual void print_info() = 0;   // the INFO line
     virtual void at_exit() {}
+    /// --expert-profile-save: the expert placement this run learned goes to the file — at exit, and every
+    /// --expert-profile-save-every minutes between requests.  The model writes it (model_save_expert_profile); this
+    /// decides when.  A no-op without the flag.
+    void save_expert_profile(bool at_exit);
+    /// The model's half of save_expert_profile: a model that saves a profile overrides this.
+    virtual void model_save_expert_profile(const char* why) { (void) why; }
+    Clock::time_point profile_saved_at{Clock::now()};   // the start: the first periodic save is save_min after it
     /// The pack's tokenizer rule, set before the input starts.
     basalt::model::ModelAdapter::PreTokenizer pre_{};
     std::vector<basalt::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name

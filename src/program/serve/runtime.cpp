@@ -626,6 +626,16 @@ bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey
     return m.tokens > 0 && m.tokens + kDiskStaleTokens >= deepest;
 }
 
+void Runtime::save_expert_profile(bool at_exit) {
+    if (o.expert_profile_save.empty()) return;
+    const auto now = Clock::now();
+    if (!at_exit && o.expert_profile_save_min > 0 &&
+        std::chrono::duration<double>(now - profile_saved_at).count() < o.expert_profile_save_min * 60.0)
+        return;
+    profile_saved_at = now;
+    model_save_expert_profile(at_exit ? "exit" : "interval");
+}
+
 int Runtime::shutdown() {
     if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for unconfirmed GPU work forever
         basalt::log::error("basalt serve", "the GPU did not confirm earlier work: ending without the CUDA teardown");
@@ -649,6 +659,7 @@ int Runtime::shutdown() {
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
                           st.evicted, st.dropped);
     }
+    save_expert_profile(true);   // what this run counted, as a profile, before the engine goes
     at_exit();
     return 0;
 }

@@ -260,6 +260,7 @@ public:
         model_reply(-1, slots, &reply);
     }
     void between_requests(const std::string&) override {}
+    void model_save_expert_profile(const char* why) override { model_.save_expert_profile(why); }
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;

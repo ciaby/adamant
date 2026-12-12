@@ -60,6 +60,12 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
   在专家层定大小之前预留它的 RAM，然后把表顺序暂存进 2 MiB 对齐的匿名内存（经 `MADV_HUGEPAGE` 的
   hugetlb / 透明巨页，在支持处不带缓冲读取），专家加载后把它锁定在 RAM 里，匿名分配失败时回退到只读文件映射。
 - **槽位跟随路由：** 一直未命中的专家取最久未用的槽位，两张卡上都是如此。
+- **学到的放置：** `--expert-profile-save FILE`（服务运行时）在退出时与每 `--expert-profile-save-every` 分钟
+  （默认 10，`0`：只在退出时）把这次运行学到的放置写入 `FILE`；之后的启动只要 `FILE` 存在就据它放置，格式与
+  `data/profiles` 相同——其他模型的文件会因形状不符被拒，此时启动改用引擎自带的 profile 并给出警告。排名先列
+  层当前放在 VRAM 里的专家，其次按层为选择被替换专家而计的查找计数（每个提示词重新开始，每 256 个 token 减半），
+  最后按启动所依据的 profile 里的顺序。放置决定每个专家由 GPU 还是 CPU 计算，两者的舍入不同，所以学到的放置
+  不会给出与启动所依据的 profile 相同的 token。
 - **留在文件里的专家：** 专家留在文件里时，RAM 层也是它的缓存。路由到文件专家的 decode 步把它整块读进该层
   最久未用的锁定专家的位置，绕过 OS 文件缓存，同时 CPU 计算已在 RAM 里的专家；随后 CPU 计算读进来的那些。
   CPU 持续计算的锁定专家占一个 VRAM 槽位。`TIER final: N experts read into the RAM tier` 在退出时统计这些读取。

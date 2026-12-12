@@ -101,6 +101,8 @@ struct LoadRequest {
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_profile_save;  ///< --expert-profile-save: where to write the placement this run learned (empty: none)
+    double expert_profile_save_min = 10.0;   ///< --expert-profile-save-every: minutes between the periodic saves (0: exit only)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
@@ -533,6 +535,10 @@ public:
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
+    /// Writes the expert placement this run learned, as a profile (the format of data/profiles), to the
+    /// --expert-profile-save file when the start was given one; a model that saves one overrides this.  `why` names
+    /// the moment for the log ("exit", "interval").  A later start places from that file when it is there.
+    virtual void save_expert_profile(const char* /*why*/) {}
 };
 
 /// A started model and its sessions.

@@ -1253,6 +1253,13 @@ void ExpertTier::begin_token(int n_tokens) {
 
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
+void ExpertTier::learned(int& lo, std::vector<uint8_t>& resident, std::vector<uint16_t>& looks) const {
+    lo = s_.profile_layer_lo;
+    resident.assign(res_.size(), 0);
+    for (size_t i = 0; i < res_.size(); ++i) resident[i] = res_[i] >= 0 ? 1 : 0;
+    looks = looks_;
+}
+
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
     const uint64_t now = ++tick_;

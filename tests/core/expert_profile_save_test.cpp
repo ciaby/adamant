@@ -67,6 +67,14 @@ int main() {
     int64_t slots = 0;
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r && slots == 12,
           "read back by the loader");
+    // what a later start does with the file: the pairs it reads back build the placement's rank table
+    // (core::build_expert_rank, the code ExpertTier::load_rank calls)
+    std::vector<int32_t> rank;
+    check(basalt::core::build_expert_rank(back, (int) L, 0, (int) L, (int) E, rank, err), "the file builds a rank table");
+    std::vector<int> seen((size_t) L, 0);
+    for (size_t i = 0; i < back.size(); ++i)
+        check(rank[(size_t) back[i].first * E + seen[back[i].first]++] == back[i].second,
+              "the saved order is the placement order");
     // a second save replaces the first (the rename over an existing file)
     check(basalt::core::write_expert_profile(path, L, E, r0, err), "written again");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0, "replaced");
