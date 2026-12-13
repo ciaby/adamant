@@ -346,14 +346,16 @@ class Dense:
 
 
 # ------------------------------------------------------------------ experts
-# The engine runs one layer's gate and up against a single activation format: the types group by the vec_dot_type
-# of its CPU dot-product table (src/kernels/cpu/ggml/ggml_cpu_dots.c), and a layer whose gate and up land in
-# different groups -- or in a type the table has no dot product for -- cannot load. A per-tensor quantization (a
-# UD-style GGUF) can mix them inside one layer; the converter promotes such a layer's quantized gate and up to
-# Q8_0, the form every dequantizable type here requantizes to with ggml's reference rounding (the engine's own
-# quantize_row_q8_0) and the widest of them. Float expert tensors stay as stored. The engine's special mixes
-# (Q2_0, NVFP4) and the formats ggufq has no dequantizer for are refused: a pack the engine cannot load is a bug,
-# not a conversion.
+# Two engine rules decide which expert types load.  The CPU path runs one layer's gate and up against a single
+# activation format: the types group by the vec_dot_type of its CPU dot-product table
+# (src/kernels/cpu/ggml/ggml_cpu_dots.c), and a layer whose gate and up land in different groups -- or in a type
+# the table has no dot product for -- cannot load.  The GPU expert kernels (native_expert_supported in
+# src/kernels/cuda/iq_kernels.cu) run one gate/up type per layer: a pair without a mixed kernel of its own -- the
+# engine has exactly one, IQ2_S over IQ2_XXS -- or a gate/up type with no GPU kernel cannot load.  A per-tensor
+# quantization (a UD-style GGUF) can mix both ways inside one layer; the converter promotes the roles out of line
+# to a type the engine runs, with ggml's reference rounding (the engine's own quantizers), and records it.  Float
+# expert tensors stay as stored.  The engine's special mixes (Q2_0, NVFP4) and the formats ggufq has no
+# dequantizer for are refused: a pack the engine cannot load is a bug, not a conversion.
 ACT_FAMILIES = {
     "Q2_K": "Q8_K", "Q3_K": "Q8_K", "Q4_K": "Q8_K", "Q5_K": "Q8_K", "Q6_K": "Q8_K",
     "IQ1_S": "Q8_K", "IQ1_M": "Q8_K", "IQ2_XXS": "Q8_K", "IQ2_XS": "Q8_K", "IQ2_S": "Q8_K",
@@ -365,12 +367,22 @@ ACT_FAMILIES = {
 # the engine takes no other type beside Q2_0 or NVFP4 in one gate/up pair, and an NVFP4 layer's scale tail covers
 # all three projections together
 _SPECIAL_MIX = ("Q2_0", "NVFP4")
+# the GPU kernels' gate/up types (GU_FMTS) and the one gate/up pair with a mixed kernel (GU_MIX) of the same file;
+# every type ACT_FAMILIES carries is a GPU down type (D_FMTS), so down needs no check here, and the row
+# divisibility the kernels need is the engine's at load.  Q5_1 and IQ4_NL are the gate/up types it has no kernel for
+GPU_GU_TYPES = {"Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q5_0", "Q8_0", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS",
+                "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "MXFP4", "NVFP4", "MXFP8"}
+GPU_MIX_PAIR = ("IQ2_S", "IQ2_XXS")
+# the requantization targets' block sizes: Q6_K is wider than every dequantizable type but Q8_0, so a gate/up pair
+# lands on Q6_K unless one side is already Q8_0 (Q6_K would drop bits there)
+_REQUANT_BLOCK = {"Q8_0": 32, "Q6_K": 256}
 
 
 def normalize_expert_types(model: SourceModel) -> list[dict]:
-    """Promote the gate and up of every expert layer the engine cannot run as stored to Q8_0, in the source the
-    sections read: `where` carries the new TensorInfo and `bytes` serves the requantized blocks. Returns the
-    conversion records for meta.conversions; empty when no layer needed it."""
+    """Promote the expert roles the engine cannot run as stored to types it can -- Q8_0 for the CPU activation
+    families, a common Q6_K or Q8_0 for the GPU kernels' one gate/up type -- in the source the sections read:
+    `where` carries the new TensorInfo and `bytes` serves the requantized blocks. Returns the conversion records
+    for meta.conversions; empty when no layer needed it."""
     layers: dict[int, dict[str, str]] = {}
     for name in model.where:
         m = EXPERT_RE.fullmatch(name)
@@ -391,39 +403,56 @@ def normalize_expert_types(model: SourceModel) -> list[dict]:
                   or (g != u and (g in _SPECIAL_MIX or u in _SPECIAL_MIX)))
         d_bad = ACT_FAMILIES.get(d) is None
         nv_bad = (g == "NVFP4") != (d == "NVFP4") or (u == "NVFP4") != (d == "NVFP4")
-        if not (gu_bad or d_bad or nv_bad):
-            continue
-        fix = [r for r in ("gate", "up") if gu_bad and ty[r] != "Q8_0"]
-        if d_bad and ty["down"] != "Q8_0":
-            fix.append("down")
-        if not fix or nv_bad:
-            raise ConvertError(f"blk.{l}: gate {g}, up {u} and down {d} cannot share one layer, and the "
-                               f"converter cannot requantize them to Q8_0 (NVFP4's scale tail covers all three "
-                               f"projections; Q2_0, NVFP4, MXFP4, MXFP8 and Q8_K have no dequantizer here)")
-        for r in fix:
-            records.append(_requant_to_q8_0(model, names[r], ts[r], l, r, ty[r]))
-        print(f"note: blk.{l}'s experts cannot share one layer as stored (gate {g}, up {u}, down {d}): "
-              f"{', '.join(fix)} promoted to Q8_0 (dequantize, ggml reference rounding), recorded in "
-              f"meta.conversions.experts", flush=True)
+        if gu_bad or d_bad or nv_bad:
+            fix = [r for r in ("gate", "up") if gu_bad and ty[r] != "Q8_0"]
+            if d_bad and ty["down"] != "Q8_0":
+                fix.append("down")
+            if not fix or nv_bad:
+                raise ConvertError(f"blk.{l}: gate {g}, up {u} and down {d} cannot share one layer, and the "
+                                   f"converter cannot requantize them to Q8_0 (NVFP4's scale tail covers all three "
+                                   f"projections; Q2_0, NVFP4, MXFP4, MXFP8 and Q8_K have no dequantizer here)")
+            for r in fix:
+                records.append(_requant_to(model, names[r], ts[r], l, r, ty[r], "Q8_0",
+                                           "the engine runs one activation format per expert layer"))
+            print(f"note: blk.{l}'s experts cannot share one layer as stored (gate {g}, up {u}, down {d}): "
+                  f"{', '.join(fix)} promoted to Q8_0 (dequantize, ggml reference rounding), recorded in "
+                  f"meta.conversions.experts", flush=True)
+            ty = {r: model.where[names[r]][1].type_name for r in ROLES}
+        g, u = ty["gate"], ty["up"]
+        if (g != u and (g, u) != GPU_MIX_PAIR) or g not in GPU_GU_TYPES:
+            target = "Q8_0" if "Q8_0" in (g, u) else "Q6_K"
+            fix = [r for r in ("gate", "up") if ty[r] != target]
+            if g != u:
+                why = "the engine's GPU expert kernels run one gate/up type per layer"
+                what = f"store gate {g} and up {u}, which the engine's GPU expert kernels cannot run together"
+            else:
+                why = f"the engine has no GPU expert kernel for a {g} gate/up"
+                what = f"store gate and up as {g}, for which the engine has no GPU expert kernel"
+            for r in fix:
+                records.append(_requant_to(model, names[r], model.where[names[r]][1], l, r, ty[r], target, why))
+            print(f"note: blk.{l}'s experts {what}: {', '.join(fix)} promoted to {target} (dequantize, ggml "
+                  f"reference rounding), recorded in meta.conversions.experts", flush=True)
     return records
 
 
-def _requant_to_q8_0(model: SourceModel, name: str, t: TensorInfo, layer: int, role: str, type_name: str) -> dict:
-    """One expert tensor's stored blocks -> Q8_0 blocks over the same values, installed in the source."""
+def _requant_to(model: SourceModel, name: str, t: TensorInfo, layer: int, role: str, type_name: str,
+                target: str, why: str) -> dict:
+    """One expert tensor's stored blocks -> `target` blocks over the same values, installed in the source."""
     try:
         values = _dequantize(model.bytes(name), type_name)
     except (KeyError, NotImplementedError, ValueError) as e:
         raise ConvertError(f"blk.{layer}'s {role} experts are {type_name}, which the converter cannot dequantize "
-                           f"to requantize to Q8_0") from e
+                           f"to requantize to {target}") from e
+    block = _REQUANT_BLOCK[target]
     n_expert = int(t.shape[2])
-    if values.size % 32 or (values.size // n_expert) % 32:
+    if values.size % block or (values.size // n_expert) % block:
         raise ConvertError(f"blk.{layer}'s {role} experts ({values.size} values over {n_expert} experts) do not cut "
-                           f"into whole 32-value Q8_0 blocks per expert")
-    data = q8_0(values)
-    got = ggufq.dequantize(np.frombuffer(data, dtype=np.uint8), ggufq.GGMLQuantizationType.Q8_0)
-    model.set_requant(name, TensorInfo(name, t.shape, 8, "Q8_0", t.offset), data)
-    return {"name": name, "src_type": type_name, "dst_type": "Q8_0",
-            "method": "dequantize->Q8_0, ggml reference rounding (the engine runs one activation format per expert layer)",
+                           f"into whole {block}-value {target} blocks per expert")
+    data = (q8_0 if target == "Q8_0" else q6_k)(values)
+    got = ggufq.dequantize(np.frombuffer(data, dtype=np.uint8), ggufq.GGMLQuantizationType[target])
+    model.set_requant(name, TensorInfo(name, t.shape, int(ggufq.GGMLQuantizationType[target]), target, t.offset), data)
+    return {"name": name, "src_type": type_name, "dst_type": target,
+            "method": f"dequantize->{target}, ggml reference rounding ({why})",
             "exact": bool(np.array_equal(got, values)),
             "max_abs_err": float(np.max(np.abs(got - values))) if values.size else 0.0}
 

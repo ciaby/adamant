@@ -365,6 +365,147 @@ class ExpertPromotionTest(unittest.TestCase):
             S.normalize_expert_types(src)
 
 
+class ExpertGpuUnifyTest(unittest.TestCase):
+    """A UD-style GGUF whose layers mix the types the engine's GPU expert kernels cannot run together: a Q4_K gate
+    over a Q6_K up unifies to Q6_K, an IQ4_NL gate over a Q8_0 up to Q8_0 (Q6_K would drop bits there), a uniform
+    IQ4_NL pair -- a type with no GPU gate/up kernel -- promotes both, and the engine's one mixed pair (IQ2_S over
+    IQ2_XXS) stays as stored. The zero-filled tensors are bytes of the right geometry; the converter only
+    dequantizes them."""
+
+    TOKENS = ["a", "b", "c", "d", "e", "f"]
+    # per expert (256 values) bytes of the stored types, from the GGUF block geometry
+    Q4_K_PER, IQ4_NL_PER, Q6_K_PER, Q8_0_PER, IQ2_S_PER, IQ2_XXS_PER = 144, 144, 210, 272, 82, 66
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.t = t
+        rng = np.random.default_rng(0)
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add("qwen4exp.block_count", 4, "u32")
+        g.add("tokenizer.ggml.tokens", self.TOKENS)
+        g.add("tokenizer.chat_template", "{{ x }}")
+        router = rng.integers(-8, 9, size=(8, 4)).astype(np.float32)
+        attn = rng.standard_normal((3, 8)).astype(np.float32)
+        embd = rng.standard_normal((5, 8)).astype(np.float32)
+        ple = rng.standard_normal((2, 6)).astype(np.float32)
+        g.add_f32("token_embd.weight", embd)
+        g.add_f32("per_layer_token_embd.weight", ple)
+        for l in range(4):
+            g.add_f32(f"blk.{l}.ffn_gate_inp.weight", router)
+            g.add_f32(f"blk.{l}.attn_q.weight", attn)
+        v6 = S.q6_k(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8)
+        v8 = S.q8_0(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8)
+        # layer 0: the real pack's first shape -- Q4_K gate, Q6_K up, Q4_K down; the gate unifies up to Q6_K
+        g.add_raw("blk.0.ffn_gate_exps.weight", [16, 16, 4], "Q4_K", bytes(1024 // 256 * self.Q4_K_PER))
+        g.add_raw("blk.0.ffn_up_exps.weight", [16, 16, 4], "Q6_K", v6)
+        g.add_raw("blk.0.ffn_down_exps.weight", [16, 16, 4], "Q4_K", bytes(1024 // 256 * self.Q4_K_PER))
+        # layer 1: IQ4_NL gate over Q8_0 up and down -- the gate promotes to Q8_0, the widest
+        g.add_raw("blk.1.ffn_gate_exps.weight", [16, 16, 4], "IQ4_NL", bytes(1024 // 32 * self.IQ4_NL_PER))
+        g.add_raw("blk.1.ffn_up_exps.weight", [16, 16, 4], "Q8_0", v8)
+        g.add_raw("blk.1.ffn_down_exps.weight", [16, 16, 4], "Q8_0", v8)
+        # layer 2: uniform IQ4_NL gate and up -- no GPU gate/up kernel for the type; both promote to Q6_K
+        g.add_raw("blk.2.ffn_gate_exps.weight", [16, 16, 4], "IQ4_NL", bytes(1024 // 32 * self.IQ4_NL_PER))
+        g.add_raw("blk.2.ffn_up_exps.weight", [16, 16, 4], "IQ4_NL", bytes(1024 // 32 * self.IQ4_NL_PER))
+        g.add_raw("blk.2.ffn_down_exps.weight", [16, 16, 4], "Q6_K", v6)
+        # layer 3: the engine's one mixed pair -- IQ2_S gate over IQ2_XXS up; stays as stored
+        g.add_raw("blk.3.ffn_gate_exps.weight", [16, 16, 4], "IQ2_S", bytes(1024 // 256 * self.IQ2_S_PER))
+        g.add_raw("blk.3.ffn_up_exps.weight", [16, 16, 4], "IQ2_XXS", bytes(1024 // 256 * self.IQ2_XXS_PER))
+        g.add_raw("blk.3.ffn_down_exps.weight", [16, 16, 4], "Q8_0", v8)
+        self.gguf = g.write(t / "m-00001-of-00001.gguf")
+        vocab = json.dumps({k: i for i, k in enumerate(self.TOKENS)})
+        self.tok = {"tokenizer.json": b"{}", "vocab.json": vocab.encode(), "merges.txt": b"a b\n",
+                    "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
+        self._orig = convert.export_tokenizer
+
+        def tokenizer_files(first, out_dir):
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            for k, v in self.tok.items():
+                (d / k).write_bytes(v)
+            return sorted(d.iterdir())
+        convert.export_tokenizer = tokenizer_files
+
+    def tearDown(self):
+        convert.export_tokenizer = self._orig
+        self.tmp.cleanup()
+
+    def test_normalize_promotes_only_what_the_gpu_kernels_cannot_run_together(self):
+        src = S.SourceModel([self.gguf])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            recs = S.normalize_expert_types(src)
+        self.assertEqual([(r["name"], r["src_type"], r["dst_type"]) for r in recs], [
+            ("blk.0.ffn_gate_exps.weight", "Q4_K", "Q6_K"),
+            ("blk.1.ffn_gate_exps.weight", "IQ4_NL", "Q8_0"),
+            ("blk.2.ffn_gate_exps.weight", "IQ4_NL", "Q6_K"),
+            ("blk.2.ffn_up_exps.weight", "IQ4_NL", "Q6_K")])
+        self.assertTrue(all(r["exact"] for r in recs))   # the zero-filled fixtures dequantize to zeros
+        self.assertIn("blk.0", out.getvalue())
+        self.assertIn("blk.2", out.getvalue())
+        self.assertNotIn("blk.3", out.getvalue())
+        ty = {n: src.where[n][1].type_name for n in src.where if n.endswith("_exps.weight")}
+        self.assertEqual(ty["blk.0.ffn_gate_exps.weight"], "Q6_K")
+        self.assertEqual(ty["blk.0.ffn_down_exps.weight"], "Q4_K")     # down keeps its own type
+        self.assertEqual(ty["blk.3.ffn_gate_exps.weight"], "IQ2_S")    # the engine's mixed pair stays
+        self.assertEqual(ty["blk.3.ffn_up_exps.weight"], "IQ2_XXS")
+
+    def test_the_pack_carries_the_unified_types_and_verifies(self):
+        args = type("A", (), dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
+                                  mtp_dense=None, draft_vocab=None, name="Tiny", compat_bf16=False, no_vision=True,
+                                  force=False, sections_from=None))()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            convert.convert(args)
+        self.assertIn("blk.0", out.getvalue())
+        m = ModelFile(str(self.t / "out.basalt"))
+        rows = {int(f[0]): f for f in (line.split() for line in m.read("experts.layout").decode().splitlines())
+                if f and not f[0].startswith("#")}
+        self.assertEqual(rows[0][1:3], ["14", "12"])               # gate Q6_K unified, down Q4_K as stored
+        self.assertEqual(rows[1][1:3], ["8", "8"])
+        self.assertEqual(rows[2][1:3], ["14", "14"])
+        self.assertEqual([rows[3][1], rows[3][2], rows[3][5]], ["22", "8", "16"])   # the pair, as stored (v7)
+        meta = json.loads(m.read("meta"))
+        self.assertEqual([r["name"] for r in meta["conversions"]["experts"]], [
+            "blk.0.ffn_gate_exps.weight", "blk.1.ffn_gate_exps.weight",
+            "blk.2.ffn_gate_exps.weight", "blk.2.ffn_up_exps.weight"])
+        # the promoted tensors hold the requantization of the stored bytes, per expert in order; every other
+        # tensor is byte for byte.  Each layer's blob is [gate | up | down] per expert.
+        src = S.SourceModel([self.gguf])
+        sec = m.read("experts")
+        blobs = {0: self.Q6_K_PER * 2 + self.Q4_K_PER, 1: self.Q8_0_PER * 3,
+                 2: self.Q6_K_PER * 3, 3: self.IQ2_S_PER + self.IQ2_XXS_PER + self.Q8_0_PER}
+        offs = {0: (self.Q6_K_PER, self.Q6_K_PER), 1: (self.Q8_0_PER, self.Q8_0_PER),
+                2: (self.Q6_K_PER, self.Q6_K_PER), 3: (self.IQ2_S_PER, self.IQ2_XXS_PER)}
+
+        # spelled out per layer, the way the blob reads
+        def slices(l, role):
+            off, blob = int(rows[l][3]), blobs[l]
+            at = {"gate": 0, "up": offs[l][0], "down": offs[l][0] + offs[l][1]}[role]
+            per = {"gate": rows[l][1], "up": rows[l][5], "down": rows[l][2]}[role]
+            size = {14: self.Q6_K_PER, 12: self.Q4_K_PER, 20: self.IQ4_NL_PER, 8: self.Q8_0_PER,
+                    22: self.IQ2_S_PER, 16: self.IQ2_XXS_PER}[int(per)]
+            return b"".join(sec[off + e * blob + at: off + e * blob + at + size] for e in range(4))
+
+        def stored(name):
+            return src.bytes(name).tobytes()
+
+        self.assertEqual(slices(0, "gate"), S.q6_k(ggufq.dequantize(
+            src.bytes("blk.0.ffn_gate_exps.weight"), ggufq.GGMLQuantizationType.Q4_K)))
+        self.assertEqual(slices(0, "up"), stored("blk.0.ffn_up_exps.weight"))
+        self.assertEqual(slices(0, "down"), stored("blk.0.ffn_down_exps.weight"))
+        self.assertEqual(slices(1, "gate"), S.q8_0(ggufq.dequantize(
+            src.bytes("blk.1.ffn_gate_exps.weight"), ggufq.GGMLQuantizationType.IQ4_NL)))
+        self.assertEqual(slices(1, "up"), stored("blk.1.ffn_up_exps.weight"))
+        want2 = S.q6_k(np.zeros(1024, dtype=np.float32))
+        self.assertEqual(slices(2, "gate"), want2)
+        self.assertEqual(slices(2, "up"), want2)
+        self.assertEqual(slices(2, "down"), stored("blk.2.ffn_down_exps.weight"))
+        for role in ("gate", "up", "down"):
+            self.assertEqual(slices(3, role), stored(f"blk.3.ffn_{role}_exps.weight"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
+
+
 class SameTokensTest(unittest.TestCase):
     """--sections-from: the base pack's token list against the GGUF's."""
 

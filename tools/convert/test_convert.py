@@ -335,6 +335,8 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(off, len(out))
 
     def test_gate_up_of_two_types_write_a_v7_layout(self):
+        # The engine runs exactly one mixed gate/up pair (IQ2_S over IQ2_XXS): it keeps both types and the v7
+        # layout. Any other mix is unified before writing (ExpertGpuUnifyTest covers that).
         g = GGUFWriter()
         rng = np.random.default_rng(1)
         g.add("general.architecture", "qwen")
@@ -343,20 +345,21 @@ class ConvertTest(unittest.TestCase):
         g.add_f32("token_embd.weight", self.embd)
         g.add_f32("per_layer_token_embd.weight", self.ple)
         raw = {}
-        for l, (gt, ut) in enumerate((("Q5_K", "Q5_K"), ("Q5_K", "Q6_K"))):
+        for l, (gt, ut, gnb, unb) in enumerate((("Q5_K", "Q5_K", 176, 176), ("IQ2_S", "IQ2_XXS", 82, 66))):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", self.router)
-            for role, t, cols, nb in (("gate", gt, 256, 176), ("up", ut, 256, 176 if ut == "Q5_K" else 210),
+            for role, t, cols, nb in (("gate", gt, 256, gnb), ("up", ut, 256, unb),
                                       ("down", "Q8_0", 32, 34)):
                 raw[(l, role)] = rng.bytes(nb * 2 * N_EXPERT)
                 g.add_raw(f"blk.{l}.ffn_{role}_exps.weight", [cols, 2, N_EXPERT], t, raw[(l, role)])
         path = g.write(self.t / "mix-00001-of-00001.gguf")
         convert.convert(self.args(gguf=[str(path)]))
         m = self.model()
-        b0, b1 = 2 * (176 + 176 + 34), 2 * (176 + 210 + 34)
+        b0, b1 = 2 * (176 + 176 + 34), 2 * (82 + 66 + 34)
         lines = m.read("experts.layout").decode().splitlines()
         self.assertEqual(lines[0], f"# experts v7: layer gu_type d_type offset blob_bytes up_type "
                                    f"(n_expert {N_EXPERT}, total {(b0 + b1) * N_EXPERT})")
-        self.assertEqual(lines[1:], [f"0 13 8 0 {b0} 13", f"1 13 8 {b0 * N_EXPERT} {b1} 14"])
+        self.assertEqual(lines[1:], [f"0 13 8 0 {b0} 13", f"1 22 8 {b0 * N_EXPERT} {b1} 16"])
+        self.assertNotIn("experts", json.loads(m.read("meta"))["conversions"])
         out = m.read("experts")
         e = 1
         want = b"".join(raw[(1, r)][e * (len(raw[(1, r)]) // N_EXPERT):(e + 1) * (len(raw[(1, r)]) // N_EXPERT)]
@@ -464,10 +467,10 @@ class ConvertTest(unittest.TestCase):
             g.add("split.count", 2, "u32")
         g1.add_f32("token_embd.weight", self.embd)
         g1.add_f32("per_layer_token_embd.weight", self.ple)
-        for l, (gt, ut) in enumerate((("Q5_K", "Q5_K"), ("Q5_K", "Q6_K"))):
+        for l, (gt, ut, gnb, unb) in enumerate((("Q5_K", "Q5_K", 176, 176), ("IQ2_S", "IQ2_XXS", 82, 66))):
             dst = g1 if l == 0 else g2
             dst.add_f32(f"blk.{l}.ffn_gate_inp.weight", self.router)
-            for role, t, cols, nb in (("gate", gt, 256, 176), ("up", ut, 256, 176 if ut == "Q5_K" else 210),
+            for role, t, cols, nb in (("gate", gt, 256, gnb), ("up", ut, 256, unb),
                                       ("down", "Q8_0", 32, 34)):
                 dst.add_raw(f"blk.{l}.ffn_{role}_exps.weight", [cols, 2, N_EXPERT], t, rng.bytes(nb * 2 * N_EXPERT))
         total_t = len(g1.tensors) + len(g2.tensors)
@@ -490,7 +493,7 @@ class ConvertTest(unittest.TestCase):
         for n in m_v7.names():
             data = m_v7.read(n)
             if n == "experts.layout":
-                data = data.replace(b" 14\n", b" 13\n")
+                data = data.replace(b" 16\n", b" 13\n")   # layer 1's up_type: IQ2_XXS written as Q5_K
             w.add_bytes(n, data)
         w.close()
         self.assertFalse(verify_pack.verify(str(bad_v7), [str(s1), str(s2)], workers=1))

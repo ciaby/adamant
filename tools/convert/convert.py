@@ -151,10 +151,11 @@ Adding the drafter to a deepseek41 pack that exists
                      puts them back and cuts the file to its old size.
 
 Expert types that cannot share one layer
-    The engine runs one activation format per expert layer: a layer whose gate and up are stored in types with
-    different ones (a per-tensor quantization can mix them) cannot load as stored. The converter promotes such a
-    layer's gate and up to Q8_0 (dequantize, ggml reference rounding) and records it in meta.conversions.experts;
-    a mix it cannot promote (NVFP4, Q2_0, MXFP) is refused. Float experts stay as stored.
+    The engine runs one activation format per expert layer and its GPU expert kernels run one gate/up type per
+    layer: a layer whose gate and up are stored in types the engine cannot run together cannot load as stored. The
+    converter promotes them to a common type -- Q8_0 for the CPU activation families, Q6_K or Q8_0 for the GPU
+    kernels' single type (dequantize, ggml reference rounding) -- and records it in meta.conversions.experts; a mix
+    it cannot promote (NVFP4, Q2_0, MXFP) is refused. Float experts stay as stored.
 
 Options
   --name NAME        the model's name, reported by the server
