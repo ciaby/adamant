@@ -16,6 +16,10 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 
 `--help` 说明每个输入。`--compat-bf16` 用于转换以其他类型存储 BF16 投影的 GGUF。这样构建、又没有官方调校 drafter 的 pack 会比官方文件慢。
 
+若某专家层的 gate 与 up 以引擎无法用单一激活格式运行的类型存储（逐张量量化可能在一层内混用），转换器会把该层的
+gate 与 up 提升到 Q8_0——先反量化，再按 ggml 的参考舍入重新量化，记录在 `meta.conversions.experts`。无法提升的
+混合（NVFP4、Q2_0、MXFP）会被拒绝；浮点专家保持原样存储。
+
 从分片下载中截出的单个文件会保留那次下载的 `split.count` 与 `split.tensors.count`，它们描述的是来源模型而非这个文件。当它声明的每个 tensor 都落在文件之内时，它按完整模型打开；否则以被截断为由拒绝；分片模型的各个分片仍会按这些键校验。
 
 ## Packs

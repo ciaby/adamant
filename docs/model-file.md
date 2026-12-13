@@ -23,6 +23,11 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
 without the official tuned drafter is slower than the official file.
 
+An expert layer whose gate and up are stored in types the engine cannot run against one activation format (a
+per-tensor quantization can mix them in one layer) gets its gate and up promoted to Q8_0 -- dequantized and
+requantized with ggml's reference rounding, recorded in `meta.conversions.experts`. A mix that cannot be promoted
+(NVFP4, Q2_0, MXFP) is refused; float experts stay as stored.
+
 A single file cut out of a split download keeps that download's `split.count` and `split.tensors.count`, which describe
 the model it came from rather than the file. It opens as a whole model when every tensor it declares lies inside it,
 and is refused as cut short otherwise; the shards of a split model are still checked against those keys.
