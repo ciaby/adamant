@@ -9,6 +9,8 @@
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
 
+#include <cstring>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -17,7 +19,7 @@ namespace {
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
 class QfnModel final : public basalt::model::LoadedModel {
 public:
-    QfnModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    QfnModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers, QfnEngine& engine) : engine_(engine) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
@@ -31,9 +33,14 @@ public:
     basalt::model::Result attach(const basalt::model::LoadRequest&, std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override {
         return {basalt::model::Status::Error, "qwen4exp starts through its own load"};
     }
+    /// The periodic save between requests; the exit save is QfnEngine::at_exit()'s, which every way out of serve() runs.
+    void save_expert_profile(const char* why) override {
+        if (std::strcmp(why, "exit") != 0) engine_.save_profile(why);
+    }
 
 private:
     basalt::model::ModelDesc desc_;
+    QfnEngine& engine_;
 };
 
 }  // namespace
@@ -250,7 +257,7 @@ int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers);
+    started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers, *this);
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<QfnSession>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {

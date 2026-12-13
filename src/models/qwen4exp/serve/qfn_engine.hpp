@@ -168,6 +168,8 @@ public:
     int64_t gpu_slots() const;
     std::string peer_slots_sent;
     void at_exit();
+    /// The learned placement as the --expert-profile-save profile; `why` names the moment for the log.
+    void save_profile(const char* why);
     basalt::program::serve::LookupCounts lookup_counts();
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
     int serve();
@@ -505,7 +507,6 @@ private:
     bool xq_round();
     bool xq_advance(bool wait);
     bool xq_drain();
-    void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
