@@ -1843,6 +1843,11 @@ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp
 target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
+# the hc up product on 8-bit rows (FP8 and int8) fused with the mix, against a double-precision reference
+add_executable(prefill_hc_up_mix_q_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_q_test.cpp)
+target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME prefill_hc_up_mix_q_test COMMAND prefill_hc_up_mix_q_test --no-bench)
+set_tests_properties(prefill_hc_up_mix_q_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 if(BASALT_BLACKWELL)   # the FP8 mix chain is Blackwell's (its library builds there only)
   add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
   target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
