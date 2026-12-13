@@ -119,6 +119,32 @@ The first end-to-end quality measurement of the Ada port, on the merged build (`
   ([paired mode](quality-suite.md)). The distribution is heavily right-tailed (median 0.0008, p99
   1.92, max 20.8): most rows are near-identical, a few cascade.
 
+### The Unbound Q4_K_M pack
+
+The per-tensor mixed `Qwen4-35B-A3B-Unbound` Q4_K_M GGUF, packed with the converter at
+`b1547016b`: its expert-type promotion moves layers 0-9's gate and their Q4_K downs to Q6_K
+and layer 39's gate to Q8_0 — precision-increasing versus the stored bytes, every other
+tensor bit-identical — with DFlash2 attached. The engine is the source at `d2d354617`; the
+scored binary's stamp reads `a28c466362-dirty`, taken when it was built before those commits
+captured the tree, and no engine source changed after them.
+
+- **Run:** the command and reference of the baseline above; the engine took its defaults for
+  everything else. One RTX 4070 Super at an enforced 220 W limit, PCIe Gen3 x16 host, Xeon
+  E5-2680 v4 (AVX-2 expert kernels); 1690 s for the suite.
+- **Results** (assistant rows, conversation-bootstrap bars):
+
+| KLD mean | median | p99 | max | top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.136857 ± 0.005341 | 0.001531 | 1.947692 | 12.288059 | 91.86 ± 0.30% | 1.075819 ± 0.004555 |
+
+  Mean dp -1.84 ± 0.15%, RMS dp 15.26 ± 0.29%; PPL 1.2635 ± 0.0113 against the reference's
+  1.1745 ± 0.0063. 5,237,753 reference ids fell outside the engine's top-256 rows.
+- **Status:** a pack-versus-pack comparison against the same reference, not a paired A/B of
+  the promotion — the pack before it never loaded. Against the IQ3_S baseline: better PPL, dp
+  and top-1, a better tail (max 12.3 versus 20.8), a ~2σ worse KLD mean (0.1369 versus
+  0.1215) — mean KLD is dominated by a few cascading rows, and these are different
+  quantizations of the same base.
+
 ## Required evidence
 
 The [contribution requirements](../../CONTRIBUTING.md) apply, in particular the
