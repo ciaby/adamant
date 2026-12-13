@@ -193,6 +193,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
   src/models/qwen4exp/serve/kv.cpp
+  src/models/qwen4exp/serve/kv_pool_floor.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
@@ -273,6 +274,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_prefill_tap_slot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_prefill_tap_slot_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_prefill_tap_slot_test COMMAND qwen4exp_prefill_tap_slot_test)
+  # the room of a KV floor on a card of the elastic KV and the cache cut that makes it (pool_floor_room.hpp, CPU only)
+  add_executable(pool_floor_room_test tests/program/pool_floor_room_test.cpp)
+  target_include_directories(pool_floor_room_test PRIVATE src/models/qwen4exp/serve include)
+  target_link_libraries(pool_floor_room_test PRIVATE warnings)
+  basalt_cpu_test(NAME pool_floor_room_test COMMAND pool_floor_room_test)
+  set_tests_properties(pool_floor_room_test PROPERTIES TIMEOUT 60)
   # the elastic KV line's text: the one-card line, then a part per later card (host only)
   add_executable(qwen4exp_kv_line_test tests/models/qwen4exp/serve/kv_line_test.cpp)
   target_include_directories(qwen4exp_kv_line_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
