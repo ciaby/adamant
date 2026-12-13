@@ -598,7 +598,6 @@ basalt::core::DecodeHostTiming::AdaptStats QfnSession::decode_adapt_stats() cons
 
 // ---- the engine's facts
 
-Result QfnSession::probe_env(basalt::program::ProbeEnv& env) { return e_.probe_env(env); }
 
 Result QfnSession::set_low_memory(bool low, int64_t& expert_slots) {
     std::string err;
