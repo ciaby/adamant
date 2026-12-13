@@ -650,7 +650,6 @@ def main() -> int:
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout)
-    router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked

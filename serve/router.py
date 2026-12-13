@@ -90,10 +90,6 @@ class Router:
         self.active: collections.OrderedDict = collections.OrderedDict()   # the loaded models, least recently used first
         self.busy = collections.Counter()               # each model's granted requests that have not left
         self.slept: list = []                           # the models externally parked; no automatic turns until wake
-    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None):
-        """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
-        recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
-        `shared` (the settings every model shares) is all the router has; without one the first service holds them."""
         self.services = list(services)
         self.pools = pools or {}
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
