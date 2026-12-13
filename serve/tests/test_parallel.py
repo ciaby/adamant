@@ -1988,6 +1988,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             log_path = Path(d) / "eng.log"
             fake_proc = mock.Mock()
+            fake_proc.returncode = None               # not reaped yet: no exit status to name
             fake_proc.stdin = FailingClose()
             fake_proc.stdout = io.StringIO("")  # immediate EOF -> max_context stays 0
             fake_proc.stderr = io.StringIO()
