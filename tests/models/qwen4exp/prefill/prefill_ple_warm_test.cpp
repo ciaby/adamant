@@ -76,7 +76,7 @@ int main() {
         };
         auto launch = [&](const PleWarmPlan&) {
             ++launches;
-            return std::async(std::launch::deferred, [] {});
+            std::promise<void> done; done.set_value(); return done.get_future();
         };
         const bool first = gate.try_schedule(0, 17000, kE, kHD, q_tight, launch);
         const bool second = gate.try_schedule(0, 17000, kE, kHD, q_tight, launch);
@@ -94,7 +94,7 @@ int main() {
         };
         auto launch = [&](const PleWarmPlan&) {
             ++launches;
-            return std::async(std::launch::deferred, [] {});
+            std::promise<void> done; done.set_value(); return done.get_future();
         };
         const bool first = gate.try_schedule(0, 8192, kE, kHD, q_fail, launch);
         const bool second = gate.try_schedule(0, 8192, kE, kHD, q_ok, launch);
@@ -114,7 +114,7 @@ int main() {
         auto launch = [&](const PleWarmPlan&) {
             ++launches;
             if (std::this_thread::get_id() != caller) ran_off_thread.store(true);
-            return std::async(std::launch::deferred, [] {});
+            std::promise<void> done; done.set_value(); return done.get_future();
         };
         const bool first = gate.try_schedule(0, 22016, kE, kHD, q_room, launch);
         check("warm-up runs on the calling thread", first && launches.load() == 1 && !ran_off_thread.load());
