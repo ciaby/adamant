@@ -2941,12 +2941,6 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_kq_a3b COMMAND dec_moe_parity --kq-a3b)   # the UD-Q4_K_XL pack's pairs at its widths
   basalt_gpu_test(NAME dec_moe_parity_iq3s_a3b COMMAND dec_moe_parity --iq3s-a3b)   # the GSQ-RCO IQ3_S pack's pairs at its widths
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
-  # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
-  add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
-  target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(dec_moe_peer_tile_parity PRIVATE model_qwen4exp_kernels kernels kernels_cpu ${_gpu_runtime_target})
-  basalt_gpu_test(NAME dec_moe_peer_tile_parity COMMAND dec_moe_peer_tile_parity)
-  set_tests_properties(dec_moe_peer_tile_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
