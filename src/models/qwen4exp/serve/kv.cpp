@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
+#include "pool_floor_room.hpp"
 
 #include <optional>
 #include <thread>

@@ -587,6 +587,13 @@ private:
     };
     KvSide kv_side(int k);
     int64_t cache_floor_slots_side(const KvSide& sd);
+    /// The KV floor (--kv-pool full|N): the reservoir's free pages on a side, the KV bytes a grow adds above it, whether
+    /// a side's frees are VRAM (parking may take them), and the floor's hold at the end of the start.
+    int64_t pool_floor_free(int side) const;
+    int64_t kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const;
+    bool park_frees_vram(int side) const;
+    bool hold_pool_floor(std::string& e);
+    int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) const;
     /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
     bool side_all_resident(const KvSide& sd);
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
@@ -594,7 +601,7 @@ private:
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
     bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                         const basalt::core::SessionState* self = nullptr);
+                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0);
     basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd, int64_t cap = -1);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
