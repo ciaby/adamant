@@ -629,8 +629,8 @@ bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey
 void Runtime::save_expert_profile(bool at_exit) {
     if (o.expert_profile_save.empty()) return;
     const auto now = Clock::now();
-    if (!at_exit && o.expert_profile_save_min > 0 &&
-        std::chrono::duration<double>(now - profile_saved_at).count() < o.expert_profile_save_min * 60.0)
+    if (!at_exit && (o.expert_profile_save_min <= 0 ||
+        std::chrono::duration<double>(now - profile_saved_at).count() < o.expert_profile_save_min * 60.0))
         return;
     profile_saved_at = now;
     model_save_expert_profile(at_exit ? "exit" : "interval");
