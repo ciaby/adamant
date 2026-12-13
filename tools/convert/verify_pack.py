@@ -95,6 +95,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    # the promotion the build applied: the pack's experts are what the engine can load, so the source is read as
+    # the sections read it
+    S.normalize_expert_types(src)
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     # the source's next-n blocks the build dropped (qwen4exp packs): their tensors are nowhere in the pack, by design

@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import ggufq  # noqa: E402
 from arch import for_architecture  # noqa: E402
-from gguf_reader import GGUFFile  # noqa: E402
+from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 
 
@@ -138,6 +138,7 @@ class SourceModel:
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
+        self.requant: dict[str, np.ndarray] = {}
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
                 if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
@@ -152,18 +153,35 @@ class SourceModel:
                 self.where[t.name] = (g, t, p)
 
     def bytes(self, name: str) -> np.ndarray:
+        over = self.requant.get(name)
+        if over is not None:
+            return over
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
 
     def bytes_len(self, name: str, n: int) -> np.ndarray:
         """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
+        over = self.requant.get(name)
+        if over is not None:
+            if n > over.size:
+                raise ConvertError(f"{name}: {n} bytes asked of a tensor requantized to {over.size}")
+            return over[:n]
         g, t, p = self.where[name]
         if p not in self._maps:
             self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
         a = g.data_start + t.offset
         return self._maps[p][a:a + n]
 
+    def set_requant(self, name: str, info: TensorInfo, data: bytes) -> None:
+        """Store a tensor in a form other than its shard's: `where` carries `info` and `bytes` serves `data`; the
+        shard's own bytes for the name are no longer read."""
+        g, _, p = self.where[name]
+        self.where[name] = (g, info, p)
+        self.requant[name] = np.frombuffer(data, dtype=np.uint8)
+
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""
+        if name in self.requant:
+            raise ConvertError(f"{name} was requantized; it has no range in its shard")
         g, t, p = self.where[name]
         return p, g.data_start + t.offset, self.size_of(name, t)
 
@@ -328,6 +346,88 @@ class Dense:
 
 
 # ------------------------------------------------------------------ experts
+# The engine runs one layer's gate and up against a single activation format: the types group by the vec_dot_type
+# of its CPU dot-product table (src/kernels/cpu/ggml/ggml_cpu_dots.c), and a layer whose gate and up land in
+# different groups -- or in a type the table has no dot product for -- cannot load. A per-tensor quantization (a
+# UD-style GGUF) can mix them inside one layer; the converter promotes such a layer's quantized gate and up to
+# Q8_0, the form every dequantizable type here requantizes to with ggml's reference rounding (the engine's own
+# quantize_row_q8_0) and the widest of them. Float expert tensors stay as stored. The engine's special mixes
+# (Q2_0, NVFP4) and the formats ggufq has no dequantizer for are refused: a pack the engine cannot load is a bug,
+# not a conversion.
+ACT_FAMILIES = {
+    "Q2_K": "Q8_K", "Q3_K": "Q8_K", "Q4_K": "Q8_K", "Q5_K": "Q8_K", "Q6_K": "Q8_K",
+    "IQ1_S": "Q8_K", "IQ1_M": "Q8_K", "IQ2_XXS": "Q8_K", "IQ2_XS": "Q8_K", "IQ2_S": "Q8_K",
+    "IQ3_XXS": "Q8_K", "IQ3_S": "Q8_K", "IQ4_XS": "Q8_K",
+    "Q2_0": "Q8_0", "Q5_0": "Q8_0", "Q8_0": "Q8_0", "IQ4_NL": "Q8_0",
+    "MXFP4": "Q8_0", "NVFP4": "Q8_0", "MXFP8": "Q8_0",
+    "Q5_1": "Q8_1",
+}
+# the engine takes no other type beside Q2_0 or NVFP4 in one gate/up pair, and an NVFP4 layer's scale tail covers
+# all three projections together
+_SPECIAL_MIX = ("Q2_0", "NVFP4")
+
+
+def normalize_expert_types(model: SourceModel) -> list[dict]:
+    """Promote the gate and up of every expert layer the engine cannot run as stored to Q8_0, in the source the
+    sections read: `where` carries the new TensorInfo and `bytes` serves the requantized blocks. Returns the
+    conversion records for meta.conversions; empty when no layer needed it."""
+    layers: dict[int, dict[str, str]] = {}
+    for name in model.where:
+        m = EXPERT_RE.fullmatch(name)
+        if m is not None and name.endswith(".weight"):
+            layers.setdefault(int(name.split(".")[1]), {})[m.group(1)] = name
+    records = []
+    for l in sorted(layers):
+        roles = layers[l]
+        if not all(r in roles for r in ROLES):
+            continue                                # Experts reports the missing role
+        names = {r: roles[r] for r in ROLES}
+        ts = {r: model.where[names[r]][1] for r in ROLES}
+        ty = {r: ts[r].type_name for r in ROLES}
+        if any(ty[r] in FLOAT for r in ROLES):
+            continue                                # float expert tensors stay as stored
+        g, u, d = ty["gate"], ty["up"], ty["down"]
+        gu_bad = (ACT_FAMILIES.get(g) is None or ACT_FAMILIES.get(g) != ACT_FAMILIES.get(u)
+                  or (g != u and (g in _SPECIAL_MIX or u in _SPECIAL_MIX)))
+        d_bad = ACT_FAMILIES.get(d) is None
+        nv_bad = (g == "NVFP4") != (d == "NVFP4") or (u == "NVFP4") != (d == "NVFP4")
+        if not (gu_bad or d_bad or nv_bad):
+            continue
+        fix = [r for r in ("gate", "up") if gu_bad and ty[r] != "Q8_0"]
+        if d_bad and ty["down"] != "Q8_0":
+            fix.append("down")
+        if not fix or nv_bad:
+            raise ConvertError(f"blk.{l}: gate {g}, up {u} and down {d} cannot share one layer, and the "
+                               f"converter cannot requantize them to Q8_0 (NVFP4's scale tail covers all three "
+                               f"projections; Q2_0, NVFP4, MXFP4, MXFP8 and Q8_K have no dequantizer here)")
+        for r in fix:
+            records.append(_requant_to_q8_0(model, names[r], ts[r], l, r, ty[r]))
+        print(f"note: blk.{l}'s experts cannot share one layer as stored (gate {g}, up {u}, down {d}): "
+              f"{', '.join(fix)} promoted to Q8_0 (dequantize, ggml reference rounding), recorded in "
+              f"meta.conversions.experts", flush=True)
+    return records
+
+
+def _requant_to_q8_0(model: SourceModel, name: str, t: TensorInfo, layer: int, role: str, type_name: str) -> dict:
+    """One expert tensor's stored blocks -> Q8_0 blocks over the same values, installed in the source."""
+    try:
+        values = _dequantize(model.bytes(name), type_name)
+    except (KeyError, NotImplementedError, ValueError) as e:
+        raise ConvertError(f"blk.{layer}'s {role} experts are {type_name}, which the converter cannot dequantize "
+                           f"to requantize to Q8_0") from e
+    n_expert = int(t.shape[2])
+    if values.size % 32 or (values.size // n_expert) % 32:
+        raise ConvertError(f"blk.{layer}'s {role} experts ({values.size} values over {n_expert} experts) do not cut "
+                           f"into whole 32-value Q8_0 blocks per expert")
+    data = q8_0(values)
+    got = ggufq.dequantize(np.frombuffer(data, dtype=np.uint8), ggufq.GGMLQuantizationType.Q8_0)
+    model.set_requant(name, TensorInfo(name, t.shape, 8, "Q8_0", t.offset), data)
+    return {"name": name, "src_type": type_name, "dst_type": "Q8_0",
+            "method": "dequantize->Q8_0, ggml reference rounding (the engine runs one activation format per expert layer)",
+            "exact": bool(np.array_equal(got, values)),
+            "max_abs_err": float(np.max(np.abs(got - values))) if values.size else 0.0}
+
+
 class Experts:
     """The `experts` section and its `experts.layout`; each role is resolved by name in the shard that holds it."""
 

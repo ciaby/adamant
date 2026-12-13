@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arch as A  # noqa: E402
 import convert  # noqa: E402
+import ggufq  # noqa: E402
 import model_sections as S  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_reader import TensorInfo  # noqa: E402
@@ -264,6 +265,105 @@ class NextnDropTest(unittest.TestCase):
         self.assertFalse([n for n in index | set(meta["tensors"]) if n.startswith("blk.2.")])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
+
+
+class ExpertPromotionTest(unittest.TestCase):
+    """A UD-style GGUF whose last expert layer mixes the engine's activation families (a Q6_K gate over Q8_0
+    up/down): the converter promotes the gate to Q8_0 so the layer loads, records the promotion, and --verify
+    agrees the pack holds the promoted bytes."""
+
+    TOKENS = ["a", "b", "c", "d", "e", "f"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.t = t
+        rng = np.random.default_rng(0)
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add("qwen4exp.block_count", 2, "u32")
+        g.add("tokenizer.ggml.tokens", self.TOKENS)
+        g.add("tokenizer.chat_template", "{{ x }}")
+        router = rng.integers(-8, 9, size=(8, 4)).astype(np.float32)
+        attn = rng.standard_normal((3, 8)).astype(np.float32)
+        embd = rng.standard_normal((5, 8)).astype(np.float32)
+        ple = rng.standard_normal((2, 6)).astype(np.float32)
+        hc_down = rng.integers(-8, 9, size=(64, 2)).astype(np.float32) / 4   # GGUF order: ne0 (columns) first
+        hc_up = rng.integers(-8, 9, size=(32, 64)).astype(np.float32) / 8
+        g.add_f32("token_embd.weight", embd)
+        g.add_f32("per_layer_token_embd.weight", ple)
+        for l in range(2):
+            g.add_f32(f"blk.{l}.ffn_gate_inp.weight", router)
+            g.add_f32(f"blk.{l}.attn_q.weight", attn)
+        # layer 0: one family as stored (Q6_K gate/up, Q8_0 down) -- stays byte for byte
+        for role in ("gate", "up"):
+            g.add_raw(f"blk.0.ffn_{role}_exps.weight", [16, 16, 4], "Q6_K",
+                      S.q6_k(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8))
+        g.add_raw("blk.0.ffn_down_exps.weight", [16, 16, 4], "Q8_0",
+                  S.q8_0(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8))
+        # layer 1: the mix the engine refuses as stored (Q6_K gate, Q8_0 up and down) -- the gate promotes
+        g.add_raw("blk.1.ffn_gate_exps.weight", [16, 16, 4], "Q6_K",
+                  S.q6_k(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8))
+        for role in ("up", "down"):
+            g.add_raw(f"blk.1.ffn_{role}_exps.weight", [16, 16, 4], "Q8_0",
+                      S.q8_0(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8))
+        self.gguf = g.write(t / "m-00001-of-00001.gguf")
+        vocab = json.dumps({k: i for i, k in enumerate(self.TOKENS)})
+        self.tok = {"tokenizer.json": b"{}", "vocab.json": vocab.encode(), "merges.txt": b"a b\n",
+                    "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
+        self._orig = convert.export_tokenizer
+
+        def tokenizer_files(first, out_dir):
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            for k, v in self.tok.items():
+                (d / k).write_bytes(v)
+            return sorted(d.iterdir())
+        convert.export_tokenizer = tokenizer_files
+
+    def tearDown(self):
+        convert.export_tokenizer = self._orig
+        self.tmp.cleanup()
+
+    def test_the_mixed_layer_promotes_and_the_pack_verifies(self):
+        args = type("A", (), dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
+                                  mtp_dense=None, draft_vocab=None, name="Tiny", compat_bf16=False, no_vision=True,
+                                  force=False, sections_from=None))()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            convert.convert(args)
+        self.assertIn("blk.1", out.getvalue())
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        recs = meta["conversions"]["experts"]
+        self.assertEqual([r["name"] for r in recs], ["blk.1.ffn_gate_exps.weight"])
+        self.assertEqual((recs[0]["src_type"], recs[0]["dst_type"]), ("Q6_K", "Q8_0"))
+        rows = {int(f[0]): f for f in (line.split() for line in m.read("experts.layout").decode().splitlines())
+                if f and not f[0].startswith("#")}
+        self.assertEqual(rows[0][1:3], ["14", "8"])       # layer 0 as stored: Q6_K gate/up, Q8_0 down
+        self.assertEqual(rows[1][1:3], ["8", "8"])        # layer 1 promoted: Q8_0 gate, Q8_0 down
+        # the promoted gate holds ggml's Q8_0 rounding of the stored Q6_K values, per expert, in order
+        src = S.SourceModel([self.gguf])
+        want = S.q8_0(ggufq.dequantize(src.bytes("blk.1.ffn_gate_exps.weight"), ggufq.GGMLQuantizationType.Q6_K))
+        off, blob, per = int(rows[1][3]), int(rows[1][4]), len(want) // 4
+        sec = m.read("experts")
+        got = b"".join(sec[off + e * blob: off + e * blob + per] for e in range(4))
+        self.assertEqual(got, want)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
+
+    def test_a_type_with_no_dequantizer_is_refused(self):
+        rng = np.random.default_rng(1)
+        v = rng.standard_normal((16, 16, 4)).astype(np.float32) / 8
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add_raw("blk.0.ffn_gate_exps.weight", [16, 16, 4], "MXFP4", bytes(16 * 16 * 4 // 32 * 17))
+        g.add_raw("blk.0.ffn_up_exps.weight", [16, 16, 4], "Q6_K", S.q6_k(v))
+        g.add_raw("blk.0.ffn_down_exps.weight", [16, 16, 4], "Q6_K", S.q6_k(v))
+        path = g.write(self.t / "mix-00001-of-00001.gguf")
+        src = S.SourceModel([path])
+        with self.assertRaises(S.ConvertError):
+            S.normalize_expert_types(src)
+
 
 class SameTokensTest(unittest.TestCase):
     """--sections-from: the base pack's token list against the GGUF's."""

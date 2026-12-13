@@ -150,6 +150,12 @@ Adding the drafter to a deepseek41 pack that exists
   --roll-back --into PACK.basalt --undo-dir DIR
                      puts them back and cuts the file to its old size.
 
+Expert types that cannot share one layer
+    The engine runs one activation format per expert layer: a layer whose gate and up are stored in types with
+    different ones (a per-tensor quantization can mix them) cannot load as stored. The converter promotes such a
+    layer's gate and up to Q8_0 (dequantize, ggml reference rounding) and records it in meta.conversions.experts;
+    a mix it cannot promote (NVFP4, Q2_0, MXFP) is refused. Float experts stay as stored.
+
 Options
   --name NAME        the model's name, reported by the server
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
@@ -1070,6 +1076,7 @@ def convert(a) -> None:
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
+        expert_conversions = S.normalize_expert_types(model)
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
@@ -1268,6 +1275,7 @@ def convert(a) -> None:
                                    "bytes": nb, "offset": tensor_offsets[n]}
                                for n, _, _, nb, t in tensors}, **own_entries},
                 "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records,
+                                **({"experts": expert_conversions} if expert_conversions else {}),
                                 **({"nextn_dropped": mtp_ids} if mtp_ids and not arch.mtp_from_gguf else {})},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
