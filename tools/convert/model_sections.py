@@ -351,11 +351,13 @@ class Dense:
 # (src/kernels/cpu/ggml/ggml_cpu_dots.c), and a layer whose gate and up land in different groups -- or in a type
 # the table has no dot product for -- cannot load.  The GPU expert kernels (native_expert_supported in
 # src/kernels/cuda/iq_kernels.cu) run one gate/up type per layer: a pair without a mixed kernel of its own -- the
-# engine has exactly one, IQ2_S over IQ2_XXS -- or a gate/up type with no GPU kernel cannot load.  A per-tensor
-# quantization (a UD-style GGUF) can mix both ways inside one layer; the converter promotes the roles out of line
-# to a type the engine runs, with ggml's reference rounding (the engine's own quantizers), and records it.  Float
-# expert tensors stay as stored.  The engine's special mixes (Q2_0, NVFP4) and the formats ggufq has no
-# dequantizer for are refused: a pack the engine cannot load is a bug, not a conversion.
+# engine has exactly one, IQ2_S over IQ2_XXS -- or a gate/up type with no GPU kernel cannot load.  The Q6_K fast
+# kernels pair a Q6_K gate/up only with a Q6_K or Q8_0 down, and a Q8_0 gate/up takes no Q6_K down -- the coverage
+# table of src/models/qwen4exp/kernels/dec_moe.cuh (DM_PAIRS) -- so a promoted layer's down joins its gate/up
+# there.  A per-tensor quantization (a UD-style GGUF) can mix all of this inside one layer; the converter promotes
+# the roles out of line to types the engine runs, with ggml's reference rounding (the engine's own quantizers), and
+# records it.  Float expert tensors stay as stored.  The engine's special mixes (Q2_0, NVFP4) and the formats
+# ggufq has no dequantizer for are refused: a pack the engine cannot load is a bug, not a conversion.
 ACT_FAMILIES = {
     "Q2_K": "Q8_K", "Q3_K": "Q8_K", "Q4_K": "Q8_K", "Q5_K": "Q8_K", "Q6_K": "Q8_K",
     "IQ1_S": "Q8_K", "IQ1_M": "Q8_K", "IQ2_XXS": "Q8_K", "IQ2_XS": "Q8_K", "IQ2_S": "Q8_K",
@@ -432,6 +434,20 @@ def normalize_expert_types(model: SourceModel) -> list[dict]:
                 records.append(_requant_to(model, names[r], model.where[names[r]][1], l, r, ty[r], target, why))
             print(f"note: blk.{l}'s experts {what}: {', '.join(fix)} promoted to {target} (dequantize, ggml "
                   f"reference rounding), recorded in meta.conversions.experts", flush=True)
+            ty = {r: model.where[names[r]][1].type_name for r in ROLES}
+        g, d = ty["gate"], ty["down"]
+        # the load check refuses a Q6_K gate/up over a down the fast kernels do not pair it with, and a Q8_0
+        # gate/up over a Q6_K down; the covered partners are Q6_K and Q8_0 for the first, Q8_0 for the second
+        if g == "Q6_K" and d not in ("Q6_K", "Q8_0"):
+            records.append(_requant_to(model, names["down"], model.where[names["down"]][1], l, "down", d, "Q6_K",
+                                       "the engine's Q6_K expert kernels pair a Q6_K gate/up with a Q6_K or Q8_0 down"))
+            print(f"note: blk.{l}'s experts run a Q6_K gate/up over a {d} down: down promoted to Q6_K (dequantize, "
+                  f"ggml reference rounding), recorded in meta.conversions.experts", flush=True)
+        elif g == "Q8_0" and d == "Q6_K":
+            records.append(_requant_to(model, names["down"], model.where[names["down"]][1], l, "down", d, "Q8_0",
+                                       "the engine's expert kernels do not pair a Q8_0 gate/up with a Q6_K down"))
+            print(f"note: blk.{l}'s experts run a Q8_0 gate/up over a Q6_K down: down promoted to Q8_0 (dequantize, "
+                  f"ggml reference rounding), recorded in meta.conversions.experts", flush=True)
     return records
 
 

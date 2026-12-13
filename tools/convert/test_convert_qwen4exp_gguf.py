@@ -369,8 +369,9 @@ class ExpertGpuUnifyTest(unittest.TestCase):
     """A UD-style GGUF whose layers mix the types the engine's GPU expert kernels cannot run together: a Q4_K gate
     over a Q6_K up unifies to Q6_K, an IQ4_NL gate over a Q8_0 up to Q8_0 (Q6_K would drop bits there), a uniform
     IQ4_NL pair -- a type with no GPU gate/up kernel -- promotes both, and the engine's one mixed pair (IQ2_S over
-    IQ2_XXS) stays as stored. The zero-filled tensors are bytes of the right geometry; the converter only
-    dequantizes them."""
+    IQ2_XXS) stays as stored. The fast kernels' pairing moves the down with the gate/up: a Q4_K down under a
+    unified Q6_K gate/up joins Q6_K, and a Q6_K down under a Q8_0 gate/up joins Q8_0. The zero-filled tensors are
+    bytes of the right geometry; the converter only dequantizes them."""
 
     TOKENS = ["a", "b", "c", "d", "e", "f"]
     # per expert (256 values) bytes of the stored types, from the GGUF block geometry
@@ -383,7 +384,7 @@ class ExpertGpuUnifyTest(unittest.TestCase):
         rng = np.random.default_rng(0)
         g = GGUFWriter()
         g.add("general.architecture", "qwen4exp")
-        g.add("qwen4exp.block_count", 4, "u32")
+        g.add("qwen4exp.block_count", 5, "u32")
         g.add("tokenizer.ggml.tokens", self.TOKENS)
         g.add("tokenizer.chat_template", "{{ x }}")
         router = rng.integers(-8, 9, size=(8, 4)).astype(np.float32)
@@ -392,12 +393,12 @@ class ExpertGpuUnifyTest(unittest.TestCase):
         ple = rng.standard_normal((2, 6)).astype(np.float32)
         g.add_f32("token_embd.weight", embd)
         g.add_f32("per_layer_token_embd.weight", ple)
-        for l in range(4):
+        for l in range(5):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", router)
             g.add_f32(f"blk.{l}.attn_q.weight", attn)
         v6 = S.q6_k(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8)
         v8 = S.q8_0(rng.standard_normal((16, 16, 4)).astype(np.float32) / 8)
-        # layer 0: the real pack's first shape -- Q4_K gate, Q6_K up, Q4_K down; the gate unifies up to Q6_K
+        # layer 0: the real pack's first shape -- Q4_K gate, Q6_K up, Q4_K down; gate and down unify to Q6_K
         g.add_raw("blk.0.ffn_gate_exps.weight", [16, 16, 4], "Q4_K", bytes(1024 // 256 * self.Q4_K_PER))
         g.add_raw("blk.0.ffn_up_exps.weight", [16, 16, 4], "Q6_K", v6)
         g.add_raw("blk.0.ffn_down_exps.weight", [16, 16, 4], "Q4_K", bytes(1024 // 256 * self.Q4_K_PER))
@@ -413,6 +414,11 @@ class ExpertGpuUnifyTest(unittest.TestCase):
         g.add_raw("blk.3.ffn_gate_exps.weight", [16, 16, 4], "IQ2_S", bytes(1024 // 256 * self.IQ2_S_PER))
         g.add_raw("blk.3.ffn_up_exps.weight", [16, 16, 4], "IQ2_XXS", bytes(1024 // 256 * self.IQ2_XXS_PER))
         g.add_raw("blk.3.ffn_down_exps.weight", [16, 16, 4], "Q8_0", v8)
+        # layer 4: uniform Q8_0 gate/up over a Q6_K down -- the kernels do not pair a Q8_0 gate/up with a Q6_K
+        # down; the down joins Q8_0
+        g.add_raw("blk.4.ffn_gate_exps.weight", [16, 16, 4], "Q8_0", bytes(1024 // 32 * self.Q8_0_PER))
+        g.add_raw("blk.4.ffn_up_exps.weight", [16, 16, 4], "Q8_0", bytes(1024 // 32 * self.Q8_0_PER))
+        g.add_raw("blk.4.ffn_down_exps.weight", [16, 16, 4], "Q6_K", bytes(1024 // 256 * self.Q6_K_PER))
         self.gguf = g.write(t / "m-00001-of-00001.gguf")
         vocab = json.dumps({k: i for i, k in enumerate(self.TOKENS)})
         self.tok = {"tokenizer.json": b"{}", "vocab.json": vocab.encode(), "merges.txt": b"a b\n",
@@ -437,18 +443,22 @@ class ExpertGpuUnifyTest(unittest.TestCase):
             recs = S.normalize_expert_types(src)
         self.assertEqual([(r["name"], r["src_type"], r["dst_type"]) for r in recs], [
             ("blk.0.ffn_gate_exps.weight", "Q4_K", "Q6_K"),
+            ("blk.0.ffn_down_exps.weight", "Q4_K", "Q6_K"),
             ("blk.1.ffn_gate_exps.weight", "IQ4_NL", "Q8_0"),
             ("blk.2.ffn_gate_exps.weight", "IQ4_NL", "Q6_K"),
-            ("blk.2.ffn_up_exps.weight", "IQ4_NL", "Q6_K")])
+            ("blk.2.ffn_up_exps.weight", "IQ4_NL", "Q6_K"),
+            ("blk.4.ffn_down_exps.weight", "Q6_K", "Q8_0")])
         self.assertTrue(all(r["exact"] for r in recs))   # the zero-filled fixtures dequantize to zeros
         self.assertIn("blk.0", out.getvalue())
         self.assertIn("blk.2", out.getvalue())
+        self.assertIn("blk.4", out.getvalue())
         self.assertNotIn("blk.3", out.getvalue())
         ty = {n: src.where[n][1].type_name for n in src.where if n.endswith("_exps.weight")}
         self.assertEqual(ty["blk.0.ffn_gate_exps.weight"], "Q6_K")
-        self.assertEqual(ty["blk.0.ffn_down_exps.weight"], "Q4_K")     # down keeps its own type
+        self.assertEqual(ty["blk.0.ffn_down_exps.weight"], "Q6_K")     # the down follows the gate/up's pairing
         self.assertEqual(ty["blk.3.ffn_gate_exps.weight"], "IQ2_S")    # the engine's mixed pair stays
         self.assertEqual(ty["blk.3.ffn_up_exps.weight"], "IQ2_XXS")
+        self.assertEqual(ty["blk.4.ffn_down_exps.weight"], "Q8_0")
 
     def test_the_pack_carries_the_unified_types_and_verifies(self):
         args = type("A", (), dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
@@ -460,22 +470,24 @@ class ExpertGpuUnifyTest(unittest.TestCase):
         m = ModelFile(str(self.t / "out.basalt"))
         rows = {int(f[0]): f for f in (line.split() for line in m.read("experts.layout").decode().splitlines())
                 if f and not f[0].startswith("#")}
-        self.assertEqual(rows[0][1:3], ["14", "12"])               # gate Q6_K unified, down Q4_K as stored
+        self.assertEqual(rows[0][1:3], ["14", "14"])               # gate and down unified to Q6_K
         self.assertEqual(rows[1][1:3], ["8", "8"])
         self.assertEqual(rows[2][1:3], ["14", "14"])
         self.assertEqual([rows[3][1], rows[3][2], rows[3][5]], ["22", "8", "16"])   # the pair, as stored (v7)
+        self.assertEqual(rows[4][1:3], ["8", "8"])                 # the down joined the Q8_0 gate/up
         meta = json.loads(m.read("meta"))
         self.assertEqual([r["name"] for r in meta["conversions"]["experts"]], [
-            "blk.0.ffn_gate_exps.weight", "blk.1.ffn_gate_exps.weight",
-            "blk.2.ffn_gate_exps.weight", "blk.2.ffn_up_exps.weight"])
+            "blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight", "blk.1.ffn_gate_exps.weight",
+            "blk.2.ffn_gate_exps.weight", "blk.2.ffn_up_exps.weight", "blk.4.ffn_down_exps.weight"])
         # the promoted tensors hold the requantization of the stored bytes, per expert in order; every other
         # tensor is byte for byte.  Each layer's blob is [gate | up | down] per expert.
         src = S.SourceModel([self.gguf])
         sec = m.read("experts")
-        blobs = {0: self.Q6_K_PER * 2 + self.Q4_K_PER, 1: self.Q8_0_PER * 3,
-                 2: self.Q6_K_PER * 3, 3: self.IQ2_S_PER + self.IQ2_XXS_PER + self.Q8_0_PER}
+        blobs = {0: self.Q6_K_PER * 3, 1: self.Q8_0_PER * 3, 2: self.Q6_K_PER * 3,
+                 3: self.IQ2_S_PER + self.IQ2_XXS_PER + self.Q8_0_PER, 4: self.Q8_0_PER * 3}
         offs = {0: (self.Q6_K_PER, self.Q6_K_PER), 1: (self.Q8_0_PER, self.Q8_0_PER),
-                2: (self.Q6_K_PER, self.Q6_K_PER), 3: (self.IQ2_S_PER, self.IQ2_XXS_PER)}
+                2: (self.Q6_K_PER, self.Q6_K_PER), 3: (self.IQ2_S_PER, self.IQ2_XXS_PER),
+                4: (self.Q8_0_PER, self.Q8_0_PER)}
 
         # spelled out per layer, the way the blob reads
         def slices(l, role):
@@ -492,7 +504,8 @@ class ExpertGpuUnifyTest(unittest.TestCase):
         self.assertEqual(slices(0, "gate"), S.q6_k(ggufq.dequantize(
             src.bytes("blk.0.ffn_gate_exps.weight"), ggufq.GGMLQuantizationType.Q4_K)))
         self.assertEqual(slices(0, "up"), stored("blk.0.ffn_up_exps.weight"))
-        self.assertEqual(slices(0, "down"), stored("blk.0.ffn_down_exps.weight"))
+        self.assertEqual(slices(0, "down"), S.q6_k(ggufq.dequantize(
+            src.bytes("blk.0.ffn_down_exps.weight"), ggufq.GGMLQuantizationType.Q4_K)))
         self.assertEqual(slices(1, "gate"), S.q8_0(ggufq.dequantize(
             src.bytes("blk.1.ffn_gate_exps.weight"), ggufq.GGMLQuantizationType.IQ4_NL)))
         self.assertEqual(slices(1, "up"), stored("blk.1.ffn_up_exps.weight"))
@@ -502,6 +515,10 @@ class ExpertGpuUnifyTest(unittest.TestCase):
         self.assertEqual(slices(2, "down"), stored("blk.2.ffn_down_exps.weight"))
         for role in ("gate", "up", "down"):
             self.assertEqual(slices(3, role), stored(f"blk.3.ffn_{role}_exps.weight"))
+        want4 = S.q8_0(np.zeros(1024, dtype=np.float32))
+        self.assertEqual(slices(4, "gate"), stored("blk.4.ffn_gate_exps.weight"))
+        self.assertEqual(slices(4, "up"), stored("blk.4.ffn_up_exps.weight"))
+        self.assertEqual(slices(4, "down"), want4)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
 

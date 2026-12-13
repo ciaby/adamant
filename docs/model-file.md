@@ -23,10 +23,11 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
 without the official tuned drafter is slower than the official file.
 
-An expert layer whose gate and up the engine cannot run together -- the CPU path wants one activation format per
-layer and the GPU expert kernels one gate/up type per layer, and a per-tensor quantization can mix them in one
-layer -- gets its gate and up promoted to a common type: Q8_0 for the activation families, Q6_K or Q8_0 for the
-GPU kernels' single type. The promotion dequantizes and requantizes with ggml's reference rounding and is
+An expert layer the engine cannot run as stored -- the CPU path wants one activation format per layer, the GPU
+expert kernels one gate/up type per layer, and the Q6_K fast kernels pair that type only with a Q6_K or Q8_0 down,
+while a per-tensor quantization can mix all of this in one layer -- gets its roles promoted to types the engine
+runs: Q8_0 for the activation families, Q6_K or Q8_0 for the GPU kernels' single type, and the down with the
+gate/up where the pairing needs it. The promotion dequantizes and requantizes with ggml's reference rounding and is
 recorded in `meta.conversions.experts`. A mix that cannot be promoted (NVFP4, Q2_0, MXFP) is refused; float
 experts stay as stored.
 
