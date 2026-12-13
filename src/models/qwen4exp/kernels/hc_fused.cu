@@ -207,7 +207,13 @@ struct HcLaunch {
     float* t10_dummy;                      // [NE] fixed logits for the top-10's dry run
     float* t10_scratch;                    // [nb][2 * KT] its outputs
     unsigned long long* lg64;              // [MAXT][NE] logits tagged with the read's epoch (tag << 32 | f32 bits)
+    TmaDesc tm[6];   // q_down, s_down, q_inject, s_inject by four rows; q_up, s_up
 };
+// A descriptor off the boundary faults when the kernel reads it, so the build says so at compile time rather than at
+// launch. The boundary is named here rather than taken from the header, whose spelling of it changed between toolkit
+// versions; 64 is what the hardware requires, and the newer toolkits align the type more strictly, which satisfies it.
+static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the build needs /Zc:__cplusplus");
+static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on the map boundary");
 
 // ---------------------------------------------------------------- copies
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -219,6 +225,16 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 }
 [[maybe_unused]] __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
+}
+[[maybe_unused]] __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
+    unsigned done = 0;
+    while (!done) {
+        asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+                     : "=r"(done) : "r"(smem_u32(bar)), "r"(ph) : "memory");
+    }
+}
+[[maybe_unused]] __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
 }
 [[maybe_unused]] __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
@@ -619,6 +635,76 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, float* cnp,
         }
     }
 }
+#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
+// The 8-bit copy form's wide path (hc_fused_read_wide_hc8): TMA copies completing on per-warp mbarriers, so the
+// issue returns whether the item was issued and the dot waits on the barrier instead of cp.async. sm_90's
+// instructions; the dispatch is gated on them.
+__device__ bool cn_issue_tma(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
+                             float* dw = nullptr) {
+    const CnRows w = cn_rows(a, d);
+    if (w.q == nullptr) return false;
+    if (dw != nullptr && a.i8_down != nullptr && w.row0 < LR && tid < w.nrows)
+        dw[tid] = __ldg(reinterpret_cast<const float*>(a.i8_down + (size_t) LR * D) + w.row0 + tid);
+    const int warp = tid >> 5, lane = tid & 31;
+    if (4 * warp >= w.nrows) {
+        if (lane == 0) mbar_arrive(&bars[warp]);
+        return true;
+    }
+    if (lane == 0) {
+        const CUtensorMap* m = w.row0 < LR ? &tm[0] : &tm[2];
+        const int y = (w.row0 < LR ? w.row0 : 0) + 4 * warp;
+        uint64_t* bar = &bars[warp];
+        const bool i8 = w.row0 < LR && a.i8_down != nullptr;   // int8-row codes: their scales are read from global memory
+        mbar_expect_tx(bar, 4 * (CN_W + (i8 ? 0 : CN_SB)));
+        tma_2d(smem + 4 * warp * CN_W, m, w.hs * (CN_W / 8), y, bar);
+        if (!i8) tma_2d(smem + CN_WB + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
+    }
+    return true;
+}
+template <int T>
+__device__ void cn_dot_tma(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp) {
+    const int warp = tid >> 5, lane = tid & 31;
+    if (4 * warp >= w.nrows) return;
+    mbar_wait(&bars[warp], ph);
+    const int soff = CN_WB + warp * CN_SWT;
+    const float4* X = reinterpret_cast<const float4*>(smem + CN_XOFF);
+    float acc[4 * T];
+#pragma unroll
+    for (int i = 0; i < 4 * T; ++i) acc[i] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < CN_W / 256; ++q) {
+        const int j = lane + 32 * q;
+        float4 x0[T], x1[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            x0[k] = X[k * (CN_W / 4) + j];
+            x1[k] = X[k * (CN_W / 4) + CN_W / 8 + j];
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = 4 * warp + r;
+            const uint2 wq = *reinterpret_cast<const uint2*>(smem + row * CN_W + j * 8);
+            const float4 w0 = i8x4_f(wq.x), w1 = i8x4_f(wq.y);
+            const float sc = h2f(reinterpret_cast<const uint16_t*>(smem + soff + r * CN_SB)[j >> 2]);
+#pragma unroll
+            for (int k = 0; k < T; ++k) acc[r * T + k] = fmaf(sc, dot8ff(w0, w1, x0[k], x1[k]), acc[r * T + k]);
+        }
+    }
+    constexpr int ROUNDS = (4 * T + 15) / 16;
+#pragma unroll
+    for (int rd = 0; rd < ROUNDS; ++rd) {
+        float v[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = rd * 16 + i < 4 * T ? acc[rd * 16 + i] : 0.0f;
+        const float s = warp_sum16(v, lane);
+        const int m = rd * 16 + (lane >> 1);
+        if ((lane & 1) == 0 && m < 4 * T) {
+            const int r = m / T, k = m - r * T;
+            cnp[((size_t) k * CN_HS + w.hs) * CN_ROWS + w.row0 + 4 * warp + r] = s;
+        }
+    }
+}
+#endif
 // ---- the int8-row form (HcFusedArgs::i8_down / i8_up)
 // cn_dot in the int8-row form: warp w's rows 4 w .. 4 w + 3 (codes in shared memory, row scales from global memory)
 // against every token's q8_1 x. Lane (h, r, c) = (lane / 16, lane / 4 % 4, lane % 4) runs chain c (blocks c, c + 4, ..)
@@ -1628,6 +1714,7 @@ using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
                                    hc_wide_x_kernel<5>, hc_wide_x_kernel<6>, hc_wide_x_kernel<7>, hc_wide_x_kernel<8>};
 
+#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
 // ---------------------------------------------------------------- a wide window in the 8-bit copy form (hc8)
 // More tokens than a tile without int8-row copies: the same stage split over the whole window, matching cn_x, cn_dot,
 // cn_lo, hc_up_main_mma8<..., false>, hc_router_rows and hc_top10 bit for bit.
@@ -1650,11 +1737,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_
     if (tid == 0)
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
     __syncthreads();
-    const bool inj = cn_issue(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
+    const bool inj = cn_issue_tma(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
     pdl_wait();
     if (W.x_early) pdl_launch_dependents();
     cn_x<T, 3>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true);
-    if (inj) cn_dot<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+    if (inj) cn_dot_tma<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
 }
 constexpr WideXFn kWideX8[MAXT] = {hc_wide_x_hc8_kernel<1>, hc_wide_x_hc8_kernel<2>, hc_wide_x_hc8_kernel<3>, hc_wide_x_hc8_kernel<4>,
                                     hc_wide_x_hc8_kernel<5>, hc_wide_x_hc8_kernel<6>, hc_wide_x_hc8_kernel<7>, hc_wide_x_hc8_kernel<8>};
@@ -1905,6 +1992,7 @@ using WideRouterFn = void (*)(HcLaunch, int);
 constexpr WideRouterFn kWideRouter[MAXT] = {hc_wide_router_kernel<1>, hc_wide_router_kernel<2>, hc_wide_router_kernel<3>,
                                             hc_wide_router_kernel<4>, hc_wide_router_kernel<5>, hc_wide_router_kernel<6>,
                                             hc_wide_router_kernel<7>, hc_wide_router_kernel<8>};
+#endif
 
 __global__ void __launch_bounds__(THREADS) hc_wide_top10_kernel(const __grid_constant__ HcLaunch L) {
     __shared__ uint32_t cand_sm[WARPS * CAND_WORDS];
@@ -1971,7 +2059,9 @@ const DevInfo& dev_info() {
                 for (int f = 0; f < 4 && d.ok; ++f)
                     d.ok = cudaFuncSetAttribute(kKernels[f >> 1][f & 1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+#endif
             }
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
@@ -2232,6 +2322,39 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
     const cuuint32_t box[2] = {box_c, box_r};
     return tmap(m, base, ty, 2, dim, str, box);
 }
+#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
+struct CnMaps {
+    CUtensorMap tm[6];
+    bool ok;
+};
+// The tensor maps of a read's 8-bit matrices; false when one failed.
+bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
+    static std::mutex mu;
+    static std::unordered_map<const void*, CnMaps> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    // the int8-row form: its codes in place of the 8-bit copies' (their scales are read from global memory)
+    const void* qdown = h.i8_down != nullptr ? (const void*) h.i8_down : (const void*) h.q_down;
+    const void* qup = h.i8_up != nullptr ? (const void*) h.i8_up : (const void*) h.q_up;
+    auto it = cache.find(qdown);
+    if (it == cache.end()) {
+        CnMaps c{};
+        constexpr auto U64 = CU_TENSOR_MAP_DATA_TYPE_UINT64, U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16;
+        c.ok = tmap_2d(&c.tm[0], qdown, U64, D / 8, LR, D, CN_W / 8, 4) &&
+               (h.i8_down != nullptr || tmap_2d(&c.tm[1], h.s_down, U16, D / G8, LR, D / G8 * 2, CN_W / G8, 4)) &&
+               (h.q_inject == nullptr || (tmap_2d(&c.tm[2], h.q_inject, U64, D / 8, HC, D, CN_W / 8, 4) &&
+                                          tmap_2d(&c.tm[3], h.s_inject, U16, D / G8, HC, D / G8 * 2, CN_W / G8, 4)));
+        // q_up [HC][N][LR] as (16 bytes, column, stream, k-chunk) -> hc_up_tma's chunk layout; s_up [HC][N][SU8]
+        const cuuint64_t qd[4] = {2, N, HC, LR / 16}, qs[3] = {LR, (cuuint64_t) N * LR, 16};
+        const cuuint32_t qb[4] = {2, UPCM_SL, HC, LR / 16};
+        const cuuint64_t sd[3] = {SU8, N, HC}, ss[2] = {SU8 * 2, (cuuint64_t) N * SU8 * 2};
+        const cuuint32_t sb[3] = {SU8, UPCM_SL, HC};
+        c.ok = c.ok && tmap(&c.tm[4], qup, U64, 4, qd, qs, qb) && (h.i8_up != nullptr || tmap(&c.tm[5], h.s_up, U16, 3, sd, ss, sb));
+        it = cache.emplace(qdown, c).first;
+    }
+    std::copy(it->second.tm, it->second.tm + 6, tm);
+    return it->second.ok;
+}
+#endif
 #ifdef HC_FUSED_VARIANT
 }  // namespace
 #endif
@@ -2349,9 +2472,10 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     }
 }
 
+#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
 // A wide window in the 8-bit copy form (hc8): the stages as kernels over the whole window, matching hc_fused_read_tile
 // bit for bit.
-static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
+[[maybe_unused]] static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
@@ -2422,6 +2546,7 @@ static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
     }
 }
 
+#endif
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
 // run side by side: a tile's CTAs take the SMs the previous tile's leave (programmatic launch), and each tile waits on
@@ -2464,10 +2589,12 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         hc_fused_read_wide(a, stream);
         return;
     }
+#if BASALT_CUDA_CC >= 900   // the wide 8-bit path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
     if (a.i8_down == nullptr && a.i8_up == nullptr && a.pub_ctr == nullptr && a.T <= kHcMaxWindow) {
         hc_fused_read_wide_hc8(a, stream);
         return;
     }
+#endif
     if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
         std::exit(1);
