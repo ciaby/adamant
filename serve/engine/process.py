@@ -210,7 +210,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -545,6 +545,7 @@ class ProcessEngine:
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+        self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
@@ -578,6 +579,7 @@ class ProcessEngine:
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
             self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
+            self.cache_lock = threading.Lock()          # one CACHE CLEAR at a time, across a restart
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
@@ -616,7 +618,7 @@ class ProcessEngine:
 
     def _pump(self):
         proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
-        slot_q, prompt_q, trace_q = self.slot_q, self.prompt_q, self.trace_q
+        slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
         line = None
         try:
             for line in proc.stdout:
@@ -646,6 +648,10 @@ class ProcessEngine:
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     if self.proc is proc:
                         trace_q.put(line)
+                    continue
+                if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
+                    if self.proc is proc:
+                        cache_q.put(line)
                     continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     if self.proc is proc:
@@ -683,6 +689,7 @@ class ProcessEngine:
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            cache_q.put(None)
             for q in slot_q:
                 q.put(None)
 
@@ -773,6 +780,45 @@ class ProcessEngine:
         lines = [x.strip() for x in raw_lines]
         last = next((x for x in reversed(lines) if x.startswith("basalt")), "")
         return f"{status}, last log line: {last}" if last else f"{status}, nothing in its log"
+
+    def clear_cache(self, timeout: float = 300.0) -> dict:
+        """CACHE CLEAR: the engine empties the conversation cache's RAM tier and deletes the disk tier's conversations
+        (nothing is written on the way), and answers {"conversations", "ram_mib", "disk_conversations", "disk_mib"}.
+        The line goes over stdin like STOP, so neither the service FIFO nor the control lines are held: no request in
+        flight is touched, and the engine runs it once the request it is on has ended (between two batch windows when
+        slots decode). One at a time. TimeoutError when it did not answer in time; it is then still queued and runs
+        when the engine reaches it. The engine's refusal comes back as its ValueError."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self.cache_lock:
+            q = self.cache_q
+            while True:                                   # an earlier call's late answer is not this one's
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send("CACHE CLEAR")
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the engine did not answer the CACHE CLEAR command")
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not answer the CACHE CLEAR command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("CACHE ERR"):
+                    raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
+                out = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    out[k] = int(v) if v.isdigit() else v
+                return out
+
+    ENC_TIMEOUT_S = 300.0
 
     def alive(self) -> bool:
         proc = self.proc                                 # read once: restart()/close() may clear it

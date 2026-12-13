@@ -83,6 +83,7 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
+    "/v1/cache/clear": "the conversation cache can be emptied",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
@@ -99,6 +100,20 @@ HTTP_BODY_S = 60.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+# The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
+# listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
+# listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
+# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
+# checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
+WEB_PATHS = frozenset({
+    "", "/api-monitor", "/status",
+    "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
+    "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
+    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+})
+WEB_PREFIXES = ("/web/", "/fonts/")
+BOTH_PATHS = frozenset({"/health", "/api/health"})
 
 
 class BadBody(Exception):
@@ -824,6 +839,16 @@ def make_handler(target: Service | Router):
                 if path == "/v1/trace":                      # a flight recorder dump (--trace-ring), also mid-decode
                     try:
                         self._json(200, router.trace())
+                    except TimeoutError as e:
+                        self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/cache/clear":                # empty the conversation cache's RAM and disk tiers
+                    try:
+                        self._json(200, router.clear_cache())
                     except TimeoutError as e:
                         self._json(504, {"error": {"type": "server_error", "message": str(e)}})
                     except EngineDied as e:

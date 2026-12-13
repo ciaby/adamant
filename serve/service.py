@@ -302,6 +302,17 @@ class Service:
         self.monitor = primary.monitor
         self.request_ctx = primary.request_ctx
 
+    def clear_cache(self) -> dict:
+        """POST /v1/cache/clear: the running engine empties its conversation cache (RAM and disk tier). ValueError when
+        there is no engine to ask: not loaded, asleep, or one that cannot."""
+        if not self.loaded():
+            raise ValueError("the model is not loaded: the cache is emptied in the running engine")
+        if getattr(self.engine, "asleep", False) is True:
+            raise ValueError("the model is asleep: wake it first")
+        if not hasattr(self.engine, "clear_cache"):
+            raise ValueError("this engine has no conversation cache")
+        return self.engine.clear_cache()
+
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
