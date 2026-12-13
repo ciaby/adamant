@@ -1833,6 +1833,7 @@ ConversationStore::Cleared ConversationStore::clear() {
     const uint64_t after = counted_bytes_locked();
     out.bytes = before > after ? before - after : 0;
     return out;
+}
 void ConversationStore::writer() {
     for (;;) {
         std::shared_ptr<Job> job;
