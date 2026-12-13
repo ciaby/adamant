@@ -409,6 +409,8 @@ class ProcessEngine:
             self.info["version"] = json.loads((Path(engine_bin).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+        self.wlock = threading.Lock()                   # serializes stdin writes
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY
@@ -545,7 +547,6 @@ class ProcessEngine:
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
-        self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
@@ -583,7 +584,6 @@ class ProcessEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
-        self.wlock = threading.Lock()                   # serializes stdin writes
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
         self.conversation_totals = None
         self.pump = threading.Thread(target=self._pump, daemon=True)
@@ -2070,7 +2070,7 @@ class ProcessEngine:
                         self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + " " +
                                               ",".join(str(int(t)) for t in ids) + "\n")
                     self.proc.stdin.flush()
-            except (OSError, AttributeError):
+            except (OSError, ValueError, AttributeError):
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             silence = float(self.silence_s or 0)
             end = time.monotonic() + silence if silence else float("inf")
@@ -2228,15 +2228,16 @@ class ProcessEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            if text is not None:
-                body = text.text
-                clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                                      f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
-            else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died
+            with self.wlock:                            # one stdin write at a time, across generate/stop/trace
+                if text is not None:
+                    body = text.text
+                    clip = " clip=1" if text.clip else ""
+                    self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                                          f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
+                else:
+                    self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError):                  # the pipe is gone: the engine died
             raise self._died() from None
         done = False
         # silence allowance: silence_s plus the first chunk's read time; each PP line resets it to its chunk's time
@@ -2254,9 +2255,10 @@ class ProcessEngine:
                     if not self.can_stop:
                         return                            # an engine that cannot stop early: STOP and drain below
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
-                    except OSError:
+                        with self.wlock:
+                            self.proc.stdin.write("STOP\n")
+                            self.proc.stdin.flush()
+                    except (OSError, ValueError):
                         pass
                     soft_sent = True
                 if cancel.is_set():
@@ -2338,9 +2340,10 @@ class ProcessEngine:
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
-                    except OSError:
+                        with self.wlock:
+                            self.proc.stdin.write("STOP\n")
+                            self.proc.stdin.flush()
+                    except (OSError, ValueError):
                         pass
                 # never wait untimed: this holds the request FIFO. With STOP the whole drain gets the current
                 # allowance; without it the engine runs to max_new, so each line only has to come in time.
@@ -2408,9 +2411,10 @@ class ProcessEngine:
         try:
             if not exited:
                 try:
-                    self.proc.stdin.write("QUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # the engine must see EOF before shutdown
+                    with self.wlock:
+                        self.proc.stdin.write("QUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # the engine must see EOF before shutdown
                     self.proc.wait(timeout=self.quit_s)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     try:
@@ -2448,10 +2452,11 @@ class ProcessEngine:
                     streams.append(self.log)
                 for stream in streams:
                     if stream is not None and hasattr(stream, "close"):
-                        try:
-                            stream.close()              # buffered data may flush after exit
-                        except (OSError, ValueError):
-                            pass
+                        with self.wlock:                 # a write still in flight finishes first
+                            try:
+                                stream.close()           # buffered data may flush after exit
+                            except (OSError, ValueError):
+                                pass
                 self.log = None
                 with self.slot_cv:
                     self.proc = None
