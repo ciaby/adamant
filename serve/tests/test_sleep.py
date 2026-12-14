@@ -201,6 +201,7 @@ class FailedWake(unittest.TestCase):
 
     def test_the_death_note_names_the_wake(self):
         engine = ProcessEngine.__new__(ProcessEngine)
+        engine.wlock = threading.Lock()
         engine.proc, engine.sleep_lock, engine.asleep, engine.parked = mock.Mock(), threading.RLock(), True, None
         engine.proc.poll.return_value = None
         with mock.patch("serve.engine.process.suspend.resume", return_value=None), \
@@ -214,6 +215,7 @@ class FailedWake(unittest.TestCase):
 
     def test_a_restore_the_driver_refuses_is_named_too(self):
         engine = ProcessEngine.__new__(ProcessEngine)
+        engine.wlock = threading.Lock()
         engine.proc, engine.sleep_lock, engine.asleep, engine.parked = mock.Mock(), threading.RLock(), True, None
         engine.proc.poll.return_value = None
         why = "the driver could not restore the engine's GPU state (CUresult 2)"
@@ -228,6 +230,7 @@ class ProcessSleepRefusal(unittest.TestCase):
 
     def engine(self, calls):
         eng = ProcessEngine.__new__(ProcessEngine)
+        eng.wlock = threading.Lock()
         eng.sleep_lock = threading.Lock()
         eng.parked, eng.asleep = None, False
         eng._vram_command = lambda cmd, timeout=120.0: calls.append(cmd) or {}

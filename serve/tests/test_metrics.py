@@ -699,7 +699,7 @@ class HostTemps(unittest.TestCase):
         s = self.sample()
         self.assertEqual((s["cpu_temp"], s["ram_temp"]), (None, None))
         self.assertEqual(set(s), {"gpus", "cpu", "ram_used", "ram_total", "swap_used", "swap_total",
-                                  "cpu_temp", "ram_temp", "disk_read_mb"})
+                                  "cpu_temp", "ram_temp", "disk_read_mb", "ram_cached", "cpu_cores"})
 
     def test_a_missing_root_is_none(self):
         self.root = self.root / "absent"

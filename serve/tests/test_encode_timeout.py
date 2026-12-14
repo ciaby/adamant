@@ -34,6 +34,7 @@ class RetireCase(unittest.TestCase):
     def _engine(self, script) -> tuple[ProcessEngine, ScriptedQueue]:
         lines = ScriptedQueue(script)
         eng = ProcessEngine.__new__(ProcessEngine)
+        eng.wlock = threading.Lock()
         eng.lines = lines
         eng.ended = False
         eng.silent_note = None

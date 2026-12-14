@@ -1242,6 +1242,7 @@ class GpuChoice(unittest.TestCase):
         import queue as q
         from serve.engine.process import ProcessEngine
         e = ProcessEngine.__new__(ProcessEngine)
+        e.wlock = threading.Lock()
         e.lines, e.batch, e.ended, e.unloaded = q.Queue(), 0, False, False
         e.proc = SimpleNamespace(poll=lambda: None)
         sent = []
@@ -2369,6 +2370,7 @@ class LiveRate(unittest.TestCase):
 
     def test_the_engine_counts_windows_per_thread(self):
         eng = ProcessEngine.__new__(ProcessEngine)
+        eng.wlock = threading.Lock()
         eng._reset_windows()
         eng._count_window(3)
         eng._count_window(2)
@@ -2399,6 +2401,7 @@ class LiveRate(unittest.TestCase):
     def test_live_progress_lines(self):
         from types import SimpleNamespace
         eng = ProcessEngine.__new__(ProcessEngine)
+        eng.wlock = threading.Lock()
         eng.progress, eng.prefill_tok_s_mean = None, None
         eng._note_live("PL 1600 3838 3900 410.3")
         self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((1600, 3838), 410.3))
@@ -2417,6 +2420,7 @@ class LiveRate(unittest.TestCase):
         import queue
         from types import SimpleNamespace
         engine = ProcessEngine.__new__(ProcessEngine)
+        engine.wlock = threading.Lock()
         engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)   # alive() asks it
         engine.lines = queue.Queue()
         engine.can_stop = False
@@ -3924,6 +3928,7 @@ class SilentEngine(unittest.TestCase):
         import io
         import queue
         engine = ProcessEngine.__new__(ProcessEngine)
+        engine.wlock = threading.Lock()
         engine.proc = mock.Mock()
         engine.proc.stdin = io.StringIO()
         engine.proc.poll.return_value = None
