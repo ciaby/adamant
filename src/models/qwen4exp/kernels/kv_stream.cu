@@ -57,7 +57,7 @@ __host__ __device__ Runs runs_k8v5(const QsaAttnPools& slots, const KvHostPools&
     return r;
 }
 
-Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
+__host__ __device__ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
     if (fmt == kKvK8V5) {
@@ -224,7 +224,11 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     if (sg.slot < 0 || sg.len <= 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
-    const Runs r = sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s) : runs_int8(sl.pools(), sl.host, s);
+    // the table carries no format: the slot's own pools say which (q4 packs its scales, int8 has none to copy)
+    const Runs r = sl.k_q80 != nullptr   ? runs_k8v5(sl.pools(), sl.host, s)
+                   : sl.k_q4 != nullptr  ? runs_of(sl.pools(), sl.host, kKvQ4, s)
+                   : sl.k_q != nullptr   ? runs_of(sl.pools(), sl.host, kKvInt8, s)
+                                         : runs_of(sl.pools(), sl.host, kKvF16, s);
     copy_misses(sl.map, r, blockIdx.x, gridDim.x);
 }
 

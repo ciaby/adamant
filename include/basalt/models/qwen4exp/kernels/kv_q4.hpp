@@ -15,6 +15,12 @@
 
 #include <cstdint>
 
+#ifdef __CUDACC__
+#define KV_Q4_HD __host__ __device__
+#else
+#define KV_Q4_HD
+#endif
+
 namespace basalt::kernels {
 
 inline constexpr int QK4_0 = 32;
@@ -29,10 +35,10 @@ struct block_q4_0 {
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
 
 /// Bytes per cell and KV head: 8 blocks of 32 for head_dim 256 -> 144.
-inline uint64_t kv_q4_bytes_per_head(int head_dim) { return (uint64_t) (head_dim / QK4_0) * sizeof(block_q4_0); }
+KV_Q4_HD inline uint64_t kv_q4_bytes_per_head(int head_dim) { return (uint64_t) (head_dim / QK4_0) * sizeof(block_q4_0); }
 
 /// Bytes per cell (one token, one layer): K and V of every KV head.
-inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
+KV_Q4_HD inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
     return (uint64_t) s.n_head_kv * kv_q4_bytes_per_head((int) s.head_dim) * 2;
 }
 
