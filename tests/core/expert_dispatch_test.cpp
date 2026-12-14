@@ -77,10 +77,10 @@ int main() {
         if (!job_of_clean(d)) return fail("job_of after the second early return");
     }
 
-    // window 3: the widest window the verifier holds (every row of it, 10 routed experts a row) is inside the dispatch's tables:
+    // window 3: the widest window the dispatch's tables hold (every row of it, 10 routed experts a row) is inside them:
     // it gets as far as the first missing blob, and one row more is refused for the tables.
     {
-        constexpr int64_t kRows = basalt::kernels::kVerifyMaxT, kK = 10;
+        constexpr int64_t kRows = basalt::kernels::kVerifyHostMaxT, kK = 10;
         const int64_t H = std::max<int64_t>(1, (int64_t) basalt::kernels::cpu::expert_layout().fmt[0].n_embd);
         std::vector<float> xw((size_t) ((kRows + 1) * H), 0.5f);
         std::vector<float> ow((size_t) ((kRows + 1) * kK * H), 0.0f);
