@@ -635,10 +635,9 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, float* cnp,
         }
     }
 }
-#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
-// The 8-bit copy form's wide path (hc_fused_read_wide_hc8): TMA copies completing on per-warp mbarriers, so the
-// issue returns whether the item was issued and the dot waits on the barrier instead of cp.async. sm_90's
-// instructions; the dispatch is gated on them.
+#if BASALT_CUDA_CC >= 900   // the wide path's inject copies in TMA form (sm_90's); elsewhere cn_issue/cn_dot carry them
+// The 8-bit copy form's wide path (hc_fused_read_wide_hc8) on sm_90: TMA copies completing on per-warp mbarriers, so
+// the issue returns whether the item was issued and the dot waits on the barrier instead of cp.async.
 __device__ bool cn_issue_tma(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
                              float* dw = nullptr) {
     const CnRows w = cn_rows(a, d);
@@ -1714,14 +1713,15 @@ using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
                                    hc_wide_x_kernel<5>, hc_wide_x_kernel<6>, hc_wide_x_kernel<7>, hc_wide_x_kernel<8>};
 
-#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
 // ---------------------------------------------------------------- a wide window in the 8-bit copy form (hc8)
 // More tokens than a tile without int8-row copies: the same stage split over the whole window, matching cn_x, cn_dot,
 // cn_lo, hc_up_main_mma8<..., false>, hc_router_rows and hc_top10 bit for bit.
 template <int T>
 __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
     extern __shared__ __align__(128) char smem[];
+#if BASALT_CUDA_CC >= 900
     __shared__ __align__(8) uint64_t dbars[WARPS];
+#endif
     __shared__ float s_ssp[MAXT * WARPS];
     const int hs = blockIdx.x, tid = threadIdx.x;
     t0 += blockIdx.y * T;
@@ -1732,16 +1732,25 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_
         a.bo_prev += (size_t) t0 * N;
         a.inj_prev += (size_t) t0 * HC;
     }
-    const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
     const int di = CN_G * CN_HS + hs;   // the half-stream's w_inject item
+#if BASALT_CUDA_CC >= 900   // TMA copies completing on per-warp mbarriers
+    const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
     if (tid == 0)
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
     __syncthreads();
     const bool inj = cn_issue_tma(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
+#else
+    cn_issue(a, di, tid, smem);   // (constant weights, ahead of the wait)
+#endif
     pdl_wait();
     if (W.x_early) pdl_launch_dependents();
     cn_x<T, 3>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true);
+#if BASALT_CUDA_CC >= 900
     if (inj) cn_dot_tma<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+#else
+    const CnRows wi = cn_rows(a, di);
+    if (wi.q != nullptr) cn_dot<T>(wi, tid, smem, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+#endif
 }
 constexpr WideXFn kWideX8[MAXT] = {hc_wide_x_hc8_kernel<1>, hc_wide_x_hc8_kernel<2>, hc_wide_x_hc8_kernel<3>, hc_wide_x_hc8_kernel<4>,
                                     hc_wide_x_hc8_kernel<5>, hc_wide_x_hc8_kernel<6>, hc_wide_x_hc8_kernel<7>, hc_wide_x_hc8_kernel<8>};
@@ -1955,12 +1964,15 @@ template <int T>
 __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_constant__ HcLaunch L, int base_t0) {
     __shared__ __align__(128) uint16_t wsm[RT_MAX_ROWS * N];
     __shared__ float partials[32 * WARPS];
+#if BASALT_CUDA_CC >= 900
     __shared__ __align__(8) uint64_t bar;
+#endif
     const int tid = threadIdx.x, r = blockIdx.x;
     const int e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
     const int t0 = base_t0 + blockIdx.y * T;
     HcFusedArgs a = L.a;
     const bool sh = r == 0 && a.w_gate_sh != nullptr;
+#if BASALT_CUDA_CC >= 900
     if (tid == 0) {
         mbar_init(&bar, 1);
         const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
@@ -1972,6 +1984,24 @@ __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_co
     pdl_launch_dependents();
     if (tid == 0) mbar_wait(&bar, 0);
     __syncthreads();
+#else
+    {   // the rows and the gate-shared row in 16-byte chunks, landing before hc_router_rows reads them
+        const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+        const char* const src = reinterpret_cast<const char*>(a.w_router + (size_t) e0 * N);
+        char* const dst = reinterpret_cast<char*>(wsm);
+        for (unsigned o = (unsigned) tid * 16; o < bytes; o += THREADS * 16) cp_async16(dst + o, src + o);
+        if (sh) {
+            const char* const gsrc = reinterpret_cast<const char*>(a.w_gate_sh);
+            const unsigned gbytes = (unsigned) N * 2;
+            for (unsigned o = (unsigned) tid * 16; o < gbytes; o += THREADS * 16) cp_async16(dst + bytes + o, gsrc + o);
+        }
+        cp_commit();
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    cp_wait0();
+    __syncthreads();
+#endif
     a.mixed += (size_t) t0 * N;
     a.logits += (size_t) t0 * NE;
     if (a.gate_sh != nullptr) a.gate_sh += t0;
@@ -2005,7 +2035,6 @@ __global__ void __launch_bounds__(THREADS) hc_wide_top10_kernel(const __grid_con
         hc_top10<false>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, lane,
                         cand_sm + warp * CAND_WORDS, nullptr, 0, nullptr, 0);
 }
-#endif
 
 struct DevInfo {
     std::atomic<bool> checked{false};
@@ -2059,9 +2088,7 @@ const DevInfo& dev_info() {
                 for (int f = 0; f < 4 && d.ok; ++f)
                     d.ok = cudaFuncSetAttribute(kKernels[f >> 1][f & 1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
-#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
-#endif
             }
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
@@ -2322,7 +2349,7 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
     const cuuint32_t box[2] = {box_c, box_r};
     return tmap(m, base, ty, 2, dim, str, box);
 }
-#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
+#if BASALT_CUDA_CC >= 900   // the tensor maps of the wide path's TMA copies (sm_90's); elsewhere cp.async carries them
 struct CnMaps {
     CUtensorMap tm[6];
     bool ok;
@@ -2472,10 +2499,9 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     }
 }
 
-#if BASALT_CUDA_CC >= 900   // the hc8 wide path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
 // A wide window in the 8-bit copy form (hc8): the stages as kernels over the whole window, matching hc_fused_read_tile
 // bit for bit.
-[[maybe_unused]] static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
+static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
@@ -2504,12 +2530,14 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
         }
         if (a.w_inject == nullptr) h.q_inject = nullptr;
     }
+#if BASALT_CUDA_CC >= 900   // the tensor maps are the wide path's TMA copies' (sm_90's); elsewhere cp.async carries them
     CUtensorMap maps[6];
     if (!cn_maps(h, maps)) {
         basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
         std::exit(1);
     }
     std::memcpy(L.tm, maps, sizeof L.tm);
+#endif
     char* base = d.wide + (size_t) g_wide_slot * kWideSlotBytes;
     g_wide_slot = (g_wide_slot + 1) % kWideSlots;
     WideArgs W{};
@@ -2546,7 +2574,6 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     }
 }
 
-#endif
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
 // run side by side: a tile's CTAs take the SMs the previous tile's leave (programmatic launch), and each tile waits on
@@ -2589,12 +2616,10 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         hc_fused_read_wide(a, stream);
         return;
     }
-#if BASALT_CUDA_CC >= 900   // the wide 8-bit path's copies are TMA and bulk (sm_90's); elsewhere the tile loop covers the window
     if (a.i8_down == nullptr && a.i8_up == nullptr && a.pub_ctr == nullptr && a.T <= kHcMaxWindow) {
         hc_fused_read_wide_hc8(a, stream);
         return;
     }
-#endif
     if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
         std::exit(1);
