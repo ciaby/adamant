@@ -139,7 +139,10 @@ public:
     static constexpr int kBatchSlots = 64;
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
-    int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
+    static int pass_slots(int block) { return std::max(1, std::min(kBatchSlots, kPassRows / block)); }
+    /// The block a batch draft of `count` slots runs: the rows a slot's window takes in a full round (the anchor and its drafts),
+    /// plus the anchor's own row, never more than the pack's block.
+    int batch_block(int count) const;
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
                      const kernels::CandidateDraw* draws = nullptr);
     /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
@@ -247,6 +250,7 @@ private:
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
     bool batch_synced_ = true;
 };
 
