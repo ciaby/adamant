@@ -367,7 +367,9 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
                                                               int page_size, RopeArgs ra) {
     const int b = blockIdx.x + (a.part == 2 ? n * n_kv : 0);
     if (b < n * n_kv) {
-        take_slot(a, t.slots[t.rows[b / n_kv].slot]);
+        const int slot = t.rows[b / n_kv].slot;
+        if (slot < 0) return;   // a padded row of the table
+        take_slot(a, t.slots[slot]);
         a.tail_snap = nullptr;
         kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, b);
         return;

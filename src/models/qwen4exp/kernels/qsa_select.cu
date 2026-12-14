@@ -714,12 +714,21 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
         if (all) return;
     }
     if (threadIdx.x < nq) {
-        const QsaSegSlot& sl = tab.slots[tab.rows[threadIdx.x].slot];
-        s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
-        s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
-        s_pooled[threadIdx.x] = sl.pooled;
-        s_ps[threadIdx.x] = sl.pooled_stride;
-        s_dead[threadIdx.x] = sl.dead;
+        const int slot = tab.rows[threadIdx.x].slot;
+        if (slot >= 0) {
+            const QsaSegSlot& sl = tab.slots[slot];
+            s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+            s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+            s_pooled[threadIdx.x] = sl.pooled;
+            s_ps[threadIdx.x] = sl.pooled_stride;
+            s_dead[threadIdx.x] = sl.dead;
+        } else {   // a padded row of the table: it scores nothing
+            s_nkv[threadIdx.x] = 0;
+            s_nbid[threadIdx.x] = 0;
+            s_pooled[threadIdx.x] = nullptr;
+            s_ps[threadIdx.x] = 0;
+            s_dead[threadIdx.x] = nullptr;
+        }
     }
     __syncthreads();
     int64_t top = 0;
@@ -732,7 +741,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
-            if (b > n_bid) continue;
+            if (b > n_bid || s_pooled[qi] == nullptr) continue;   // a padded row of the table scores nothing
             const float4 k4 = *reinterpret_cast<const float4*>((b == n_bid ? s_dead[qi] : s_pooled[qi] + b * s_ps[qi]) + lane * 4);
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
