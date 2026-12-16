@@ -17,9 +17,8 @@
 
 ## 只构建部分模型
 
-`-DBASALT_MODELS=<ids>` 是架构 id 的分号列表，或 `all`（构建每个模型，包括以后加入的；Ada 或 Ampere 构建只取两个
-Ada 模型，其余需要 `-DBASALT_BLACKWELL=ON` 与 sm_120）。该选项是必需的：
-省略它的配置会停下并说明。被留下的模型完全不会被编译：它的 C++ 与 CUDA 源码、它的 kernel 与它的测试都被
+`-DBASALT_MODELS=<ids>` 是架构 id 的分号列表，或 `all`（默认；构建每个模型，包括以后加入的。Ada 或 Ampere 构建只取
+Ada 模型，其余需要 `-DBASALT_BLACKWELL=ON` 与 sm_120）。被留下的模型完全不会被编译：它的 C++ 与 CUDA 源码、它的 kernel 与它的测试都被
 跳过，这对 DeepSeek 来说大约是构建时间的大部分。
 
 | 模型 | Id |
@@ -54,7 +53,7 @@ cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote th
 用 `-DBUILD_TESTING=ON` 配置、构建，然后运行 `ctest --test-dir build`。
 
 - kernel 一致性测试需要 GPU。`expert_parity` 和 `pool_test` 使用合成的 fixture；`--file experts.bin` 检查真实的二进制块。
-- 服务器测试：先 `pip install -r requirements-test.txt`，再运行 `python -m unittest discover -s serve/tests -t .`。
+- 服务器测试：先 `uv sync --group test`，再运行 `.venv/bin/python -m pytest serve/tests -q`。
 - 分词器一致性：用 `-DBASALT_TOKENIZER_DIR=<pack 的 tokenizer/ 目录>` 注册 `tokenizer_parity`。
 
 尾部越界读是读到张量最后一个字节之外的读取，而驱动按 slab 分配显存，所以普通的 `compute-sanitizer --tool memcheck` 会漏掉落在相邻分配字节里的那一种。`tools/run_sanitizer.sh` 在 `--tool memcheck --padding 65536` 下运行一致性测试——这会在每次分配后放上保护带——并先运行两个植入越界读、且必须触发错误的对照：没有它们，一次绿灯运行证明不了任何事。sanitizer 返回目标进程自己的退出状态，所以该门禁还会读取 sanitizer 打印的错误计数：一个触发了越界读却仍以 0 退出的目标不算通过。
@@ -65,7 +64,7 @@ cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote th
 
 `basalt-bench` 从 `data/bench` 读取预分词的提示词（Qwen3.8-Flash-Next 分词器的 token id：三个 decode 提示词和一个 prefill 填充文本）；请在仓库根目录运行它，或传 `--fixtures DIR`。`basalt-bench --help` 会说明这些文件的制作方法。
 
-`basalt-bench --community` 为[社区实测](community.md)里的公开表格运行固定预设 `community-1`：三个 decode fixture、一次 16384 token 的 prefill 和一次 65536 token 的 prefill，各跑一次，int8 KV cache，其余全部使用引擎自身默认值（包括 drafting）。decode fixture 在同一个新引擎进程里运行，每个 prefill 各用一个进程，没有预热也没有重复，所以每个数字都是冷启动的第一次运行。它会打印常规表格，把它的行加进构建来源那个 checkout 的 `docs/community/benchmarks.json`（`--community-file PATH` 可另选文件），并打印出来。检查该行、提交并开一个 pull request：
+`basalt-bench --community` 为[社区实测](community.md)里的公开表格运行固定预设 `community-1`：三个 decode fixture、一次 16384 token 的 prefill 和一次 65536 token 的 prefill，各跑一次，int8 KV cache，其余全部使用引擎自身默认值（包括 drafting）。decode fixture 在同一个新引擎进程里运行，每个 prefill 各用一个进程，没有预热也没有重复，所以每个数字都是冷启动的第一次运行。它会打印常规表格，把它的行写进构建来源那个 checkout 的 `docs/community/runs/` 下它自己的文件（`--community-dir DIR` 可另选社区文件夹），并打印出来。检查该行、提交并开一个 pull request：
 
 ```sh
 bin/basalt-bench --community --model Qwen3.8-FN-NVFP4-DQ6_K.basalt --submitter YourName

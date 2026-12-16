@@ -524,7 +524,9 @@ private:
     bool home_given_up(int64_t live, const char* why, std::string& e);
     size_t release_loan_homes(const char* why);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
+    int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
     basalt::program::KvCeiling kv_ceiling_fit();
     int64_t kv_ceiling();
     void kv_ceiling_note();
@@ -599,7 +601,7 @@ private:
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
     bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0);
+                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0, int64_t cut = -1);
     basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd, int64_t cap = -1);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
@@ -666,7 +668,7 @@ private:
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
-    int64_t slot_kv_bytes(int b);
+    std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     std::string kv_line(int b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
@@ -695,6 +697,7 @@ private:
     bool vram_reserve(int64_t mib, int64_t& slots, std::string& e);
     basalt::program::serve::LookupCounts lookup_counts_now() { return lookup_counts(); }
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
+    std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card();
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     std::set<int> reading_{};          ///< the slots whose prompt read is open

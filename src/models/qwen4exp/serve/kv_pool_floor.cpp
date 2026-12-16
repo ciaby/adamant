@@ -6,6 +6,9 @@
 #include "qfn_engine.hpp"
 #include "pool_floor_room.hpp"
 
+#include <cstdint>
+#include <vector>
+
 namespace basalt::models::qwen4exp::serve {
 
 int64_t QfnEngine::pool_floor_free(int side) const {
@@ -14,6 +17,13 @@ int64_t QfnEngine::pool_floor_free(int side) const {
 
 int64_t QfnEngine::kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const {
     return std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(s, cells) - pool_floor_free(sd.idx));
+}
+
+std::vector<basalt::model::ModelSession::CardKv> QfnEngine::kv_unmapped_by_card() {
+    std::vector<basalt::model::ModelSession::CardKv> out;
+    for (int k = 0; k <= (int) stages.size(); ++k)
+        if (const int64_t held = pool_floor_free(k); held > 0) out.push_back({k == 0 ? home_dev() : stages[(size_t) k - 1]->dev, (uint64_t) held});
+    return out;
 }
 
 bool QfnEngine::park_frees_vram(int side) const {
@@ -32,7 +42,7 @@ bool QfnEngine::hold_pool_floor(std::string& e) {
     const int n = std::max(o.batch, 1);
     // the cells a conversation of p positions holds: a slot's positions and its next window, the solo session's as it grows
     const auto cells = [this](const basalt::core::SessionState& u, int64_t p) {
-        return o.batch > 0 ? cells_needed(u, p) : std::min<int64_t>(std::max<int64_t>(p + kKvGrowCells, kv_floor), u.max_cells);
+        return floor_conv_cells(o.batch, kv_floor, u.max_cells, p, basalt::kernels::kVerifySegMaxT);
     };
     const auto free_room = [this](const KvSide& sd) { return read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()); };
     const auto tail_of = [](const basalt::core::ExpertCache& xc) {   // (a cache in one allocation gives nothing)
@@ -41,6 +51,8 @@ bool QfnEngine::hold_pool_floor(std::string& e) {
     };
     std::vector<basalt::core::KvFloorCard> cards;
     std::vector<uint64_t> have;   // each side's pages out now: the cells the start backed, part of the floor
+    std::vector<int64_t> rooms;   // each side's free memory above the reserve and the headroom, read once: the refusal's
+                                  // count and the cut that makes it come from the same reading
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         const basalt::core::OnDevice on(sd.dev);
@@ -59,10 +71,11 @@ bool QfnEngine::hold_pool_floor(std::string& e) {
         plan.first = [first, cells, beside](int64_t p) { return beside + basalt::core::session_kv_bytes_for(*first, cells(*first, p)); };
         const CacheTail tail = tail_of(*sd.cache);
         const int dev = k == 0 ? home_dev() : sd.dev;
-        cards.push_back({stages.empty() ? std::string("qwen4exp") : "qwen4exp CUDA" + std::to_string(dev),
-                         "the KV pool has, with the expert cache down to the slots a prompt chunk needs,", std::move(plan),
-                         pool_floor_room(out, free_room(sd), tail, lowest_cut(tail, cache_floor_slots_side(sd)))});
+        const int64_t room = free_room(sd);
+        cards.push_back({stages.empty() ? std::string() : "CUDA" + std::to_string(dev), std::move(plan),
+                         pool_floor_room(out, room, tail, lowest_cut(tail, cache_floor_slots_side(sd)))});
         have.push_back(out);
+        rooms.push_back(room);
     }
     e = basalt::core::kv_floor_refusal(o.kv_floor, cards);
     if (!e.empty()) return false;
@@ -71,22 +84,22 @@ bool QfnEngine::hold_pool_floor(std::string& e) {
         const basalt::core::OnDevice on(sd.dev);
         const basalt::core::KvFloorCard& card = cards[(size_t) k];
         const uint64_t bytes = card.plan.bytes(o.kv_floor);
-        const int64_t lack = bytes > have[(size_t) k] ? (int64_t) (bytes - have[(size_t) k]) : 0, room = free_room(sd);
+        const int64_t lack = bytes > have[(size_t) k] ? (int64_t) (bytes - have[(size_t) k]) : 0, room = rooms[(size_t) k];
         const int64_t slots = sd.cache->slots();
         // the pages the free memory does not cover come off the cache's tail (the room counted it, so there is a cut)
         const CacheTail tail = tail_of(*sd.cache);
         const int64_t cut = pool_floor_cut(tail, lack, room);
         if (cut < 0) {
-            e = card.label + ": the expert cache has no segment to give the KV floor";
+            e = basalt::core::card_prefix(card.label) + "the expert cache has no segment to give the KV floor";
             return false;
         }
         if (cut < tail.mapped &&
-            !graph_room_side(sd, (uint64_t) (tail.mapped - cut) + (uint64_t) std::max<int64_t>(0, room), e, "the KV floor", nullptr, pool_headroom()))
+            !graph_room_side(sd, (uint64_t) (tail.mapped - cut) + (uint64_t) std::max<int64_t>(0, room), e, "the KV floor", nullptr, pool_headroom(), cut))
             return false;
         if (sd.cache->slots() == slots)
-            basalt::log::info("basalt kv", "%s: the KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
-                                 "without it", card.label.c_str(), (double) bytes / 1048576.0);
-        if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, card.plan, card.room, card.label, e)) return false;
+            basalt::log::info("basalt kv", "%sthe KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
+                                 "without it", basalt::core::card_prefix(card.label).c_str(), (double) bytes / 1048576.0);
+        if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, {card.label, card.plan}, card.room, e)) return false;
     }
     return true;
 }

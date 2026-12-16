@@ -2,11 +2,11 @@
 
 [English](../community.md)
 
-由用户提交的 benchmark 运行，全部用同一预设采集以便各行可比，存放在 `docs/community/benchmarks.json`。该文件里现有的行是 Basalt 的 Blackwell 运行，随 fork 一并继承；Adamant 还没有自己的公开发布页面。
+由用户提交的 benchmark 运行，全部用同一预设采集以便各行可比，存放在 `docs/community/runs/<model>/<id>.json`，每次运行一个文件，共用 `docs/community/preset.json` 预设。树里现有的行是 Basalt 的 Blackwell 运行，随 fork 一并继承；Adamant 还没有自己的公开发布页面。
 
 ## 添加你的运行
 
-1. 停掉所有正在运行的 Basalt 服务器（GPU 必须空闲），然后运行 `basalt-bench --community --model PACK`。它会启动自己的引擎（三次，每次测量一个），在每次启动期间通过 stderr 显示加载进度，把它的行加进 `docs/community/benchmarks.json` 并打印出来。它使用每一块可见的 Ada GPU：第二块卡成为对等卡，`CUDA_VISIBLE_DEVICES=0` 则得到单卡行。
+1. 停掉所有正在运行的 Basalt 服务器（GPU 必须空闲），然后运行 `basalt-bench --community --model PACK`。它会启动自己的引擎（三次，每次测量一个），在每次启动期间通过 stderr 显示加载进度，把它的行写进 `docs/community/runs/` 下它自己的文件并打印出来。它使用每一块可见的 Ada GPU：第二块卡成为对等卡，`CUDA_VISIBLE_DEVICES=0` 则得到单卡行。
 2. `--submitter NAME` 是必填项：你想显示的名字（不含空格的一个名字，最多 40 个字符；不做核实）。`notes`（最多 200 个字符）是可选的，需手动添加。
 3. 检查 `docs/community/runs/` 下的新文件，提交它并开一个 pull request。文件名就是这次运行的 id（见下）：如果你已有同一设置的运行，bench 会覆写那个文件、保留它的 `notes` 并说明；检查 notes 是否仍然适用。`--community-dir DIR` 写到另一个社区文件夹（持有 `runs/` 的那个）下。如果 bench 无法写入文件，它会打印这一行并说明保存到哪里。
 

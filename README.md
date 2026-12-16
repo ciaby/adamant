@@ -17,7 +17,7 @@ but is not yet validated.
 Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
 A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The web UI while a reply streams" width="720"></p>
+<p align="center"><img src="docs/img/frontend.webp" alt="The web UI while a reply streams" width="720"></p>
 
 **Help wanted:** have some spare compute to lend for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
@@ -27,25 +27,24 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 - An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU with CUDA 13. Ampere is not
   yet validated: the sm_86 build compiles, but parity, quality and performance on Ampere are still
   to be measured.
-- CMake 3.24 or newer and Ninja, GCC 13 or newer (Linux), Python 3.12 or newer, and enough system RAM for the experts that do not fit in VRAM.
+- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): the engine loads cuBLAS at run time.
+- To build: CMake 3.30 or newer and Ninja, GCC 13 or newer (Linux), Python 3.12 or newer, and enough system RAM for the experts that do not fit in VRAM.
 
 ## Quick start
 
 ```sh
 git clone <adamant remote> && cd adamant
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-vision
-                                        # Windows: from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
-                                        # -DBASALT_MODELS is required: all, or the ids of the models you want ([building](docs/building.md#building-only-some-models))
-pip install -r requirements.txt
+cmake --workflow --preset release       # bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
+                                        # Windows: from any shell, no Developer prompt ([platforms](docs/platforms.md#building-on-windows))
+bin/basalt doctor                       # names each missing piece in one line with its fix
 ```
 
 The build targets sm_89 by default; `-DCMAKE_CUDA_ARCHITECTURES` accepts `86`, `89` or `86;89`,
-and anything else is refused. `-DBASALT_MODELS=all` is Flash-Next and DeepSeek-V4.1 on these cards: the other
-upstream models need a Blackwell build (`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
-The toolchain and test invocations are in
-[Ada execution and validation](docs/precision/ada.md), which
-also lists what is still open on Ampere.
+and anything else is refused. `-DBASALT_MODELS` defaults to `all`, which on these cards is Flash-Next and
+DeepSeek-V4.1: the other upstream models need a Blackwell build (`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
+The build makes the server's Python environment (`.venv`, from `pyproject.toml` and `uv.lock`) and `basalt serve` runs
+with it. The toolchain and test invocations are in
+[Ada execution and validation](docs/precision/ada.md), which also lists what is still open on Ampere.
 
 `qwen4exp` is the architecture Qwen4-35B-A3B runs, the one Flash-Next runs too. Its pack comes from
 ISTA-DASLab's GSQ-RCO IQ3_S GGUF with RadixArk's DFlash 2 drafter; the sources and the pack need about 120 GB of
@@ -113,10 +112,12 @@ $body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the w
 ```
 
 See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
+The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
 
 ## Documentation
 
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **About:** [what Basalt is and who makes it](docs/about.md).
+- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
   [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
@@ -125,6 +126,7 @@ See [configuration](docs/configuration/index.md) and [example configurations](do
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
+- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
 
 ## Credits
 

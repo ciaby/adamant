@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include "pool_floor_room.hpp"
+#include "../load/split_budget.hpp"
 
 #include <optional>
 #include <thread>
@@ -76,14 +77,25 @@ int64_t QfnEngine::read_kv_vram_room(int side, int64_t reserve) const {
     return kv_vram_room(side, (int64_t) free_b, reserve);
 }
 
-// the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
-// the 128 slots a loan leaves), so the next prompt can always be read
+// the smallest chunk a prompt loan is planned for: 256 tokens, or an explicit --prefill below that
+int64_t QfnEngine::min_loan_chunk() const {
+    return o.prefill_auto ? 256 : generate::explicit_loan_floor(chunk_full > 0 ? chunk_full : o.prefill_chunk);
+}
+
+// the expert cache never shrinks below the slots the prompt path's smallest loan needs (a chunk of min_loan_chunk(),
+// and the 128 slots a loan leaves), so the next prompt can always be read
 int64_t QfnEngine::cache_floor_slots() {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
-    const int64_t k = part_slots(pf_parts[0], 256);
+    return lend_floor_slots(pf_parts[0], min_loan_chunk(), xcache);
+}
+
+// the slots `cache` keeps for a prompt part `p` lending for a chunk of `chunk` tokens: the slots the chunk's buffers
+// need and the 128 a loan leaves (with --prefill auto, also few enough for the lend's own share)
+int64_t QfnEngine::lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache) {
+    const int64_t k = part_slots(p, chunk);
     int64_t f = k + 128;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
-    return std::min<int64_t>(f, xcache.full_slots());
+    return std::min<int64_t>(f, cache.full_slots());
 }
 
 // The same floor for side sd's own cache: its prompt part is the one whose cache is sd.cache (pf_parts[k] is side k
@@ -95,10 +107,7 @@ int64_t QfnEngine::cache_floor_slots_side(const KvSide& sd) {
     if (!part) return cache_floor_slots();
     if (part->first < 0) return 0;
     const basalt::core::OnDevice on(part->dev);
-    const int64_t k = part_slots(*part, 256);
-    int64_t f = k + 128;
-    if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
-    return std::min<int64_t>(f, sd.cache->full_slots());
+    return lend_floor_slots(*part, min_loan_chunk(), *sd.cache);
 }
 
 // The elastic KV's sides.  Side 0 is CUDA0's cache over the layers before the first stage (no device switch: the callers
@@ -701,7 +710,7 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
 }
 
 bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what,
-                                const basalt::core::SessionState* self, int64_t keep_free) {
+                                const basalt::core::SessionState* self, int64_t keep_free, int64_t cut) {
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
     if (kv_floor <= 0) return true;
@@ -745,7 +754,7 @@ bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e
     const auto t0 = Clock::now();
     const int64_t before = xc.slots();
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-    const int64_t keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+    const int64_t keep = cut >= 0 ? cut : std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
     if (xc.slots_after_shrink(keep) < cache_floor_slots_side(sd)) {
         e = std::string(what) + " would take the expert cache" + card + " below the slots the next prompt chunk needs";
         kv_short = true;

@@ -67,9 +67,9 @@ Adamant targets Qwen3.8-Flash-Next on NVIDIA Ada GPUs, with Ampere (sm_86) accep
 ## Other ways to help
 
 - Cannot contribute code? Add a benchmark run from your hardware to the community table (details in [community runs](docs/community.md)):
-  1. Run `basalt-bench --community --model PACK --submitter YourName`. It adds the row to `docs/community/benchmarks.json` ([building](docs/building.md)).
-  2. Review the row. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json`.
-  3. Commit it.
+  1. Run `basalt-bench --community --model PACK --submitter YourName`. It writes the row to its own file under `docs/community/runs/` ([building](docs/building.md)).
+  2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
+  3. Commit the new or changed file.
   4. Open a pull request.
   5. Once merged, the row is part of the community table.
 - Ada (sm_89) and Ampere (sm_86) machines with spare GPU time help validate the port; multi-card systems also cover peer expert execution.

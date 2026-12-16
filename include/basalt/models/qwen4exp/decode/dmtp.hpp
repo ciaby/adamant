@@ -20,6 +20,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,7 +30,6 @@
 
 namespace basalt::core {
 
-class NativeHead;
 
 /// The drafter's projections on the device.  Rounding changes the drafts; the target verifies each one.  Nvfp4: the
 /// interleaved q/gate, k, v, o, gate, up and down in NVFP4 planes rounded from their Q8_0 (an fp16 scale per 32 values),
@@ -73,6 +73,10 @@ public:
               DmtpWeights wf, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// The device bytes `bind` allocates after a `load` of this config, for a head of this form and `n_vocab` rows: the
+    /// int8 head's top-k scratch, the Q8_0 2-bit screen, or the logits and their log-prob scratch. From the pack and the
+    /// flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const DmtpConfig& c, int64_t n_embd, const NativeHead::Form& head, int64_t n_vocab);
     bool on() const { return loaded_; }
     const DmtpConfig& config() const { return c_; }
     int drafts() const { return c_.block - 2; }   // T1 comes from the MTP, not this drafter
@@ -205,7 +209,7 @@ private:
     void* hq_ = nullptr;
     void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
     void* topk_scr_ = nullptr;   // head_i8 top-k scratch
-    const int8_t* i8_codes_ = nullptr;
+    const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
     const float* i8_scales_ = nullptr;
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;

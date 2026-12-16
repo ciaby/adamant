@@ -144,9 +144,9 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
         if (match) {
             sp.n_drawn = r.n_tokens - 1;
-            sp.drafts = dflash2.last_ids_dev();
-            sp.q_ids = dflash2.last_q_ids_dev();
-            sp.q_p = dflash2.last_q_p_dev();
+            sp.drafts = dflash2.solo_ids_dev();
+            sp.q_ids = dflash2.solo_q_ids_dev();
+            sp.q_p = dflash2.solo_q_p_dev();
             sp.q_n = dflash2.config().top_k;
         }
     }
@@ -317,7 +317,10 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
-    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
+        solo_n_ = 0;
+        return {Status::Error, e};
+    }
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
         solo_drawn_pos_ = pos;

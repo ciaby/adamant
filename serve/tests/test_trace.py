@@ -1,8 +1,7 @@
 """POST /v1/trace and ProcessEngine.trace: the flight recorder's answer rides its own queue, so a request's
 lines are never disturbed by it, also while the request decodes."""
-from serve.prompt import PromptText
-import io
 import contextlib
+import io
 import json
 import queue
 import threading
@@ -18,6 +17,7 @@ from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.prompt import PromptText
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 

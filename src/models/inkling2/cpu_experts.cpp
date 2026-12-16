@@ -307,9 +307,12 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     }
     const model::LoadRequest& fl = m.flags();
     const cpu::PoolAffinity affinity = fl.pool_affinity_given ? fl.pool_affinity : cpu::PoolAffinity::All;
+    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity);
+    // This pool never runs the count measurement (run_split_multi_native without `decode`), so it starts at the
+    // smaller count rather than holding the larger one unmeasured.
+    if (count.low > 0) count = {count.low};
     // the model promotes experts between its copies at runtime: a running split refuses over it, the split wants fixed slots
-    p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity),
-                                               affinity, fl.pool_pinning, fl.numa_split, true);
+    p.pool = std::make_unique<cpu::ExpertPool>(count, affinity, fl.pool_pinning, fl.numa_split, true);
     *p.bell = CpuBell{};
     p.server = std::thread([&p] { p.serve(); });
     {   // published once everything it touches is live

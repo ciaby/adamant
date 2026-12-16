@@ -10,36 +10,40 @@ Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelac
 | | Linux | Windows |
 | --- | --- | --- |
 | 操作系统 | x86-64，AVX2（有 AVX-512 时也会使用） | Windows 10 1903+ x64 |
-| 编译器、构建 | GCC 13+、CMake 3.24+、Ninja | MSVC 19.44（VS 2022）、CMake 3.24+、Ninja |
+| 编译器、构建 | GCC 13+、CMake 3.30+、Ninja | MSVC 19.44+（VS 2022 或更新）、CMake 3.30+、Ninja |
 | CUDA、Python | 13、3.12+ | 13、3.12+ |
 | GPU | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） |
 
 ## 发布归档
 
 `tools/package_release.py` 把已构建的目录树打包成 `basalt-vX.Y.Z-linux-x64.tar.gz` 或 `basalt-vX.Y.Z-windows-x64.zip`：
-`bin/`（`basalt`、`basalt-bench`、`basalt-probe`、`basalt-vision`）、`serve/`、`tools/`（服务器导入的部分）、`data/`、`docs/`、
-`requirements.txt` 和许可证。归档里不含 CUDA 库，也不含 Python 环境。需要：
+`bin/`（`basalt`、`basalt-bench`、`basalt-vision`）、`serve/`、`tools/`（服务器导入的部分）、`data/`、`docs/`、
+`pyproject.toml` 与 `uv.lock`，以及许可证。归档里不含 CUDA 库，也不含 Python 环境。需要：
 
 - R580 分支或更新的 NVIDIA 驱动。归档用 CUDA 13.0.2 构建，其 Linux 最低版本是 580.95.05；NVIDIA 自 13.0 起不再给出
   Windows 最低版本，所以在 Windows 上请用较新的驱动。
   Linux 上 615.71.09 之前的 615 构建让每个回复无休止地循环：若输出循环或看起来乱码，先更新驱动再做其他事。
-- 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。没有它们，`basalt.exe` 会立即退出，没有任何
-  消息，退出码 -1073741515（0xC0000135，找不到 DLL）。
+- cuBLAS 13（`libcublas.so.13` 与 `libcublasLt.so.13`；Windows 上为 `cublas64_13.dll` 与 `cublasLt64_13.dll`），来自
+  CUDA 13 工具包或其 cuBLAS 包，放在系统找得到的地方：Linux 上加载器的路径（`ldconfig` 或 `LD_LIBRARY_PATH`；
+  源码构建还会查看它所用工具包的文件夹），Windows 上 `PATH` 里的目录。CUDA 运行时已链接进各个程序。没有 cuBLAS
+  程序仍能启动；`bin/basalt doctor` 与 `bin/basalt serve` 会说明它缺失以及怎么安装。
 - Linux 归档需要 glibc 2.38 与提供 `GLIBCXX_3.4.32`（GCC 13 的）的 libstdc++。两者都构建于
   Ubuntu 24.04，所以不会在 Ubuntu 22.04（glibc 2.35）上启动，并以
   `version 'GLIBC_2.38' not found` 与 `version 'GLIBCXX_3.4.32' not found` 失败。在这样的主机上从源码构建，或使用
   容器镜像；没有更旧基线的归档。Ubuntu 22.04 上的源码构建需要 GCC 13+ 与 CMake 3.24+，该发行版不携带
   （它是 GCC 11.4 与 CMake 3.22），所以必须先抬高工具链。
-- Python 3.12+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/basalt serve` 在它存在时会使用它：
+- 归档顶层目录 `.venv` 中的服务器 Python 环境，`bin/basalt serve` 在它存在时会使用它。
+  [uv](https://docs.astral.sh/uv/getting-started/installation/) 按 `uv.lock` 固定的版本创建它，
+  并在机器上没有 Python 3.12+ 时安装一个：
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
+uv sync
+bin/basalt doctor                            # 驱动、GPU、cuBLAS 与 Python 包，每个问题一行
 ```
 
-Windows 上：`py -3.12 -m venv .venv`，然后 `.venv\Scripts\pip install -r requirements.txt`。之后从模型下载那一步起按
-README 走：`bin/basalt serve --config basalt_config.json`。`bin/basalt-bench` 启动它旁边的 `basalt`，
-并读取归档的 `data/bench`。
+之后从模型下载那一步起按 README 走：`bin/basalt serve --config basalt_config.json`。`bin/basalt-bench` 启动它旁边的
+`basalt`，并读取归档的 `data/bench`。
 
 ## 容器镜像
 
@@ -111,17 +115,30 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 ## 在 Windows 上构建
 
-在 Developer 命令提示符中运行（或先调用 `vcvarsall.bat x64`）：
+在任何 shell 中运行，需要 Visual Studio 2022 或更新版本（其"使用 C++ 的桌面开发"工作负载），以及之后安装的
+CUDA 工具包：
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
+cmake --workflow --preset release
+```
+
+该预设使用最新的 Visual Studio 与 `CUDA_PATH` 命名的 CUDA 工具包（工具集的 `cuda=`），所以不需要 Developer
+提示符；工具包缺少其 Visual Studio 集成时，配置会停下一行说明。Ninja 构建从所构建架构的 Developer 命令提示符
+运行（或先调用 `vcvarsall.bat x64`）：
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
+用同一个控制台代码页与编译器语言运行配置和构建。若之前的构建打印过 `/showIncludes` 行，而
+`ninja -C build -t deps` 对 C++ 对象显示零依赖，请重新配置并运行一次
+`cmake --build build --clean-first`，替换那些对象及其缺失的头文件记录。
+
 无论生成器是什么，可执行文件都落在 `bin/`（Visual Studio 生成器否则会把它们放进 `bin/Release`，远离 `data/`）。
 
-`-DBASALT_MODELS` 在这里与在处处一样是必需的：`all`，或你想要模型的 id（[构建](building.md#只构建部分模型)）。
+`-DBASALT_MODELS` 在这里与在处处一样只构建部分模型（[构建](building.md#只构建部分模型)）。
 
 若测试创建 fixture 失败，把 `TEMP` 与 `TMP` 指向构建目录树内。CUDA 13.2+ 的头文件需要 `/Zc:preprocessor`；CMakeLists
 会把它传给 nvcc 的主机编译器。

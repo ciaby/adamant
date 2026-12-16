@@ -54,7 +54,7 @@ public:
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
-    int64_t kv_bytes() const override;
+    std::vector<basalt::model::ModelSession::CardKv> kv_by_card() const override { return e_.slot_kv_by_card(b_); }
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
@@ -97,6 +97,7 @@ public:
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
+    std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card() const override { return e_.kv_unmapped_by_card(); }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
 
@@ -134,10 +135,10 @@ private:
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
+    uint64_t take_gen_ = 0;
     basalt::kernels::SamplerParams last_sp_{};
     int64_t drawn_pos_ = -1;
     int32_t drawn_anchor_ = -1;
-    int drawn_idx_ = -1;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

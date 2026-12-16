@@ -1,0 +1,354 @@
+#include "dec_moe_parity.hpp"
+
+namespace dec_moe_parity_test {
+
+void two_card_checks(LayerCase& c) {
+    auto& bench = c.bench;
+    auto& a3b = c.a3b;
+    auto& s0 = c.s0;
+    auto& s1 = c.s1;
+    auto& l = c.l;
+    auto& L = c.L;
+    auto& blobs = c.blobs;
+    auto& x = c.x;
+    auto& dv = c.dv;
+    auto& d_res0 = c.d_res0;
+    auto& d_res1 = c.d_res1;
+    auto& res0 = c.res0;
+    auto& res1 = c.res1;
+    auto& d_plan = c.d_plan;
+    auto& d_xq2 = c.d_xq2;
+    auto& d_ids = c.d_ids;
+    auto& d_parts = c.d_parts;
+    auto& d_ctr = c.d_ctr;
+    auto& h_rings = c.h_rings;
+    auto& h_x = c.h_x;
+    auto& h_xq = c.h_xq;
+    auto& h_words = c.h_words;
+    auto& h_peer = c.h_peer;
+    auto& xq_stride = c.xq_stride;
+
+    constexpr int NX = 48;
+    constexpr int RINGS = 48;
+            ck(cudaSetDevice(1), "dev1");
+            std::vector<unsigned long long> ptab((size_t) 64 * NE, 0ull);
+            for (int e = 0; e < NE; ++e)
+                if (res1[e] >= 0) ptab[(size_t) l * NE + e] = (unsigned long long) (dv[1].blob + (size_t) res1[e] * L.bytes);
+            unsigned long long* d_ptab = dmal<unsigned long long>(ptab.size());
+            ck(cudaMemcpy(d_ptab, ptab.data(), ptab.size() * 8, cudaMemcpyHostToDevice), "ptab");
+            std::vector<K::NativeExpertLayout> lays(64, L);
+            K::NativeExpertLayout* d_lay = dmal<K::NativeExpertLayout>(64);
+            ck(cudaMemcpy(d_lay, lays.data(), 64 * sizeof(K::NativeExpertLayout), cudaMemcpyHostToDevice), "lay");
+            void* pscr = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes((int) H, (int) FF));
+            unsigned int* parr = dmal<unsigned int>(4);
+            const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42);
+            ck(cudaSetDevice(0), "dev0");
+            const int T = 3, n = T * (int) KK;
+            // one routing for every ring; peer entries guaranteed
+            std::vector<int32_t> ids(n);
+            int np = 0;
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < KK; ++j) ids[t * KK + j] = (t * 7 + j * 13) % 64;
+            for (int i = 0; i < n; ++i) np += res0[ids[i]] < 0 && res1[ids[i]] >= 0;
+            ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
+            auto run_window = [&](bool peer_on, bool vram, int rings) {
+                std::memset(h_words, 0, 256);
+                h_words[48] = 0xfffffff0u;   // no CPU wait
+                if (peer_on) {
+                    ck(cudaSetDevice(1), "dev1");
+                    ck(cudaMemsetAsync(parr, 0, 16, s1), "arrive");
+                    K::DmPeerArgs pa;
+                    pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
+                    pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
+                    pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = rings;
+                    pa.scratch = pscr; pa.arrive = parr;
+                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                    ck(cudaSetDevice(0), "dev0");
+                }
+                for (int r = 0; r < rings; ++r) {
+                    K::DmRouteArgs ra;
+                    ra.ids = d_ids; ra.x = dv[0].x + (size_t) (r % 2) * 4 * H;   // rings alternate inputs
+                    ra.n_tok = T; ra.k = (int) KK; ra.n_embd = (int) H;
+                    ra.n_expert = (int) NE; ra.layer = l; ra.res0 = d_res0; ra.res1 = peer_on ? d_res1 : nullptr;
+                    ra.cache_base = dv[0].blob; ra.blob = (long long) L.bytes; ra.plan = d_plan; ra.xq = d_xq2;
+                    ra.ring_m = h_rings + r; ra.x_m = h_x + (size_t) r * MT * H; ra.xq_m = h_xq + r * xq_stride;
+                    ra.host_seq_m = h_words; ra.peer_seq_m = h_words + 16; ra.ring = (uint32_t) r + 1; ra.ctr = d_ctr;
+                    K::dec_moe_route(ra, s0);
+                    if (vram)
+                        K::native_expert_grouped(L, d_plan->ptr, d_plan->start, d_plan->counts, d_plan->dst,
+                                                 d_plan->tok, n, n, d_xq2, dv[0].scr, d_parts, s0);
+                    K::dec_moe_wait(d_plan, h_words + 32, h_words + 48, (uint32_t) r + 1, s0);
+                }
+            };
+            run_window(true, false, RINGS);
+            ck(cudaStreamSynchronize(s0), "window");
+            ck(cudaSetDevice(1), "dev1");
+            ck(cudaStreamSynchronize(s1), "window peer");
+            // reference for the last ring's peer rows: native_expert_grouped on device 1
+            {
+                Groups G;
+                std::vector<int> rows;
+                int e = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (!(res0[ids[i]] < 0 && res1[ids[i]] >= 0)) continue;
+                    bool first = true;
+                    for (int j = 0; j < i; ++j) first &= ids[j] != ids[i];
+                    if (!first) continue;
+                    G.ptr.push_back((unsigned long long) (dv[1].blob + (size_t) res1[ids[i]] * L.bytes));
+                    G.start.push_back(e);
+                    for (int j = i; j < n; ++j)
+                        if (ids[j] == ids[i]) { G.dst.push_back(j); G.tok.push_back(j / KK + 4); rows.push_back(j); ++e; }
+                }
+                G.start.push_back(e);
+                G.upload();
+                ck(cudaMemsetAsync(dv[1].out, 0, (size_t) K::kDmCap * H * 4, s1), "memset");
+                K::native_expert_grouped(L, G.d_ptr, G.d_start, G.d_n, G.d_dst, G.d_tok, n, n, dv[1].xq, dv[1].scr,
+                                         dv[1].out, s1);
+                ck(cudaStreamSynchronize(s1), "peer ref");
+                const auto a = down(dv[1].out, (size_t) K::kDmCap * H);
+                std::vector<float> b(h_peer, h_peer + (size_t) K::kDmCap * H);
+                char what[64];
+                std::snprintf(what, sizeof what, "window peer rows (%d entries)", (int) rows.size());
+                report(what, l, ndiff_rows(a, b, rows), rows.size() * H);
+                // a window whose last ring sends the peer nothing has no done count to check
+                bool done_ok = rows.empty() || h_words[32] == (uint32_t) RINGS;
+                if (!done_ok) { std::printf("  peer done word %u, want %d\n", h_words[32], RINGS); ++g_fail; }
+            }
+            ck(cudaSetDevice(0), "dev0");
+            if (bench) {
+                auto wall = [&](bool peer_on, bool vram) {
+                    double best = 1e30;
+                    for (int rep = 0; rep < 5; ++rep) {
+                        ck(cudaDeviceSynchronize(), "sync");
+                        const auto t0 = std::chrono::steady_clock::now();
+                        run_window(peer_on, vram, RINGS);
+                        ck(cudaStreamSynchronize(s0), "w");
+                        const auto t1 = std::chrono::steady_clock::now();
+                        best = std::min(best, std::chrono::duration<double, std::micro>(t1 - t0).count() / RINGS);
+                        ck(cudaSetDevice(1), "dev1");
+                        ck(cudaStreamSynchronize(s1), "w1");
+                        ck(cudaSetDevice(0), "dev0");
+                    }
+                    return best;
+                };
+                // the peer alone, rung from the host (the rings the window above left in mapped memory)
+                {
+                    unsigned long long* h_st = hmap<unsigned long long>((size_t) RINGS * 8);
+                    std::memset(h_words, 0, 256);
+                    ck(cudaSetDevice(1), "dev1");
+                    ck(cudaMemsetAsync(parr, 0, 16, s1), "arrive");
+                    K::DmPeerArgs pa;
+                    pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
+                    pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
+                    pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = RINGS;
+                    pa.scratch = pscr; pa.arrive = parr; pa.stamps_m = h_st;
+                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                    ck(cudaSetDevice(0), "dev0");
+                    std::vector<double> rt;
+                    for (int r = 0; r < RINGS; ++r) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28;
+                        while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1) {}
+                        rt.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                    }
+                    ck(cudaSetDevice(1), "dev1");
+                    ck(cudaStreamSynchronize(s1), "lat");
+                    ck(cudaSetDevice(0), "dev0");
+                    std::sort(rt.begin() + 1, rt.end());
+                    double ph[4] = {};
+                    for (int r = 1; r < RINGS; ++r)
+                        for (int i = 0; i < 4; ++i) ph[i] += (double) (h_st[r * 8 + i + 1] - h_st[r * 8 + i]) / 1e3 / (RINGS - 1);
+                    std::printf("  bench: peer rung by the host: round trip median %.1f us (min %.1f); block 0 phases us: "
+                                "fetch+sync %.1f group %.1f experts %.1f done %.1f\n",
+                                rt[RINGS / 2], rt[1], ph[0], ph[1], ph[2], ph[3]);
+                }
+                // the same rings while an expert-sized copy from pinned host memory runs into this device on another
+                // stream: a ring's round trip is counted as "during" when the copy has not finished at its start
+                {
+                    ck(cudaSetDevice(1), "dev1");
+                    const size_t cb = L.bytes;
+                    constexpr int kBurst = 10;
+                    uint8_t* h_src = nullptr;
+                    ck(cudaMallocHost((void**) &h_src, cb * kBurst), "copy src");
+                    std::memset(h_src, 0x5a, cb * kBurst);
+                    uint8_t* d_dst = dmal<uint8_t>(cb * kBurst);
+                    cudaStream_t s2;
+                    ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "copy stream");
+                    cudaEvent_t e0, e1;
+                    ck(cudaEventCreate(&e0), "e0");
+                    ck(cudaEventCreate(&e1), "e1");
+                    struct Shape { const char* name; int pieces; bool gap; int copies; };
+                    const Shape shapes[] = {{"no copy", 0, false, 0},
+                                            {"1 copy, whole", 1, false, 1},
+                                            {"16 chunks back to back", 16, false, 1},
+                                            {"16 chunks, host callback between", 16, true, 1},
+                                            {"8 chunks, host callback between", 8, true, 1},
+                                            {"4 chunks, host callback between", 4, true, 1},
+                                            {"burst of 10 whole copies", 1, false, kBurst}};
+                    std::printf("  bench: peer rings beside a %.2f MB copy into the peer (pinned host source, other stream):\n",
+                                (double) cb / 1e6);
+                    for (const Shape& sh : shapes) {
+                        std::vector<double> during, idle, gbs;
+                        for (int launch = 0; launch < 40; ++launch) {
+                            std::memset(h_words, 0, 256);
+                            ck(cudaSetDevice(1), "dev1");
+                            ck(cudaMemsetAsync(parr, 0, 16, s1), "arrive");
+                            K::DmPeerArgs pa;
+                            pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
+                            pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
+                            pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF;
+                            pa.steps = RINGS; pa.scratch = pscr; pa.arrive = parr;
+                            if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                            bool active = false;
+                            int quiet = 0;
+                            for (int r = 0; r < RINGS; ++r) {
+                                if (sh.copies > 0 && !active && quiet >= 4 && r < RINGS - 6) {
+                                    ck(cudaSetDevice(1), "dev1");
+                                    ck(cudaEventRecord(e0, s2), "e0");
+                                    for (int c = 0; c < sh.copies; ++c) {
+                                        const size_t piece = (cb + sh.pieces - 1) / sh.pieces;
+                                        for (int p = 0; p < sh.pieces; ++p) {
+                                            const size_t off = (size_t) c * cb + p * piece;
+                                            const size_t len = std::min(piece, cb - p * piece);
+                                            ck(cudaMemcpyAsync(d_dst + off, h_src + off, len, cudaMemcpyHostToDevice, s2), "copy");
+                                            if (sh.gap && p + 1 < sh.pieces)
+                                                ck(cudaLaunchHostFunc(s2, [](void*) {}, nullptr), "gap");
+                                        }
+                                    }
+                                    ck(cudaEventRecord(e1, s2), "e1");
+                                    ck(cudaSetDevice(0), "dev0");
+                                    active = true;
+                                }
+                                const bool busy = active && cudaEventQuery(e1) == cudaErrorNotReady;
+                                if (active && !busy) {
+                                    float ms = 0.0f;
+                                    ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                                    gbs.push_back((double) cb * sh.copies / 1e9 / (ms / 1e3));
+                                    active = false;
+                                    quiet = 0;
+                                }
+                                const auto t0 = std::chrono::steady_clock::now();
+                                *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28;
+                                while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1) {}
+                                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                if (r >= 2) (busy ? during : idle).push_back(us);
+                                if (!busy && !active) ++quiet;
+                            }
+                            ck(cudaSetDevice(1), "dev1");
+                            ck(cudaStreamSynchronize(s1), "rings");
+                            ck(cudaStreamSynchronize(s2), "copy");
+                            ck(cudaSetDevice(0), "dev0");
+                        }
+                        auto q = [](std::vector<double>& v, double f) {
+                            if (v.empty()) return 0.0;
+                            std::sort(v.begin(), v.end());
+                            return v[(size_t) (f * (double) (v.size() - 1))];
+                        };
+                        std::printf("    %-34s idle rings median %.1f us | during the copy (%zu rings) median %.1f p90 %.1f us | "
+                                    "copy %.1f GB/s\n", sh.name, q(idle, 0.5), during.size(), q(during, 0.5), q(during, 0.9),
+                                    q(gbs, 0.5));
+                    }
+                    ck(cudaSetDevice(1), "dev1");
+                    ck(cudaStreamDestroy(s2), "s2");
+                    ck(cudaEventDestroy(e0), "e0");
+                    ck(cudaEventDestroy(e1), "e1");
+                    cudaFree(d_dst);
+                    cudaFreeHost(h_src);
+                    ck(cudaSetDevice(0), "dev0");
+                }
+                // the peer's L2 warm-up: host-rung rings with an idle gap between them, the ring's layer cycling over
+                // LW layers whose peer experts are distinct blobs (each ring cold), the predictor's rows built so its top
+                // k is the routed peer set; off: the same rings without the warm-up
+                {
+                    constexpr int LW = 8, NPOOL = 96;
+                    constexpr double kGapUs = 120.0;
+                    ck(cudaSetDevice(1), "dev1");
+                    uint8_t* pool = dmal<uint8_t>((size_t) NPOOL * L.bytes);
+                    for (int c = 0; c < NPOOL; ++c)
+                        ck(cudaMemcpy(pool + (size_t) c * L.bytes, blobs.data() + (size_t) (c % NX) * L.bytes, L.bytes,
+                                      cudaMemcpyHostToDevice), "pool");
+                    std::vector<int> peer_ids;
+                    for (int i = 0; i < n; ++i)
+                        if (res0[ids[i]] < 0 && res1[ids[i]] >= 0 &&
+                            std::find(peer_ids.begin(), peer_ids.end(), ids[i]) == peer_ids.end())
+                            peer_ids.push_back(ids[i]);
+                    const int npi = (int) peer_ids.size();
+                    std::vector<unsigned long long> wtab((size_t) (LW + 1) * NE, 0ull);
+                    for (int j = 0; j <= LW; ++j)
+                        for (int q = 0; q < npi; ++q)
+                            wtab[(size_t) j * NE + peer_ids[q]] =
+                                (unsigned long long) (pool + (size_t) (((j % LW) * npi + q) % NPOOL) * L.bytes);
+                    unsigned long long* d_wtab = dmal<unsigned long long>(wtab.size());
+                    ck(cudaMemcpy(d_wtab, wtab.data(), wtab.size() * 8, cudaMemcpyHostToDevice), "wtab");
+                    // a routed peer expert's row: the sum of the rings' token inputs (both alternating inputs), in int8
+                    std::vector<float> sum((size_t) H, 0.0f);
+                    for (int t = 0; t < T; ++t)
+                        for (int h = 0; h < H; ++h) sum[h] += x[(size_t) t * H + h] + x[(size_t) (4 + t) * H + h];
+                    std::vector<int8_t> rqh((size_t) (LW + 1) * NE * H, 0);
+                    std::vector<float> rsh((size_t) (LW + 1) * NE * (H / 32), 0.0f);
+                    for (int j = 0; j <= LW; ++j)
+                        for (int e : peer_ids)
+                            for (int b = 0; b < H / 32; ++b) {
+                                float amax = 0.0f;
+                                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(sum[b * 32 + i]));
+                                const float d = amax / 127.0f;
+                                rsh[((size_t) j * NE + e) * (H / 32) + b] = d;
+                                for (int i = 0; i < 32; ++i)
+                                    rqh[((size_t) j * NE + e) * H + b * 32 + i] =
+                                        (int8_t) (d > 0.0f ? std::lrintf(sum[b * 32 + i] / d) : 0);
+                            }
+                    int8_t* d_rq = dmal<int8_t>(rqh.size());
+                    float* d_rs = dmal<float>(rsh.size());
+                    ck(cudaMemcpy(d_rq, rqh.data(), rqh.size(), cudaMemcpyHostToDevice), "rq");
+                    ck(cudaMemcpy(d_rs, rsh.data(), rsh.size() * 4, cudaMemcpyHostToDevice), "rs");
+                    unsigned int* warr = dmal<unsigned int>(16);
+                    for (int r = 0; r < RINGS; ++r) h_rings[r].layer = r % LW;
+                    ck(cudaSetDevice(0), "dev0");
+                    auto gapped = [&](bool warm) {
+                        std::memset(h_words, 0, 256);
+                        ck(cudaSetDevice(1), "dev1");
+                        ck(cudaMemsetAsync(warr, 0, 64, s1), "arrive");
+                        K::DmPeerArgs pa;
+                        pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
+                        pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_wtab; pa.lay = d_lay;
+                        pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF;
+                        pa.steps = RINGS; pa.scratch = pscr; pa.arrive = warr;
+                        if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
+                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                        ck(cudaSetDevice(0), "dev0");
+                        std::vector<double> rt;
+                        for (int r = 0; r < RINGS; ++r) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28;
+                            while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1) {}
+                            const auto t1 = std::chrono::steady_clock::now();
+                            rt.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                            while (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() <
+                                   kGapUs) {}
+                        }
+                        ck(cudaSetDevice(1), "dev1");
+                        ck(cudaStreamSynchronize(s1), "gapped");
+                        ck(cudaSetDevice(0), "dev0");
+                        std::sort(rt.begin() + 1, rt.end());
+                        return rt[RINGS / 2];
+                    };
+                    double off = 1e30, on = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        off = std::min(off, gapped(false));
+                        on = std::min(on, gapped(true));
+                    }
+                    std::printf("  bench: peer warm-up, host-rung rings %.0f us apart, %d distinct peer experts a ring, "
+                                "cold each ring: round trip median %.1f us off, %.1f us on\n", kGapUs, npi, off, on);
+                    for (int r = 0; r < RINGS; ++r) h_rings[r].layer = l;
+                    ck(cudaSetDevice(1), "dev1");
+                    for (void* p : {(void*) pool, (void*) d_wtab, (void*) d_rq, (void*) d_rs, (void*) warr}) cudaFree(p);
+                    ck(cudaSetDevice(0), "dev0");
+                }
+                const double a0 = wall(false, false), a1 = wall(true, false), b0 = wall(false, true), b1 = wall(true, true);
+                std::printf("  bench: per ring on CUDA0 (T=%d, %d peer entries, %d peer blocks): route+wait %.1f us, "
+                            "+peer %.1f us | route+VRAM+wait %.1f us, +peer %.1f us\n",
+                            T, np, pblocks, a0, a1, b0, b1);
+            }
+}
+
+}  // namespace dec_moe_parity_test

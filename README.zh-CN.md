@@ -9,7 +9,7 @@ Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 
 放不进 VRAM 的专家驻留在系统 RAM 中，并且可以可选地使用第二块 GPU 作为对等专家层。
 一台工作站就能运行大型 MoE 模型，对外提供 OpenAI 和 Anthropic 兼容的 API。
 
-<p align="center"><img src="docs/img/frontend.gif" alt="回复流式输出中的网页 UI" width="720"></p>
+<p align="center"><img src="docs/img/frontend.webp" alt="回复流式输出中的网页 UI" width="720"></p>
 
 **需要帮助：** 有多余算力可以借出来做测试？见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
 
@@ -17,20 +17,19 @@ Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 
 
 - 支持 AVX2 的 Linux x86-64（存在 AVX-512 时会使用它），或 Windows 10 1903+ x64（[平台](docs/zh/platforms.md)）。
 - 一块带 CUDA 13 的 NVIDIA Ada Lovelace（compute capability 8.9）或 Ampere（8.6）GPU。Ampere 尚未经过验证：sm_86 构建可以编译，但 Ampere 上的一致性、质量与性能仍待测量。
-- CMake 3.24 或更新版本与 Ninja、GCC 13 或更新版本（Linux）、Python 3.12 或更新版本，以及足够的系统 RAM，用来存放放不进 VRAM 的专家。
+- 一个 R580 分支或更新的 NVIDIA 驱动，以及 CUDA 13 工具包（或其 cuBLAS 包）：引擎在运行时加载 cuBLAS。
+- 构建需要：CMake 3.30 或更新版本与 Ninja、GCC 13 或更新版本（Linux）、Python 3.12 或更新版本，以及足够的系统 RAM，用来存放放不进 VRAM 的专家。
 
 ## 快速开始
 
 ```sh
 git clone <adamant remote> && cd adamant
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows：从 x64 VS 2022 prompt 运行（[平台](docs/zh/platforms.md#在-windows-上构建)）
-                                        # -DBASALT_MODELS 是必需的：all，或你要的模型的 id（[构建](docs/zh/building.md)）
-pip install -r requirements.txt
+cmake --workflow --preset release       # bin/basalt, bin/basalt-bench, bin/basalt-vision，以及 .venv
+                                        # Windows：任何 shell 均可，无需 Developer prompt（[平台](docs/zh/platforms.md#在-windows-上构建)）
+bin/basalt doctor                       # 每项缺失的内容一行说清，并给出解决办法
 ```
 
-构建默认面向 sm_89；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。`-DBASALT_MODELS=all` 在这些卡上构建 Flash-Next 与 DeepSeek-V4.1：其余上游模型需要 Blackwell 构建（`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`）。工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
+构建默认面向 sm_89；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。`-DBASALT_MODELS` 默认为 `all`，在这些卡上即 Flash-Next 与 DeepSeek-V4.1：其余上游模型需要 Blackwell 构建（`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`）。构建会生成服务器的 Python 环境（`.venv`，来自 `pyproject.toml` 与 `uv.lock`），`basalt serve` 用它运行。工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
 
 `qwen4exp` 是 Qwen4-35B-A3B 运行的架构，Flash-Next 也运行它。它的 pack 来自 ISTA-DASLab 的 GSQ-RCO IQ3_S GGUF 与
 RadixArk 的 DFlash 2 drafter；源文件和 pack 约需 120 GB 磁盘。步骤与 pack 内容：
@@ -85,7 +84,7 @@ bin/basalt serve --config basalt_config.json
 
 - **运行：**[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
   [采样](docs/zh/configuration/sampling.md)、[图像来源](docs/zh/configuration/image-sources.md)、
-  [诊断](docs/zh/configuration/diagnostics.md)、[basalt-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
+  [诊断](docs/zh/configuration/diagnostics.md)、[平台](docs/zh/platforms.md)。
 - **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、[Qwen4-35B-A3B](docs/zh/models/qwen4-35b-a3b.md)、
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。

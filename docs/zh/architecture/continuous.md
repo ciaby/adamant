@@ -94,7 +94,7 @@ Qwen3.8-Flash-Next 把它的专家留在卡的层和 RAM 里，窗口未命中�
 | Qwen3.8-Flash-Next | 64 行的窗口（`batch_rows`）；超过 12 行的窗口在主机上规划它的专家 | 设备规划的 MoE 尾部（`dec_moe`）持有 12 行（`kDmCap` 个条目，一个线程一个条目）；8 列的 kernel（`hc_fused`、`dense_tc`、各 head）以 8 的 tile 运行更宽的窗口，每一行逐位等于它单独时 |
 | Qwen3.8-Flash-Next、Qwen4-35B-A3B | 其他槽位 decode 时，窗口之间 8192 行的提示词 chunk（`prefill_beside_rows` 超出它的网格）；两个 chunk 或更少的读取保持一个部分（`prefill_between_min_rows`）；层拆分、对等卡或槽位轮流时单独读取 | 提示词路径出借专家缓存的尾部与窗口使用的 CPU 池，所以一个 chunk 在它结束时交还借走的槽位；16K 的读取使槽位停顿的时长与切分读取的最长停顿差不多；对等卡的提示词切分把整个部分作为两张卡上的流水线读取，而为窗口在 chunk 之间切分的网格切割会一次重启一个 chunk |
 | Qwen4-35B-A3B | 64 行的窗口，同 Flash-Next | 它的超连接读取（`hc8`，在 2048 宽度）以 8 行的 tile 运行更宽的窗口，每一行逐位等于它单独时 |
-| Qwen3.8-Flash-Next，`--kv` q4_0、k8v4 或流式 nvfp4 | 每个槽位运行校验器的单独窗口，槽位轮流（`batch_rows` 0，无 `init_slots`） | 批处理窗口的分段 attention 读取未旋转的 INT8、K8V5（驻留或流式）、驻留的 FP16 或驻留的 NVFP4 K/V；q4_0 与 k8v4 还没有这样的 kernel，流式 NVFP4 没有分段 stream resolve，所以它们的轮是每槽位一个窗口，而不是一轮一个窗口 |
+| Qwen3.8-Flash-Next、Qwen4-35B-A3B，`--kv` q4_0、k8v4 或流式 nvfp4 | 每个槽位运行校验器的单独窗口，槽位轮流（`batch_rows` 0，无 `init_slots`） | 批处理窗口的分段 attention 读取未旋转的 INT8、K8V5（驻留或流式）、驻留的 FP16 或驻留的 NVFP4 K/V；q4_0 与 k8v4 还没有这样的 kernel，流式 NVFP4 没有分段 stream resolve，所以它们的轮是每槽位一个窗口，而不是一轮一个窗口 |
 | Qwen3.8-Flash-Next，`--kv-resident`、`--vram-elastic` 或弹性基覆盖的上下文 | 无池：`--max-running N` 个槽位，每个持有它的整个上下文（或它的常驻 K/V 预算） | 弹性 KV 从共享池映射 cell；常驻预算是按槽位固定的 K/V 窗口 |
 
 `--diag-batch-check` 的混合步检查（一轮旁边的读取）只在窗口旁边读取的模型上运行。单独的槽位对每个模型取单独循环的查找

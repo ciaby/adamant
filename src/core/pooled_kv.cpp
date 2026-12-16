@@ -42,19 +42,17 @@ bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
     return open_reservoir(err) && reservoir.hold(bytes, reservoir.granule(), vmm_page_source(), err);
 }
 
-bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
-                   std::string& err, uint64_t after, bool defer) {
+bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shape, uint64_t budget, std::string& err, bool defer) {
+    const KvFloorPlan& plan = shape.plan;
+    const std::string& label = shape.label;
     const uint64_t floor_bytes = plan.bytes(floor);
     if (floor == 0 || floor_bytes == 0) return true;
     size_t free_b = 0, total_b = 0;
     gpu_mem_info(&free_b, &total_b);
     // pages the reservoir already has (a model that opened it and backed cells while loading) are part of the floor
-    const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), after);
+    const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), shape.after);
     shared.floor_asked = floor;
-    shared.floor_card = {label,
-                         room < budget ? "the card leaves it, beside the " + std::to_string(after >> 20) + " MiB the expert tier and its staging need at least,"
-                                       : "the KV pool has",
-                         plan, room};
+    shared.floor_card = {label, plan, room};
     if (floor_bytes > room) {
         if (defer) return true;   // check_kv_floors refuses it, with the slots' buffers counted
         err = kv_floor_refusal(floor, {shared.floor_card});
@@ -65,11 +63,11 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan,
     if (!defer) shared.floor_card.plan.conv = shared.floor_card.plan.first = nullptr;   // the plan reads the start's state: check_kv_floors alone uses it
     std::string why;
     if (!shared.hold_floor(floor_bytes, why)) {
-        err = label + ": --kv-pool " + kv_floor_text(floor) + ": the card could not give the " + std::to_string(floor_bytes >> 20) +
-              " MiB of KV held from start (" + why + ")";
+        err = card_prefix(label) + "--kv-pool " + kv_floor_text(floor) + ": the card could not give the " +
+              std::to_string(floor_bytes >> 20) + " MiB of KV held from start (" + why + ")";
         return false;
     }
-    basalt::log::info("basalt kv", "%s: --kv-pool %s: %.2f GiB of KV held from start%s", label.c_str(), kv_floor_text(floor).c_str(),
+    basalt::log::info("basalt kv", "%s--kv-pool %s: %.2f GiB of KV held from start%s", card_prefix(label).c_str(), kv_floor_text(floor).c_str(),
                       (double) floor_bytes / 1073741824.0, floor == kKvFloorFull ? ", never trimmed" : ", elastic above it");
     return true;
 }
@@ -82,10 +80,7 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
         floor = c.shared->floor_asked;
         KvFloorCard k = c.shared->floor_card;
         const uint64_t budget = c.shared->pool.budget(), left = budget > c.unmapped ? budget - c.unmapped : 0;
-        if (left < k.room) {
-            k.room = left;
-            k.why = "the KV pool keeps, once the slots' own buffers are placed,";
-        }
+        k.room = std::min(k.room, left);
         rooms.push_back(std::move(k));
     }
     err = kv_floor_refusal(floor, rooms);
@@ -152,13 +147,24 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     uint64_t got = 0;
     bool ok = true;
-    for (size_t i = 0; i < arrays_.size() && ok; ++i) {
-        const uint64_t before = arrays_[i]->backed();
-        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), keep_free, err, stream, &shared.reservoir);
-        got += arrays_[i]->backed() - before;
+    size_t done = 0;   // the caches this call grew whole
+    for (; done < arrays_.size(); ++done) {
+        const uint64_t before = arrays_[done]->backed();
+        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
+        got += arrays_[done]->backed() - before;
+        if (!ok) break;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
+        // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
+        // first back keeps nothing a trim would not reach)
+        uint64_t undone = 0;
+        for (size_t i = 0; i < done; ++i) {
+            const uint64_t had = arrays_[i]->backed();
+            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
+            undone += had - arrays_[i]->backed();
+        }
+        shared.pool.give(undone);
         if (backed_ == 0) shared.pool.give(extra);
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
@@ -215,7 +221,7 @@ uint64_t PooledKv::growth(int64_t positions) const {
 
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->span(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }
 

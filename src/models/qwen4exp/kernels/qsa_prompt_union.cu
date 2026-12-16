@@ -976,6 +976,10 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
 
 }  // namespace
 
+bool qsa_prompt_union_nvfp4_ready() {
+    return false;   // no NVFP4 union kernel here: NVFP4 KV keeps the FP32 rows and the decode attention's chunk path
+}
+
 void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);

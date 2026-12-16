@@ -2,11 +2,11 @@
 
 [简体中文](zh/community.md)
 
-Benchmark runs submitted by users, all taken with the same preset so the rows compare, live in `docs/community/benchmarks.json`. The rows currently in that file are Basalt's Blackwell runs, inherited with the fork; Adamant has no published page of its own yet.
+Benchmark runs submitted by users, all taken with the same preset so the rows compare, live in `docs/community/runs/<model>/<id>.json`, one file per run, under the shared `docs/community/preset.json`. The rows in the tree are Basalt's Blackwell runs, inherited with the fork; Adamant has no published page of its own yet.
 
 ## Add your run
 
-1. Stop any running Basalt server (the GPUs must be free), then run `basalt-bench --community --model PACK`. It starts its own engine (three times, once per measurement), shows the load progress on stderr while each one starts, adds its row to `docs/community/benchmarks.json` and prints it. It uses every visible Ada GPU: a second card becomes the peer, and `CUDA_VISIBLE_DEVICES=0` gives a single-card row.
+1. Stop any running Basalt server (the GPUs must be free), then run `basalt-bench --community --model PACK`. It starts its own engine (three times, once per measurement), shows the load progress on stderr while each one starts, writes its row to its own file under `docs/community/runs/` and prints it. It uses every visible Ada GPU: a second card becomes the peer, and `CUDA_VISIBLE_DEVICES=0` gives a single-card row.
 2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `notes` (up to 200 characters) is optional and added by hand.
 3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file, keeps its `notes` and says so; check the notes still apply. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
 

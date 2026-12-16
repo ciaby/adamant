@@ -152,13 +152,13 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 // commit lands first; each row's pick goes to win_out.
 bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     solo_leave(e);
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
     int64_t pos[MR] = {};
     int32_t tok[MR] = {};
     int R = 0, pen_h = 0;
-    if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     for (int i = 0; i < n; ++i)
         if (!df_rings(ss[i]->b_, e)) return false;
     for (int i = 0; i < n; ++i) {
@@ -176,20 +176,20 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             sp.q_ids = nullptr;
             sp.q_p = nullptr;
             sp.q_n = 0;
-            const int drawn_idx = s.drawn_idx_;
-            s.drawn_idx_ = -1;   // single-use: never pair an older proposal with a later window
+            const int64_t drawn_pos = s.drawn_pos_;
+            const int32_t drawn_anchor = s.drawn_anchor_;
+            s.drawn_pos_ = -1;   // single-use: never pair an older proposal with a later window
+            s.drawn_anchor_ = -1;
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
             if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
-                r.n_tokens > 1 && drawn_idx >= 0 && s.drawn_pos_ == r.pos && s.drawn_anchor_ == r.tokens[0] &&
-                r.n_tokens - 1 <= s.n_dr_) {
+                r.n_tokens > 1 && drawn_pos == r.pos && drawn_anchor == r.tokens[0] && r.n_tokens - 1 <= s.n_dr_) {
                 bool match = true;
                 for (int j = 0; j < r.n_tokens - 1; ++j)
                     if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
                 if (match) {
                     sp.n_drawn = r.n_tokens - 1;
-                    sp.drafts = dflash2.batch_ids_dev(drawn_idx);
-                    sp.q_ids = dflash2.batch_q_ids_dev(drawn_idx);
-                    sp.q_p = dflash2.batch_q_p_dev(drawn_idx);
+                    sp.q_ids = dflash2.slot_q_ids_dev(s.b_);
+                    sp.q_p = dflash2.slot_q_p_dev(s.b_);
                     sp.q_n = dflash2.config().top_k;
                 }
             }

@@ -4,6 +4,10 @@ from __future__ import annotations
 # The ERR codes the engine gives a machine-readable form: `ERR <code> key=N ...: <message>`
 ERR_CODES = ("context_overflow", "context_no_room", "context_kv_room")
 
+# The engine's exit code for a start it refused for its settings (what was asked does not fit): the same flags are refused
+# again, so the start is not retried (include/basalt/core/start_refusal.hpp kExitSettingsRefused)
+SETTINGS_REFUSED_EXIT = 78
+
 
 def split_err(text: str) -> tuple[str | None, dict[str, int], str]:
     """(code, fields, message) of an ERR text (the line without `ERR `): the code and integer fields of a coded error,
@@ -26,11 +30,12 @@ class EngineDied(RuntimeError):
 
 
 class EngineStartError(EngineDied):
-    """The engine ended before READY; the message is its error lines, else its last log line."""
+    """The engine ended before READY; the message is its error lines, else its last log line. `shown`: the server
+    printed it."""
 
     def __init__(self, message: str, log: str | None = None):
         super().__init__(message)
-        self.log = log
+        self.log, self.shown = log, False
 
 
 class EngineStarting(RuntimeError):
@@ -52,6 +57,11 @@ class ModelBusy(RuntimeError):
 
 class EngineSilent(EngineDied):
     """The engine was silent too long (or ignored a STOP) and the server ended it; the next request restarts it."""
+
+
+class KvRoomRefused(ValueError):
+    """A prompt the KV pool cannot back while nothing running could give room back (`ERR context_kv_room`): a 400,
+    worded as a prompt over the context, and counted apart from other refusals (basalt_kv_refused_total)."""
 
 
 class EngineError(ValueError):

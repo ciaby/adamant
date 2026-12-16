@@ -27,6 +27,7 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
@@ -114,6 +115,31 @@ DecodeEvents& decode_events();
 class Verifier {
 public:
     static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
+    static constexpr int kBatchGraphDense = 32;                 ///< exact batch graphs for R = 1..32
+    static constexpr int kBatchGraphMid = 64, kBatchGraphMidStep = 8;   ///< step 8 for R = 33..64 (40..64)
+    static constexpr int kBatchGraphStep = 16;                  ///< step 16 for R > 64 (80..max_t)
+    /// Bucketed graph row count for an R-row zero-doorbell batch window: exact up to 32, step 8 up to 64, step 16 past 64.
+    static constexpr int batch_graph_bucket(int R, int max_t) {
+        if (R <= kBatchGraphDense) return R;
+        const int step = R <= kBatchGraphMid ? kBatchGraphMidStep : kBatchGraphStep;
+        const int rounded = ((R + step - 1) / step) * step;
+        return rounded < max_t ? rounded : max_t;
+    }
+    /// Number of distinct bucketed batch graph row counts in [1, max_t].
+    static constexpr int batch_graph_count(int max_t) {
+        if (max_t <= 0) return 0;
+        int n = 0, prev = 0;
+        for (int r = 1; r <= max_t; ++r) {
+            const int b = batch_graph_bucket(r, max_t);
+            if (b != prev) { ++n; prev = b; }
+        }
+        return n;
+    }
+    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
+    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+    int batch_graph_rows(int R) const {
+        return ar_on() ? batch_graph_bucket(R, max_t_) : R;
+    }
     uint64_t batch_graph_charge() const;
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
@@ -161,13 +187,14 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
-    /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
-    /// cache before the verifier sets aside for it.  0 without output.weight.
-    static uint64_t arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
-                                int max_t);
-    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) after an `init` with this
-    /// session and `max_t`.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t);
+    /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
+    /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
+    /// beside, and what --gpu-plan counts, from the pack and the flags alone.
+    static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
+                                int64_t max_cells, int max_t);
+    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
+    /// rows with `k` routed experts a token.
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
@@ -270,7 +297,7 @@ public:
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
-    /// and `final_R` are the last stage's.
+    /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -462,8 +489,10 @@ public:
     bool pair_miss(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
 
     Verifier* next_stage() const { return next_; }
-    /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
-    const float* final_R(int t) const;
+    /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
+    bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
+    /// The user pointer next_stage()'s pool calls get.
+    void* next_user() const { return next_user_; }
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
@@ -485,11 +514,11 @@ private:
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
-    static int plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t);
+    static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
-    void size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t);
-    // lays the arena out from `base` (null: counts only); its bytes
-    uint64_t carve(uint8_t* base, const ModelGeometry& g, const SessionState& ss, int max_t);
+    void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
+    // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
     /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
     /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
     bool tail_on() const { return dm_ != nullptr && !ar_on(); }
@@ -680,6 +709,8 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    NativeHead::Form head_form_;   // head_'s form, which the arena's layout reads (no head: none of its buffers)
+    bool head_on_ = false;
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
@@ -896,8 +927,12 @@ private:
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 
-/// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
-bool hc8_table_has(const std::string& name, int rows, int cols);
+static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
+static_assert(Verifier::batch_graph_bucket(33, 256) == 40 && Verifier::batch_graph_bucket(64, 256) == 64);
+static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_graph_bucket(255, 256) == 256);
+static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
+static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
+
 /// Registers the table's copy of `name` on the current device, keyed by the bf16 matrix `w` or, with w == nullptr, by
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.

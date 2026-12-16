@@ -63,9 +63,9 @@ Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 
 ## 其他贡献方式
 
 - 不能贡献代码？把你硬件上的 benchmark 运行加进社区表格（细节见[社区实测](docs/zh/community.md)）：
-  1. 运行 `basalt-bench --community --model PACK --submitter YourName`。它会把这一行加进 `docs/community/benchmarks.json`（[构建](docs/zh/building.md)）。
-  2. 检查这一行。手动修改后，用 `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json` 格式化并校验。
-  3. 提交它。
+  1. 运行 `basalt-bench --community --model PACK --submitter YourName`。它会把这一行写进 `docs/community/runs/` 下它自己的文件（[构建](docs/zh/building.md)）。
+  2. 检查这个文件。手动修改后，用 `python3 tools/check_benchmarks.py --fix docs/community` 格式化并校验。
+  3. 提交这个新增或修改的文件。
   4. 开一个 pull request。
   5. 合并后，这一行就是社区表格的一部分。
 - Ada（sm_89）和 Ampere（sm_86）机器有空闲 GPU 时间就能帮忙验证这个移植；多卡系统还能覆盖对等专家执行。

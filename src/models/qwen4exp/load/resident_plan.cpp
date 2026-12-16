@@ -37,7 +37,7 @@ int resident_plan(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> no_held, no_only;
         uint64_t no_only_bytes = 0;
         auto no_peer = []() -> int { return 0; };
-        auto& pool = pool_store.emplace(1, basalt::kernels::cpu::PoolAffinity::All);
+        auto& pool = pool_store.emplace(basalt::kernels::cpu::PoolCount{1}, basalt::kernels::cpu::PoolAffinity::All);
         drive.d.pool = &pool;
         context.measure_pinned_share = no_share;
         context.lend_pct_for_share = []() -> int64_t { return kMaxLendPct; };
@@ -282,7 +282,8 @@ int resident_plan(Context& context) {
         // the engine's other threads are placed off the pool's cores before the pool and the start spawn anything
         basalt::kernels::cpu::configure_aux_cpus(o.aux_cpus, o.aux_cpus_list, affinity, plan.pool_workers);
         // qwen4exp's resident slots are fill-once - the tier does not promote between them - so a running split can run
-        auto& pool = pool_store.emplace(plan.pool_workers, affinity, o.pool_pinning, o.numa_split, false);
+        auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity,
+                                        o.pool_pinning, o.numa_split, false);
         // this thread goes on to run the serve loop or the CLI decode: it is the pool's host
         basalt::kernels::cpu::pin_pool_host(o.pool_pinning, affinity);
         basalt::platform::sweep_aux_threads();

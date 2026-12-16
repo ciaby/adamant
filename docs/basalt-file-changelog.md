@@ -1,18 +1,26 @@
 # `.basalt` file format changelog
 
-[简体中文](zh/basalt-file-changelog.md)
-
-The version is the `u32` after the magic in the file's header. The engine reads one version; the
+The version is the `u32` after the magic in the file's header. The engine reads versions 2 and 3; the
 [model file](model-file.md) page describes the current one.
+
+## Version 3
+
+The current version, written for every pack, in one file or in parts. Its sections are version 2's.
+
+- **Parts:** a pack may come in files `NAME-01.basalt`, `NAME-02.basalt`, ...; the header's reserved bytes hold the file's
+  part number, the number of later parts and the pack id, a section entry names the part that holds it, and part 1's index
+  lists the later parts' sizes. Zero in those fields is a one-file pack. Version 2 packs are always one file; parts under
+  version 2 are refused. An engine that reads version 2 only refuses any version 3 pack as a newer format. See
+  [packs in parts](model-file.md#packs-in-parts).
 
 ## Version 2
 
-The current version. The engine refuses version 1 files and names
+Still read (a pack of one file). The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
 - **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`, `gguf`, `mtp/*`, `hc8`,
-  `vision/*`.
+  `dspark/gguf`, `vision/*`.
 - **Added `hc8`, now required:** the int8 copies of the hyper-connection matrices the decode reads, the bits the
   engine used to compute at every start. A start reads them as they are and skips reading the BF16 matrices to
   quantize them (about half a second).

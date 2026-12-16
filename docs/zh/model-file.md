@@ -2,10 +2,29 @@
 
 [English](../model-file.md)
 
-一个模型就是一个文件。它装着引擎、服务器与 vision sidecar 要加载的一切：权重、tokenizer 与聊天模板、MTP drafter、8-bit 超连接副本、vision projector，以及带默认采样设置的 GGUF 元数据。它不带任何属于引擎策略的东西：没有 flag（那些来自 `--config` 或命令行），也没有专家 profile（那是引擎自己的）。
+一个模型就是一个文件。它装着引擎、服务器与 vision sidecar 要加载的一切：权重、tokenizer 与聊天模板、MTP 或 DSpark drafter、8-bit 超连接副本、vision projector，以及带默认采样设置的 GGUF 元数据。它不带任何属于引擎策略的东西：没有 flag（那些来自 `--config` 或命令行），也没有专家 profile（那是引擎自己的）。
 
-- **布局：** 一个 64 KiB 的头部（magic `BASALTMF`、版本 2、至多 511 个带偏移、大小与 SHA-256 的命名 section），其后是按 2 MiB 对齐的各 section。权威描述：[model_format.hpp](../../include/basalt/core/model_format.hpp)。
-- **版本：** 引擎只读版本 2。版本 1 的文件可用 [tools/migrations/basalt_v1_to_v2.py](../../tools/migrations/README.md) 转换，无需重新下载。改了什么：[文件格式变更日志](basalt-file-changelog.md)。
+- **布局：** 一个 64 KiB 的头部（magic `BASALTMF`、版本 3、至多 511 个带偏移、大小与 SHA-256 的命名 section），其后是按 2 MiB 对齐的各 section；放不进一个文件的 pack 以[部件](#分部件的-pack)送来。权威描述：[model_format.hpp](../../include/basalt/core/model_format.hpp)。
+- **版本：** 现在写出的每个 pack 都是版本 3，一个文件或以部件存放；引擎也读版本 2 的 pack（一个文件）。版本 1 的文件可用
+  [tools/migrations/basalt_v1_to_v2.py](../../tools/migrations/README.md) 转换，无需重新下载。改了什么：
+  [文件格式变更日志](basalt-file-changelog.md)。
+
+## 分部件的 pack
+
+Hugging Face 接受至多 500 GB 的文件，所以更大的 pack 以部件送来：`NAME-01.basalt`、`NAME-02.basalt`，如此下去。放得进一个文件的 pack 仍是普通的 `NAME.basalt`；引擎把它读作只有一个部件的 pack。
+
+- **运行部件 1。** `--model` 只接受 `--model NAME-01.basalt`；引擎在同一文件夹里把结尾的 `-01` 换成 `-02`、`-03`、……找到其余部件，别的都不找。把别的部件交给 `--model` 会以 `NAME-02.basalt: not part 1` 失败。下载或移动时把部件放在一起、保持这些名字。
+- **部件里有什么。** section 从不被切开，所以每个部件装着完整的 section。部件 1 装着头部与索引：每个 section 所在的部件与它在那个部件文件里的偏移，以及之后每个部件的大小与 pack 的 id。其他每个部件都有自己短的头部（它的编号、pack 的 id 与它自己的 section），所以引擎能分清别的 pack 的文件与本 pack 的部件。缺少的部件以 `NAME-02.basalt: missing` 失败，别的 pack 的部件以 `NAME-02.basalt: not this pack` 失败，短了的以 `NAME-02.basalt: truncated` 失败。布局在 [model_format.hpp](../../include/basalt/core/model_format.hpp) 里。
+- **转换。** `tools/convert/convert.py --max-part-gb N`（默认 480，以 10^9 字节计）把大于 N 的 pack 在 section 边界处切成部件，按 section 顺序填满每个部件。大于 N 的单个 section 是错误，并点名它。
+- **重新切分已有 pack** 而无需重新转换；每个 section 逐字节到达，并按它的哈希校验：
+
+```sh
+python3 tools/resplit.py PACK-01.basalt --out DIR --max-part-gb 480     # new files in DIR; a large limit joins the parts
+python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut one file where it lies, no second copy
+```
+
+  `--in-place` 把后面的部件从文件尾部逐块移出，缩短文件前先把每块从磁盘读回；中断后再运行一次即可继续。
+- **工具。** `verify_pack.py`、`tools/model_file.py` 与服务器经由部件 1 读取部件 pack 并只计一次，大小是各部件合在一起。往 pack 里添加 section 的工具（`--into`）或把 pack 当作输入的工具（`--sections-from`、`--splice`）读单个文件：先用 `resplit.py` 把部件接起来。
 
 ## 从 GGUF 构建 pack
 
@@ -29,6 +48,14 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 - `dense`：F32 与 BF16 tensor。`gguf`：量化的非专家 tensor。`experts`：每层的路由专家。
 - `engram`：仅 Engram 表（144 字节的 IQ4_NL 行），按 2 MiB 对齐。
 - `vision/mmproj`：只在用 `--mmproj` 构建时才有；引擎与 `basalt-vision --model FILE.basalt` 都就地读取它。
+
+## DeepSeek pack
+
+Sections、DSpark drafter 与它的附加方式：[DeepSeek packs](model-file/deepseek.md#deepseek-pack)。
+
+## DeepSeek native pack
+
+从 DeepSeek 的发布构建：[DeepSeek packs](model-file/deepseek.md#deepseek-native-pack)。
 
 ## Flash-Next NVFP4 pack
 

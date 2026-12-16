@@ -8,18 +8,17 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/start_refusal.hpp"
+
 namespace basalt::core {
 
 constexpr int64_t kKvFloorFull = -1;   ///< the floor is everything the pool could need: --max-running x --max-context
 
-/// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" and "off" -> kKvFloorFull, a token count (a plain integer or
-/// one with a k or M suffix, x1000 and x1000000) -> that count. `off` is the old spelling of full: `was_off` says so.
-/// False with `err` for anything else.
-inline bool parse_kv_floor(const std::string& v, int64_t& floor, bool& was_off, std::string& err) {
-    was_off = false;
+/// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" -> kKvFloorFull, a token count (a plain integer or one with a
+/// k or M suffix, x1000 and x1000000) -> that count. False with `err` for anything else.
+inline bool parse_kv_floor(const std::string& v, int64_t& floor, std::string& err) {
     if (v == "on") return floor = 0, true;
     if (v == "full") return floor = kKvFloorFull, true;
-    if (v == "off") return floor = kKvFloorFull, was_off = true;
     uint64_t mult = 1;
     std::string digits = v;
     if (!digits.empty() && (digits.back() == 'k' || digits.back() == 'K' || digits.back() == 'M')) {
@@ -32,7 +31,7 @@ inline bool parse_kv_floor(const std::string& v, int64_t& floor, bool& was_off, 
         const uint64_t n = std::stoull(digits) * mult;
         if (n > 0 && n < (1ull << 50)) return floor = (int64_t) n, true;
     }
-    err = "on, off, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)";
+    err = "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)";
     return false;
 }
 
@@ -79,6 +78,24 @@ struct KvFloorPlan {
     }
 };
 
+/// The device bytes a pooled range maps to hold `bytes` (its first bytes, of a range reserved past them): whole allocation
+/// granules of `gran` (ElasticArray::span with one granule a step); `bytes` itself for `gran` 0.
+inline uint64_t kv_pages(uint64_t bytes, uint64_t gran) { return gran && bytes ? (bytes + gran - 1) / gran * gran : bytes; }
+
+/// A model's KV floor on one card, from its pack's geometry and the flags alone (nothing allocated, no session read): the
+/// one answer its start holds (hold_kv_floor) and its dry run lays out (model::plan_kv_floor). A model family computes it
+/// in one function that both call; a model without a KV pool has none.
+struct KvFloorShape {
+    std::string label;    ///< "CUDA1" on one card of several, else ""
+    /// --max-running's slots (the slots asked, whatever the start makes), --max-context, and `conv(p)`: the pages a
+    /// conversation of p positions maps on the card, every cache it backs from the pool (a drafter's included), allocation
+    /// granules counted (kv_pages)
+    KvFloorPlan plan;
+    /// What the start still places on the card once the floor is held: the expert tier's least placement
+    /// (ExpertTier::least_free) and what is staged before it. 0 for a start that holds its floor last.
+    uint64_t after = 0;
+};
+
 /// The room a floor may take on a card: the pool's `budget`, and the card's `free` memory less `after`, what the start
 /// still places on the card once the floor is held (the expert tier's least placement and what is staged before it),
 /// whichever is less.
@@ -86,10 +103,18 @@ inline uint64_t kv_floor_room(uint64_t budget, uint64_t free, uint64_t after) {
     return std::min(budget, free > after ? free - after : 0);
 }
 
-/// One card's floor beside the room the start leaves it: `label` names the model and card, `why` says what the room is
-/// ("the KV pool has").
+/// The floor as a refusal names it: "full (16x1048576)" (slots x context) or the count of tokens.
+inline std::string kv_floor_asked(int64_t floor, int slots, int64_t context) {
+    return floor == kKvFloorFull ? "full (" + std::to_string(slots) + "x" + std::to_string((long long) context) + ")"
+                                 : std::to_string((long long) floor);
+}
+
+/// `card: ` before a refusal on one card of several; "" on one card (the server's line names the model).
+inline std::string card_prefix(const std::string& card) { return card.empty() ? card : card + ": "; }
+
+/// One card's floor beside the room the start leaves it: `label` names the card when there are several ("CUDA1"), else "".
 struct KvFloorCard {
-    std::string label, why;
+    std::string label;
     KvFloorPlan plan;
     uint64_t room = 0;
 };
@@ -108,24 +133,20 @@ inline std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard
     if (!short_card) return "";
     const KvFloorCard& c = *short_card;
     const auto mib = [](uint64_t b) { return std::to_string((unsigned long long) (b >> 20)) + " MiB"; };
-    const std::string asked = floor == kKvFloorFull
-                                  ? "full (" + std::to_string(c.plan.slots) + " slots x " + std::to_string((long long) c.plan.context) + " tokens)"
-                                  : std::to_string((long long) floor) + " tokens";
-    return c.label + ": --kv-pool " + asked + " needs " + mib(c.plan.bytes(floor)) + " of KV held from start, " + c.why + " " +
-           mib(c.room) + (fits > 0 ? "; the largest that fits is --kv-pool " + std::to_string((long long) fits) + " (tokens)"
-                                   : "; no floor fits (--kv-pool on keeps the pool elastic)");
+    return refuse_settings(card_prefix(c.label) + "--kv-pool " + kv_floor_asked(floor, c.plan.slots, c.plan.context) + " needs " + mib(c.plan.bytes(floor)) + " of KV, " +
+                           mib(c.room) + " available; " +
+                           (fits > 0 ? "limit is --kv-pool " + std::to_string((long long) fits) : "no floor fits, use --kv-pool on"));
 }
 
-/// A KV pool's start on one card: its `budget` holds one conversation of the whole context (`plan.bytes(plan.context)`, what
-/// the first takes from the pool) and the floor asked for the slots asked. "" when it does; else the refusal: the context's when not
-/// even one conversation fits (no count of tokens would start), else the floor's (kv_floor_refusal), naming the largest count
-/// the budget holds.
-inline std::string kv_pool_start_refusal(const std::string& label, int64_t floor, const KvFloorPlan& plan, uint64_t budget) {
-    if (const uint64_t one = plan.bytes(plan.context); budget < one)
-        return label + ": the KV pool's " + std::to_string((unsigned long long) (budget >> 20)) +
-               " MiB do not hold one conversation of the whole context (" + std::to_string((unsigned long long) (one >> 20)) +
-               " MiB); lower --max-context or --max-running";
-    return kv_floor_refusal(floor, {{label, "the KV pool has", plan, budget}});
+/// A KV pool's start on one card: its `budget` must hold one conversation of the whole context (`plan.bytes(plan.context)`,
+/// what the first takes from the pool). "" when it does; else the refusal, which no floor would change (a floor is
+/// refused on its own: hold_kv_floor, model::plan_kv_floor).
+inline std::string kv_pool_context_refusal(const std::string& label, const KvFloorPlan& plan, uint64_t budget) {
+    const uint64_t one = plan.bytes(plan.context);
+    if (budget >= one) return "";
+    return refuse_settings(card_prefix(label) + "--max-context " + std::to_string((long long) plan.context) + " needs " +
+                           std::to_string((unsigned long long) (one >> 20)) + " MiB of KV, " +
+                           std::to_string((unsigned long long) (budget >> 20)) + " MiB available; lower --max-context or --max-running");
 }
 
 }  // namespace basalt::core

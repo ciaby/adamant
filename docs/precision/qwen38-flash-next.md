@@ -36,7 +36,7 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
 | Output head | Q8_0 (NVFP4 pack) or Q6_K (IQ3_S pack) | two-stage in verify, see [head](#two-stage-verify-head) |
 | Drafter | Q8_0 and BF16 dense; Q2_0 experts in VRAM | proposes only; verify decides |
-| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4, k8v5 (experimental) | K/V dequantized to fp32; scores and softmax fp32 |
+| KV cache | fp16 (default), int8 (fp16 scale per 64), nvfp4, k8v4, k8v5 (experimental) | K/V dequantized to fp32; scores and softmax fp32 |
 | GDN state and conv history | fp32 | fp32 |
 
 `q4_0` fuses K/V post-processing (norm, RoPE, the Hadamard rotation and the Q4_0 pack) on the same decode attention launches as
@@ -76,7 +76,7 @@ through decode windows; a batch slot reads every part batched, so a short prompt
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, NVFP4 | E2M1 codes through a 16-entry int8 table into the tile; q8_1 activations, int8 mma, exact int32 per 16-value sub-block; the tail scales in fp32 in the SwiGLU step | int8 activation rounding, as every MMQ format |
 | Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
-| Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
+| Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 
 Rounding moves with the chunking: the K/V rounding follows the chunk boundaries, and `--prefill auto` picks the chunk cap from the
@@ -130,7 +130,6 @@ means it excludes 0.
 | int8 KV against fp16 KV | +0.0000 [-0.0010, +0.0010] | +0.15 | lossless |
 | fp16 KV prompt attention, one fp16 mma against hi + lo parts | -0.0003 [-0.0012, +0.0006] | -0.09 | lossless |
 | k8v4 KV | +0.0056 [+0.0038, +0.0073] | -0.20 | measurable |
-| q4_0 KV | +0.0093 [+0.0074, +0.0112] | -0.38 | measurable |
 | CPU tier against GPU tiers (98.8% of rows on the CPU) | -0.0005 [-0.0015, +0.0005] | +0.28 | lossless |
 | prompt path against decode | -0.0000 [-0.0010, +0.0009] | +0.13 | lossless |
 | verify window width, T 1 against T 3 | 0 | 0 | lossless, 5,100 of 5,100 rows bitwise equal |

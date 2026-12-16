@@ -3,21 +3,24 @@
 [English](../../configuration/gpus.md)
 
 它们在服务器（模型条目里的 `"gpu"`、`"gpu-mode"` 与 `"gpu-share"`，或 `--gpu`、`--gpu-mode`、
-`--gpu-share`）、在 `basalt` 本身、在 `basalt-bench` 与 `basalt-probe` 中含义相同。服务器还支持
-`gpu-mode pool`。
+`--gpu-share`）、在 `basalt` 本身与 `basalt-bench` 中含义相同。服务器还支持 `gpu-mode pool`。
 
 | 设置 | 取值 | 默认 |
 | --- | --- | --- |
 | `gpu` | 一个编号（`0`）、一个列表（`0,1`、`1,0,2`）、`auto` 或 `all` | 仅 GPU 0；`gpu` 未设置时，启动时一条警告指出其他可见的卡 |
-| `gpu-mode` | `peer`、`split`、`tensor`、`pool`（仅服务器） | 无；`gpu` 列出两张或更多卡时必需，只列一张时是错误 |
+| `gpu-mode` | `peer`、`split`、`pool`（仅服务器）；`tensor` 可以解析，但每个模型都拒绝它 | 无；`gpu` 列出两张或更多卡时必需，只列一张时是错误 |
 | `gpu-share` | 每张卡一个正数，按 `gpu` 的顺序（`3,1`） | 按模式（[份额](#份额)）；只列一张卡时是错误 |
 
 卡的编号与 `nvidia-smi` 的编号一致。设置 `CUDA_VISIBLE_DEVICES` 时，编号在它的列表内计数
 （`CUDA_VISIBLE_DEVICES=1,0` 使 `gpu 0` 成为 `nvidia-smi` 称为 1 的那张卡），它的编号也按
-`nvidia-smi` 读。编号超出可见的卡、同一张卡列了两次、或者某张卡既不是 Ada（sm_89）也不是
-Ampere（sm_86），都会以错误停止启动。`auto` 使用每一块可见的 Ada 或 Ampere 卡，其他卡被跳过
-并用一行指出，并把内存带宽最高（然后 VRAM 最多）的那张作为主卡；`all` 按顺序使用每一块可见的
-卡，GPU 0 在前。
+`nvidia-smi` 读。列出的第一张卡是主卡。编号超出可见的卡、同一张卡列了两次、或者某张卡既不是
+Ada（sm_89）也不是 Ampere（sm_86），都会以错误停止启动。`auto` 使用每一块可见的 Ada 或 Ampere
+卡，其他卡被跳过并用一行指出，并把内存带宽最高（然后 VRAM 最多）的那张作为主卡；`all` 按顺序
+使用每一块可见的卡，GPU 0 在前。服务器拒绝 `gpu: auto` 与没有 `gpu-mode` 的 `gpu` 列表，报错
+信息中给出有效的形式。
+- **闲置的卡：** `gpu` 未设置且可见更多卡时，每个模型在启动时警告一次（`GPU 1 (RTX 5060 Ti) unused; to use
+  more cards set gpu (0,1 or all) and gpu-mode`），CLI、服务器与 bench 都是如此。这是警告，不是错误。
+  点名一张卡（`gpu 0`）是选择，不打印任何东西。
 
 ```
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)

@@ -27,7 +27,7 @@ python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B
 ```
 
 没有 `--expert-stats` 时，专家在没有校准数据的情况下舍入（每 16 个值取平方误差最小的 UE4M3 缩放）；`--expert-device cpu`（默认）在 CPU worker 上运行同样的规则，带误差反馈，慢得多。pack 把这条规则记录在 `meta.checkpoint.experts.repack` 中。
-`--expert-device cuda` 需要转换器的环境里有带 CUDA 的 PyTorch；`requirements.txt` 只覆盖 CPU 路径。
+`--expert-device cuda` 需要转换器的环境里有带 CUDA 的 PyTorch；`uv.lock` 只覆盖 CPU 路径。
 
 `--splice PACK --ple-q iq4_nl --checkpoint Qwen4-35B-A3B --out NEW.basalt` 用转换器当前的规则对一个从同一检查点构建的
 pack 的 n-gram 表再次舍入：表留在 `gguf` 里的位置，`meta` 记录新规则，其他每个 section 逐字节复制。`--ple-q q8_0`

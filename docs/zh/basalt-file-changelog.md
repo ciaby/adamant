@@ -2,16 +2,25 @@
 
 [English](../basalt-file-changelog.md)
 
-版本号是文件头部 magic 之后的那个 `u32`。引擎只读取一个版本；
+版本号是文件头部 magic 之后的那个 `u32`。引擎读取版本 2 与 3；
 [模型文件](model-file.md)页面描述的是当前版本。
+
+## 版本 3
+
+当前版本，为每个 pack 写出，一个文件或以部件存放。它的 section 与版本 2 相同。
+
+- **部件：** 一个 pack 可以以 `NAME-01.basalt`、`NAME-02.basalt`、……的文件送来；头部保留字节持有文件的
+  部件编号、后续部件的数量与 pack 的 id，section 条目点名持有它的部件，部件 1 的索引列出后续部件的
+  大小。这些字段为零即单文件 pack。版本 2 的 pack 总是单文件；版本 2 之下的部件被拒绝。只读版本 2 的
+  引擎把任何版本 3 的 pack 当作更新的格式拒绝。见[分部件的 pack](model-file.md#分部件的-pack)。
 
 ## 版本 2
 
-当前版本。引擎拒绝版本 1 文件，并指明
+仍被读取（单文件的 pack）。引擎拒绝版本 1 文件，并指明
 [tools/migrations/basalt_v1_to_v2.py](../../tools/migrations/README.md)，它能把版本 1 文件写成版本 2 文件，无需下载、无需重新量化。
 
 - **包含：** `meta`、`tokenizer/*`、`dense`、`dense.index`、`experts`、`experts.layout`、`gguf`、`mtp/*`、`hc8`、
-  `vision/*`。
+  `dspark/gguf`、`vision/*`。
 - **新增 `hc8`，现为必需：** decode 读取的 hyper-connection 矩阵的 int8 副本，那些位引擎过去每次启动都要自己计算。
   启动时按原样读取它们，省去读取 BF16 矩阵再量化的步骤（约半秒）。
 - **移除 `profile`：** 专家 profile 决定哪些专家初始驻留 VRAM。它是可以独立于权重改进的放置策略，

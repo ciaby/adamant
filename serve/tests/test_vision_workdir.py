@@ -19,6 +19,9 @@ class WorkDir(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir = dir
         v.lock = threading.Lock()
+        v._workdir_lock = threading.Lock()
+        v._workdir_exe = "basalt-vision"
+        v._workdir_closed = False
         v.cache: dict[str, tuple[Path, int, int, str]] = {}
         v.cache_bytes = 0
         v.pinned: dict[str, int] = {}
@@ -37,9 +40,15 @@ class WorkDir(unittest.TestCase):
                 out.write_bytes(b"e" * 12)
                 return "OK 7"
 
+            def fresh_dir(_exe=None):                    # _vision_dir hands back a folder it made
+                made = Path(tmp) / "vision-new"
+                made.mkdir()
+                return made
+
             v._enc = fake_enc
             pins: list[str] = []
-            blob, n = v._encode_one(b"data", pins)
+            with mock.patch("serve.engine.vision._vision_dir", fresh_dir):
+                blob, n = v._encode_one(b"data", pins)
             self.assertTrue(v.dir.is_dir())
             self.assertEqual(n, 7)
             self.assertEqual(blob, b"e" * 12)
@@ -52,7 +61,7 @@ class WorkDir(unittest.TestCase):
             v = self._bare(Path(tmp))
             v.cache = {"k": (Path(tmp, "k.sve"), 4, 4, "d")}
             v.cache_bytes = 4
-            v._ensure_dir()
+            v._ensure_workdir()
             self.assertEqual(len(v.cache), 1)
             self.assertEqual(v.cache_bytes, 4)
 
