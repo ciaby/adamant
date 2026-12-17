@@ -5,8 +5,9 @@
 // Qwen4-35B-A3B geometry (16 query heads over 2 KV heads, head dim 256, 4-cell blocks, 2,051-cell selections), random
 // int8 pools behind a shuffled page table, random queries. Tiles of eight queries alternate two selection shapes: a
 // shared older set that drifts per query plus a recent window (a narrow union: the union kernel), and independent
-// blocks plus the window (a union past the cap: split-D). A tile whose last query reads more than 32,768 cells takes
-// split-D whatever its union; one case's queries cross that depth inside the call. Checks:
+// blocks plus the window (a union past the cap: split-D). Cases bin the tiles by union size and by depth (a tile
+// whose last query reads more than 32,768 cells is past the depth); one case's queries cross the depth inside the
+// call. Checks:
 //   1. against FP64, the error is at most 1.5e-3 of the output scale, on sampled queries of both kernels;
 //   2. a call over a tile-aligned part of the queries gives those queries' bits of the whole call: FP32 rows, and the
 //      BF16 gated entry's rows with their int8 image (one part straddles the depth);
@@ -43,14 +44,14 @@ namespace k = basalt::kernels;
 namespace {
 constexpr int64_t UQ = 8, NH = 16, HD = 256;
 
-// the deepest context a tile walks its union at (qsa_prompt_union.cu's UDEPTH)
+// the depth the cases bin tiles at: a tile whose last query reads past it is binned to split-D
 constexpr int64_t UDEPTH = 32768;
 
 // the union kernel's cap in blocks, read as qsa_prompt_union.cu reads it
 int64_t union_cap() {
     const char* e = std::getenv("BASALT_QSA_UNION_CAP");
-    const int64_t v = e ? std::atoll(e) : 2048;
-    return v < 1 ? 1 : v > 2048 ? 2048 : v;
+    const int64_t v = e ? std::atoll(e) : 1280;
+    return v < 1 ? 1 : v > 1280 ? 1280 : v;
 }
 
 void ck(cudaError_t e, const char* w) {
@@ -613,9 +614,14 @@ int main(int argc, char** argv) {
                               {"identity edge", 2100, 120, false, Expect::Any}};             // every cell, then sparse
         for (const Case& cs : cases)
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;
-        for (int i = 0; i < 4; ++i) {
-            const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
-            if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
+        // the NVFP4 form of the same cases: only where the union kernel has one (qsa_prompt_union_nvfp4_ready)
+        if (k::qsa_prompt_union_nvfp4_ready()) {
+            for (int i = 0; i < 4; ++i) {
+                const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
+                if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
+            }
+        } else {
+            std::printf("SKIP nvfp4 cases: the union kernel has no NVFP4 form on this device\n");
         }
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);
