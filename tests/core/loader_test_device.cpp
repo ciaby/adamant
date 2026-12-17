@@ -28,6 +28,17 @@ using namespace basalt::core;
 
 namespace loader_test {
 
+// A device buffer's refusal names CUDA's reason and the card's free VRAM: a running engine owning the card is the
+// common cause, and the bare words hide it
+void fail_malloc(const char* what, cudaError_t e) {
+    size_t free_b = 0, total_b = 0;
+    (void) cudaMemGetInfo(&free_b, &total_b);
+    char msg[192];
+    std::snprintf(msg, sizeof msg, "%s: %s (code %d), %.0f MiB of %.0f MiB free", what, cudaGetErrorString(e), (int) e,
+                  free_b / 1048576.0, total_b / 1048576.0);
+    check(false, msg);
+}
+
 void device(const TestFile& f) {
     if (!has_device()) {
         std::printf("loader_test: no CUDA device, the device cases are not run\n");
@@ -68,8 +79,8 @@ void device(const TestFile& f) {
         for (int threads : {1, 2}) {
             constexpr uint64_t kItems = 24, kLen = (5u << 20) + 123;
             void* d = nullptr;
-            if (cudaMalloc(&d, kItems * kLen) != cudaSuccess) {
-                check(false, "slot reuse device buffer");
+            if (const cudaError_t e = cudaMalloc(&d, kItems * kLen); e != cudaSuccess) {
+                fail_malloc("slot reuse device buffer", e);
                 return;
             }
             LoadPlan plan;
@@ -87,8 +98,8 @@ void device(const TestFile& f) {
             big.off = 4096;
             big.bytes = 33u << 20;
             void* bigd = nullptr;
-            if (cudaMalloc(&bigd, big.bytes) != cudaSuccess) {
-                check(false, "slot reuse long item buffer");
+            if (const cudaError_t e = cudaMalloc(&bigd, big.bytes); e != cudaSuccess) {
+                fail_malloc("slot reuse long item buffer", e);
                 cudaFree(d);
                 return;
             }
@@ -116,10 +127,14 @@ void device(const TestFile& f) {
         void* odd = nullptr;
         constexpr uint64_t kBlob = 1382401, kSlot = (kBlob + 255) / 256 * 256, kCount = 6, kBase = (2u << 20) + 777;
         void* arena = nullptr;
-        if (cudaHostAlloc(&odd, 1000, cudaHostAllocPortable) != cudaSuccess ||
-            cudaMalloc(&arena, kSlot * kCount) != cudaSuccess) {
-            check(false, "unaligned blob buffers");
-            cudaFreeHost(odd);
+        const bool pinned = cudaHostAlloc(&odd, 1000, cudaHostAllocPortable) == cudaSuccess;
+        const cudaError_t arena_e = cudaMalloc(&arena, kSlot * kCount);
+        if (!pinned || arena_e != cudaSuccess) {
+            if (pinned)
+                fail_malloc("unaligned blob buffers", arena_e);
+            else
+                check(false, "unaligned blob buffers");
+            if (pinned) cudaFreeHost(odd);
             return;
         }
         LoadPlan plan;
