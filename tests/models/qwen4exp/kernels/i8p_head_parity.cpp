@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/kernels/i8p_head_parity.cpp - the int8 head held as bit planes (i8p_head.hpp) against the int8
 // rows' product (prefill/i8_gemm, the head's arithmetic), synthetic rows and activations:
-//   i8p_head and i8p_head_rows: every logit bit for bit, 1..8 columns (and the wide pass past 8);
+//   i8p_head and i8p_head_rows: every logit bit for bit, 1..8 columns (and the wide pass past 8 on a card with
+//   wide planes - below sm_90 w8a8_quantize makes none and the wide consumers stop);
 //   i8p_vhead with k 1..64: the K largest entries of every column, their order and their bits are the exact head's, every
 //   other entry is the exact logit or below the K-th largest; k 0: every logit bit for bit; twice in a row (the scratch).
 //
@@ -99,6 +100,9 @@ std::vector<int> order(const float* y, int n) {
 }
 
 int fails = 0;
+// the widest window this run checks: the wide pass needs a card with wide planes (sm_90's), below it the
+// range ends at the few-token width w8a8_quantize and the tiled product reach
+int tw = i8::kGemvMaxT;
 void fail(const char* what, int T, int k, long a = 0, long b = 0) {
     ++fails;
     std::printf("FAIL %s: T %d k %d (%ld %ld)\n", what, T, k, a, b);
@@ -114,7 +118,7 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
     int32_t* idd = nullptr;
     CK(cudaMalloc(&idd, ids.size() * 4));
     CK(cudaMemcpy(idd, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
-    for (int T = 1; T <= TW; ++T) {
+    for (int T = 1; T <= tw; ++T) {
         w8a8_quantize(x, key, K, T, s);
         reference(h, key, T, yr, s);
         CK(cudaStreamSynchronize(s));
@@ -171,7 +175,7 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
     }
     std::printf("n_out %d: i8p_head T 1..%d values that differ from the int8 rows: %zu; i8p_head_rows (%zu rows, T 1..%d): "
                 "%zu; i8p_vhead: exact entries a column %.1f (mean over k 1..64)\n",
-                n, TW, exact_d, ids.size(), TM, rows_d, columns ? (double) listed / (double) columns : 0.0);
+                n, tw, exact_d, ids.size(), TM, rows_d, columns ? (double) listed / (double) columns : 0.0);
     CK(cudaFree(idd));
 }
 
@@ -220,6 +224,10 @@ int main(int argc, char** argv) {
         std::printf("i8p_head_parity: no CUDA device, skipped\n");
         return 77;
     }
+    int major = 0;
+    CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+    tw = major >= 9 ? TW : i8::kGemvMaxT;
+    if (tw < TW) std::printf("i8p_head_parity: no wide planes below sm_90, the wide pass is not checked (T 1..%d)\n", tw);
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     float *x, *y, *yr;
@@ -254,6 +262,7 @@ int main(int argc, char** argv) {
         std::printf("bench: us per call, %d rows (the head read from DRAM each call)\n  T  int8 rows  i8p exact  "
                     "vhead k1  vhead k20  vhead k64\n", nb);
         for (int T : {1, 2, 3, 4, 6, 8, 9, 12, 16, 24, 32, 64, 144}) {
+            if (T > tw) continue;   // no wide plane below sm_90
             w8a8_quantize(x, key, K, T, s);
             const double r = graph_us(s, [&] { reference(h, key, T, yr, s); });
             const double e = graph_us(s, [&] { i8p_head(h.planes, K, nb, key, T, y, s); });
