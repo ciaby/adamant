@@ -220,7 +220,7 @@ struct QsaState {
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for NVFP4, and for k8v5
+    /// back: for Q4_0 and NVFP4, and for k8v5
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first

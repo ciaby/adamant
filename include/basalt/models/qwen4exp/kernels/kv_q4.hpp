@@ -1,9 +1,16 @@
-// include/basalt/models/qwen4exp/kernels/kv_q4.hpp - packed 4-bit KV helpers for QSA.
+// include/basalt/models/qwen4exp/kernels/kv_q4.hpp - Q4_0 KV storage with Walsh-Hadamard rotation for the QSA layers (`--kv q4_0`),
+// and the packed 4-bit block layout NVFP4 and K8V4's V share.
 //
-// K8V4 uses ggml Q4_0 blocks for its rotated V cache. NVFP4 uses the same 18-byte block layout
-// for its rotated K and V caches, with E4M3 scale bytes and E2M1 codes. The 256-point Hadamard
-// rotation spreads outliers before quantization; readers rotate the output back afterward.
-// The host and resident pools use the same block granule for KV streaming.
+// K and V are rotated by the orthonormal 256-point Hadamard matrix H before they are
+// quantized to ggml's q4_0 (32 values per block: an fp16 scale + 16 bytes of 4-bit codes, 144 B per head per cell,
+// 576 B per cell for K and V of both heads, vs 1,056 B in INT8). The rotation spreads a head's outlier channels
+// over all 256 dimensions, which is what makes 4 bits usable. The query is rotated the same way, so
+// <Hq, Hk> = <q, k> and the scores are unchanged, and the attention output (a mix of rotated values) is rotated
+// back with H (self-inverse). What is lossy is the 4-bit rounding itself, so check quality before using it.
+// NVFP4 fills the same 18-byte blocks with E4M3 scale bytes and E2M1 codes; K8V4 stores only its V this way.
+//
+// With KV streaming (--kv-resident) the codes live in the host copy and the resident slots like INT8's (KvHostPools
+// k_q4/v_q4, the same block granule), so both options combine.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"

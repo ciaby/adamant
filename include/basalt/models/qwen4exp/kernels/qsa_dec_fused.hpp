@@ -27,10 +27,10 @@ struct QsaDecKvPost {
     const int32_t* steps = nullptr;     ///< [n][kStepCount]: each row's cell at kStepPos
     int8_t *k_q = nullptr, *v_q = nullptr;
     uint16_t *k_scale = nullptr, *v_scale = nullptr;
-    /// NVFP4 K/V: non-null switches the append from INT8 to packed NVFP4 after the rotation, in the
-    /// same launch. Mode 0 only (the streaming copy keeps the per-token path).
+    /// q4_0 or NVFP4 K/V (`--kv q4_0`, `--kv nvfp4`): non-null switches the append from INT8 to packed 4-bit
+    /// after the rotation, in the same launch. Mode 0 only (the streaming copy keeps the per-token path).
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
-    bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16)
+    bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16) instead of Q4_0
     uint8_t *k_q80 = nullptr, *v_q51 = nullptr;     ///< K8V5 (`--kv k8v5`): rotated Q8_0 K + rotated Q5_1 V
     uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
     const int32_t* page_table = nullptr;
@@ -55,7 +55,7 @@ struct QsaDecQPost {
     const int32_t* pos_i = nullptr;     ///< [n][idx_n_head]
     const float* idx_q_norm = nullptr;  ///< [idx_dim]
     float eps = 1e-6f;
-    /// Rotate the attention query after its RoPE, for an NVFP4 cache whose keys are stored rotated
+    /// Rotate the attention query after its RoPE, for a q4_0 or NVFP4 cache whose keys are stored rotated
     bool rot = false;
     /// 0: the query and indexer query heads; 1: only the query heads; 2: only the indexer query heads (the same bits)
     int part = 0;
