@@ -5,8 +5,10 @@
 //                         values the GPU quantized (tolerance: fp32 accumulation, 2^-20 of the sum of magnitudes); every
 //                         column of a T-column call bitwise equal to its single-column call, T from 1 to 40
 //   prefill::mmq 46       MMQ's MXFP8 product (prefill/moe_mxfp8.hpp's GEMM) against the double-precision sum over the
-//                         activation planes the GPU wrote, decoded (bound: one fp32 rounding per 128-value K step); quantize's row map; the clamped SwiGLU's planes
-//                         against the SwiGLU of the rows, within E4M3's rounding
+//                         activation planes the GPU wrote, decoded (bound: one fp32 rounding per 128-value K step); the
+//                         product's check needs the card's FP8 block-scaled product (sm_120's), a card below it checks
+//                         the planes alone; quantize's row map; the clamped SwiGLU's planes against the SwiGLU of the
+//                         rows, within E4M3's rounding
 //
 //     build/mmvq_mx_parity [--bench]    --bench: decode GB/s (one and eight columns) and prompt TFLOPS at the model's shapes
 #include "basalt/kernels/native_mmvq.hpp"
@@ -33,6 +35,9 @@ using basalt::kernels::native_mmvq;
 using basalt::kernels::native_quantize_q8_1;
 
 int failures = 0;
+// whether this run checks the FP8 block-scaled product: mxfp8::run refuses below sm_120 (a pack is refused at load),
+// so a card below it checks the planes alone
+bool fp8_product = false;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -285,27 +290,29 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     p.max_rows = T;
     p.dst = d_y;
     p.ld_dst = rows;
-    ctx.run(p, s);
-    ck(cudaStreamSynchronize(s), "run");
-    const std::vector<float> y = host(d_y, (size_t) T * rows);
-    double worst = 0.0;
-    for (int t = 0; t < T; t += std::max(1, T / 37))
-        for (int r = 0; r < rows; r += 7) {
-            double sum = 0.0, mag = 0.0;
-            for (int k = 0; k < cols; ++k) {
-                const double a = e4m3(act[(size_t) t * cols + k]) * ue8m0(sc[(size_t) t * (cols / 32) + k / 32]);
-                const double pr = m.v[(size_t) r * cols + k] * a;
-                sum += pr;
-                mag += std::fabs(pr);
+    if (fp8_product) {   // below sm_120 mxfp8::run refuses the product; the planes above and below are its own
+        ctx.run(p, s);
+        ck(cudaStreamSynchronize(s), "run");
+        const std::vector<float> y = host(d_y, (size_t) T * rows);
+        double worst = 0.0;
+        for (int t = 0; t < T; t += std::max(1, T / 37))
+            for (int r = 0; r < rows; r += 7) {
+                double sum = 0.0, mag = 0.0;
+                for (int k = 0; k < cols; ++k) {
+                    const double a = e4m3(act[(size_t) t * cols + k]) * ue8m0(sc[(size_t) t * (cols / 32) + k / 32]);
+                    const double pr = m.v[(size_t) r * cols + k] * a;
+                    sum += pr;
+                    mag += std::fabs(pr);
+                }
+                const double v = y[(size_t) t * rows + r];
+                worst = std::max(worst, std::isfinite(v) ? std::fabs(v - sum) / std::max(mag, 1e-30) : 1e9);
             }
-            const double v = y[(size_t) t * rows + r];
-            worst = std::max(worst, std::isfinite(v) ? std::fabs(v - sum) / std::max(mag, 1e-30) : 1e9);
-        }
-    // fp32 accumulation once per 128-value K step of the GEMM: cols / 128 roundings of at most 2^-24 of the running sum
-    const double tol = (cols / 128 + 1) * std::ldexp(1.0, -23);
-    std::snprintf(what, sizeof what, "mmq MXFP8 [%d x %d] x %d rows vs exact sums over its planes (worst %.2e, bound %.1e)",
-                  rows, cols, T, worst, tol);
-    check(worst < tol, what);
+        // fp32 accumulation once per 128-value K step of the GEMM: cols / 128 roundings of at most 2^-24 of the running sum
+        const double tol = (cols / 128 + 1) * std::ldexp(1.0, -23);
+        std::snprintf(what, sizeof what, "mmq MXFP8 [%d x %d] x %d rows vs exact sums over its planes (worst %.2e, bound %.1e)",
+                      rows, cols, T, worst, tol);
+        check(worst < tol, what);
+    }
     // the clamped SwiGLU's planes: gate/up [T][2 cols] -> h [T][cols]
     std::vector<float> gu((size_t) T * 2 * cols);
     for (float& f : gu) f = 4.0f * nd(rng);
@@ -326,7 +333,7 @@ void mmq_case(int rows, int cols, int T, bool bench) {
         }
     std::snprintf(what, sizeof what, "mmq MXFP8 clamped SwiGLU planes within E4M3 rounding of h (worst %.2f of it)", hw);
     check(hw <= 1.0001, what);
-    if (bench) {
+    if (bench && fp8_product) {
         mmq::quantize(d_x, nullptr, d_q, 46, cols, cols, T, s);
         const double sec = 1e-6 * cold_us([&] { ctx.run(p, s); }, s, 9);
         std::printf("  bench mmq MXFP8 [%6d x %5d] x %5d rows  %8.1f us  %6.1f TFLOPS\n", rows, cols, T, sec * 1e6,
@@ -353,6 +360,9 @@ int main(int argc, char** argv) {
         std::printf("mmvq_mx_parity: no GPU\n");
         return 77;
     }
+    int major = 0;
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), "compute capability");
+    fp8_product = major >= 12;
     std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], q_b [32768 x 1280], o_b [5120 x 8192]
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
@@ -365,6 +375,7 @@ int main(int argc, char** argv) {
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
+    if (!fp8_product) std::printf("  the product's check is sm_120's; this card checks the planes alone\n");
     mmq_case(1280, 5120, 300, false);
     mmq_case(512, 2304, 77, false);
     if (bench) {
