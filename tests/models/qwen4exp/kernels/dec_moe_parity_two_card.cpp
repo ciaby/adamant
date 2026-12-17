@@ -4,7 +4,6 @@ namespace dec_moe_parity_test {
 
 void two_card_checks(LayerCase& c) {
     auto& bench = c.bench;
-    auto& a3b = c.a3b;
     auto& s0 = c.s0;
     auto& s1 = c.s1;
     auto& l = c.l;

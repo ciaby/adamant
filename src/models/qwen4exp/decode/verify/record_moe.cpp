@@ -253,6 +253,7 @@ int Verifier::WindowRecorder::comb_columns(int64_t l) const {
     const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
     return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
 #else
+    (void) l;
     return 1;
 #endif
 }

@@ -70,7 +70,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
 // ---- the elastic KV
 
 // The cells slot state `u` needs for `positions`: the positions and the next window.
-static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) {
+int64_t QfnEngine::cells_needed(const basalt::core::SessionState& u, int64_t positions) const {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
     return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
 }
@@ -79,11 +79,6 @@ static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positio
 // of kKvGrowCells and at most kKvGrowCells more, so a conversation that grows maps its cells a few times (each map waits for
 // the work in flight and moves experts) while a short one holds little of the expert cache; the solo session takes
 // kKvGrowCells at a time.
-int64_t QfnEngine::cells_needed(const basalt::core::SessionState& u, int64_t positions) const {
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
-    return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
-}
-
 int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t positions) const {
     if (o.batch <= 0) return std::min<int64_t>(positions + kKvGrowCells, u.max_cells);
     const int64_t held = basalt::core::session_kv_cells(u);
