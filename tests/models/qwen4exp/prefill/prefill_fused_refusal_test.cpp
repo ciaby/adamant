@@ -3,7 +3,9 @@
 // slot at or past the cache's live count - resolves device_slot to null; the paths passed it into their blob
 // tables unchecked, and the kernel read address 0 instead of ending the request.  Each path is driven to its blob
 // table with the stale entry and no routing, so every expert takes the resident branch: the refusal is the exact
-// words, returned before any launch.  The cache is checked first - the live slots resolve, the one past them does
+// words, returned before any launch.  The flat NVFP4 path is driven only on a card with the FP4 product (sm_120's):
+// below it that stack refuses at its first quantize, before the table, and the dispatcher runs NVFP4 experts on MMQ
+// there.  The cache is checked first - the live slots resolve, the one past them does
 // not.  The geometry is the active shape's, with a small expert count and layer range; the layout is loaded
 // process-wide, because the fp4 and MXFP8 paths read their layer's row at construction.  Exit 77 without a CUDA
 // device.  The struct's name is the friend declaration prefill.hpp makes for it (the WeightTableFixture pattern).
@@ -64,6 +66,11 @@ struct PrefillFusedRefusalTest {
             std::printf("no CUDA device: skipped\n");
             return 77;
         }
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        // the flat NVFP4 stack refuses at its first quantize below sm_120, before any table: its refusal is
+        // checked only where the path exists
+        const bool fp4_card = major >= 12;
         std::string err;
         const auto s = basalt::models::qwen4exp::active_shape();
         if (!load_layout(s.embd, s.ff, err)) {
@@ -117,13 +124,19 @@ struct PrefillFusedRefusalTest {
                 struct Path {
                     const char* name;
                     bool (*call)(Prefill::Run::Chunk::Experts&);
+                    bool on_card;
                 };
                 const Path paths[] = {
-                    {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }},
-                    {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }},
-                    {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
+                    {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }, true},
+                    {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }, fp4_card},
+                    {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }, true},
                 };
                 for (const Path& path : paths) {
+                    if (!path.on_card) {
+                        std::printf("%s: not this card's (the FP4 product is sm_120's), its refusal is not checked\n",
+                                    path.name);
+                        continue;
+                    }
                     err.clear();
                     const bool got = path.call(e);
                     if (got || err != want) {
@@ -135,7 +148,7 @@ struct PrefillFusedRefusalTest {
         }   // the destructor frees what init made
         cudaStreamDestroy(cs);
         if (bad) return 1;
-        std::printf("ok - the three fused paths refuse a stale slot\n");
+        std::printf("ok - the fused paths refuse a stale slot\n");
         return 0;
     }
 };
