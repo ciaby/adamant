@@ -115,6 +115,9 @@ public:
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool pinning = true,
+                        platform::NumASplit numa_split = platform::NumASplit::Off, bool tier_promotes = false,
+                        std::vector<int> split_nodes = {});
     /// `n.workers` threads; with `n.low` between 1 and the threads, the first decode windows' CPU shares measure `n.low`
     /// active workers against all of them and keep the faster count (the tuning, below).
     explicit ExpertPool(PoolCount n, PoolAffinity affinity = PoolAffinity::All, bool pinning = true,

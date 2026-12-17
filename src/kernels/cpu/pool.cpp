@@ -187,12 +187,11 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity, bool pinning, platform::NumASplit numa_split,
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platform::NumASplit numa_split,
                        bool tier_promotes, std::vector<int> split_nodes)
     : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)), pinning_(pinning) {
-    n_ = n.workers;
+    n_ = n_workers;
     if (n_ < 1) n_ = 1;
-    if (n.low >= 1 && n.low < n_) tune_low_ = n.low;
     active_.store(n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
@@ -247,6 +246,12 @@ ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity, bool pinning, platfor
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
+}
+
+ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity, bool pinning, platform::NumASplit numa_split,
+                       bool tier_promotes, std::vector<int> split_nodes)
+    : ExpertPool(n.workers, affinity, pinning, numa_split, tier_promotes, split_nodes) {
+    if (n.low >= 1 && n.low < n_) tune_low_ = n.low;
 }
 
 ExpertPool::~ExpertPool() {
