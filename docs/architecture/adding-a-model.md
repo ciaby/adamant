@@ -1,7 +1,5 @@
 # Adding a model
 
-[简体中文](../zh/architecture/adding-a-model.md)
-
 A model lives in `src/models/<arch>/` and `include/basalt/models/<arch>/`. Shared code never names it
 (`tools/check_model_layering.sh` checks this).
 

@@ -1,7 +1,5 @@
 # Identity, cost and tests
 
-[简体中文](../../zh/architecture/batching/identity.md)
-
 What batching costs and what it guarantees on the [batched decoding](index.md) pages: the MoE caveat, the lossless
 identity, and the tests that hold it.
 

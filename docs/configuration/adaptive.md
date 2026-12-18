@@ -1,7 +1,5 @@
 # Adaptive expert tier
 
-[简体中文](../zh/configuration/adaptive.md)
-
 The adaptive tier applies to Qwen3.8-Flash-Next and Qwen4-35B-A3B when the GPUs hold only part of the experts. It counts
 what the conversation routes to and, in rounds beside decode, moves the most
 used experts into VRAM. The defaults are the fastest the project measured.

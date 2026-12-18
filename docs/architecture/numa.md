@@ -1,7 +1,5 @@
 # NUMA placement
 
-[简体中文](../zh/architecture/numa.md) — the thread-pinning side is [cpu-pinning](cpu-pinning.md).
-
 On a machine with two or more memory nodes the engine places the tier's memory deliberately against its readers
 instead of letting first touch decide. One mechanism:
 

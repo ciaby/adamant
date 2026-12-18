@@ -1,7 +1,5 @@
 # CPU pinning
 
-[简体中文](../zh/architecture/cpu-pinning.md) — the NUMA side is [numa](numa.md).
-
 Every CPU expert pool worker owns one logical processor, the host thread owns the pool's reserved core, and every other
 thread the engine can place runs on a small set that shares no core with a worker. The kernel keeps spinning workers
 from stealing each other's cycles and keeps driver and copy threads off the cores the pool waits on. Upstream Strata

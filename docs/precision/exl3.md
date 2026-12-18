@@ -1,7 +1,5 @@
 # EXL3 packs
 
-[简体中文](../zh/precision/exl3.md)
-
 Packs built with `convert.py --exl3` run routed experts in EXL3 form. Guides: [Flash-Next](../models/qwen38-flash-next.md), [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md).
 Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack),
 [Qwen4-35B-A3B EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack). The measurements below are Flash-Next's.

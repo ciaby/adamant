@@ -1,7 +1,5 @@
 # The KV pool
 
-[简体中文](../../zh/architecture/batching/kv-pool.md)
-
 How the sessions' per-position cells are backed on the [batched decoding](index.md) pages' terms.
 
 Every slot reaches the whole `--max-context`; there is no per-slot share. A model may back its sessions' per-position cells

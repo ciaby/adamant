@@ -1,7 +1,5 @@
 # Building and testing
 
-[简体中文](zh/building.md)
-
 `cmake --workflow --preset release` configures `build/` and builds every model into `bin/` and the server's Python
 environment into `.venv` (the [README](../README.md)'s quick start). The rest of this page is for builds of your own:
 some models, the tests, another generator. Windows: [platforms](platforms.md).

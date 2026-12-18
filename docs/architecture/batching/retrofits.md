@@ -1,7 +1,5 @@
 # Retrofits
 
-[简体中文](../../zh/architecture/batching/retrofits.md)
-
 How each model sits on the [batched decoding](index.md) driver: its state, the kernels that read it, its cap and what its
 sessions share.
 

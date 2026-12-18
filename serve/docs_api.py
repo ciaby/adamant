@@ -1,6 +1,6 @@
 """The docs/ tree as read-only API for the console chat's tools: a section index, a search over it and a page or
 section read. The directory is ROOT/docs, where a release archive puts it beside serve/; docs/community, docs/img and
-docs/assets are web-only and never listed, and neither are the docs/zh mirrors: the API serves the English pages.
+docs/assets are web-only and never listed.
 
 Search is forgiving: filler words are dropped, a word matches its plural and -ing/-ed forms, and a section needs only one
 of the words. Sections rank by BM25: a word found in most sections ("basalt") weighs little, a rare one a lot, a heading
@@ -17,7 +17,7 @@ from pathlib import Path
 from serve import ROOT
 
 DOCS = ROOT / "docs"
-SKIP = {"community", "img", "assets", "zh"}
+SKIP = {"community", "img", "assets"}
 TOP = 8                                   # sections a search returns
 LOW = ("changelog/", "architecture/", "precision/", "ci/")   # pages that rank after all others
 SNIPPET = 300                             # characters of each

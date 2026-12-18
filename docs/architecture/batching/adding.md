@@ -1,7 +1,5 @@
 # Adding batching to a model
 
-[简体中文](../../zh/architecture/batching/adding.md)
-
 The steps a model takes to sit on the [batched decoding](index.md) driver.
 
 1. Split the session's allocations: per-slot state in the session, the forward scratch in one object the sessions share.

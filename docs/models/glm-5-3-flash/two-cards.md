@@ -1,7 +1,5 @@
 # Two cards
 
-[简体中文](../../zh/models/glm-5-3-flash/two-cards.md)
-
 Part of [GLM-5.3-Flash](../glm-5-3-flash.md).
 
 `--gpu 0,1 --gpu-mode peer` deals a second card a block of layers' expert homes, in the shared tier the other
