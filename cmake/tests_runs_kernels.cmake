@@ -769,6 +769,13 @@ add_executable(kv_nvfp4_parity tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp
 target_include_directories(kv_nvfp4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_nvfp4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
+# The fused decode attention on a q4_0 cache against int8: us per call and the GB/s over the bytes each reads.
+if(BASALT_BUILD_BENCH)
+  add_executable(q4_attn_bench tests/models/qwen4exp/kernels/q4_attn_bench.cpp)
+  target_include_directories(q4_attn_bench PRIVATE ${_gpu_include_directories})
+  target_link_libraries(q4_attn_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME q4_attn_bench COMMAND q4_attn_bench)
+endif()
 add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
