@@ -1549,7 +1549,8 @@ template<int TG, int TD>
 __global__ void __launch_bounds__(kDmThreads) dm_vram_staged_kernel(const DmPlan* __restrict__ plan,
                                                                  const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                                  float* gate, float* up, float* out, unsigned int* sync) {
-    __shared__ DmStageShared sm;
+    extern __shared__ __align__(128) unsigned char sm_raw[];
+    DmStageShared& sm = *reinterpret_cast<DmStageShared*>(sm_raw);
     const int tid = threadIdx.x;
     const int ng = plan->counts[0];
     for (int i = tid; i <= ng; i += kDmThreads) {
@@ -1693,8 +1694,11 @@ int dm_vram_staged_blocks() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (known[dev] == 0) {
         int sms = 0, per = 0;
+        cudaFuncSetAttribute(dm_vram_staged_kernel<TG, TD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int) sizeof(DmStageShared));
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_vram_staged_kernel<TG, TD>, kDmThreads, 0) != cudaSuccess) {
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_vram_staged_kernel<TG, TD>, kDmThreads,
+                                                          (int) sizeof(DmStageShared)) != cudaSuccess) {
             cudaGetLastError();
             per = 0;
         }

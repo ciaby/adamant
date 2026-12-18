@@ -278,6 +278,9 @@ private:
     void* pair_snap{};
     std::vector<float*> hand_hosts{};
     float* hb_host{};
+    std::vector<float*> df_tap_hosts{};
+    float* df_tap_dev[2]{};
+    std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_on{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)

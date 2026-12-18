@@ -105,6 +105,9 @@ public:
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
     /// The Q6_K output head's 2-bit verify proxy on head_card(), packed in attach(); null when unavailable.
     const void* head_vproxy() const { return head_vproxy_; }
+    /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
+    void* vhead_proxy() const { return vhead_proxy_; }
+    void* vhead_ws() const { return vhead_ws_; }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
@@ -226,6 +229,8 @@ private:
     std::map<std::string, DevTensor> dev_;
     void* head_vproxy_ = nullptr;             ///< Q6_K output head's 2-bit proxy on head_card() (q6k_vhead)
     int head_vproxy_dev_ = 0;
+    void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
+    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received

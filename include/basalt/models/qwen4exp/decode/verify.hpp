@@ -28,6 +28,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
@@ -238,13 +239,14 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const basalt::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
-        sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
+        if (!logit_bias_host_.empty()) sampling_.logit_bias = logit_bias_device_;   // the verifier's own bias, when a session set one
         if (next_) next_->set_sampling(sp);
     }
     /// The sampler's buffers for a list longer than its top_k kernels keep (top_k 0, or above 64), on the stream the
     /// head samples on (the last stage's); false with `err` when the memory cannot be had.
     bool reserve_wide_sampler(std::string& err);
-    /// A list longer than the top_k kernels keep reads every row's logit: a two-stage head (exact only near the top,
+    /// A wide list or a logit bias needs every logit: a two-stage head (exact only near the top,
     /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's T columns, the
     /// plain kernel's bits.  Other heads, or a window whose head was exact: nothing.
     bool exact_head_rows(int T, std::string& err);
@@ -465,7 +467,8 @@ public:
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
-        if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
+        if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
+            (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
@@ -650,6 +653,7 @@ private:
         s.temperature = 0.0f;
         return s;
     }();   ///< greedy by default; per-request via set_sampling
+    basalt::models::qwen4exp::PhaseSampler phase_;   ///< per-phase sampling (thinking temperature until the `</think>` token)
     const int32_t* hist_d_ = nullptr;   // penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     int head_from_ = 0;

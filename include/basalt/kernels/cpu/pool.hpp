@@ -100,12 +100,16 @@ void configure_aux_cpus(platform::AuxCpus mode, const std::vector<int>& list, Po
 
 class ExpertPool {
 public:
-    /// `n.workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Each worker owns one
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Each worker owns one
     /// `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// With `pinning` (the default; `--no-pool-pinning` clears it) every worker pins itself to its core's logical
     /// processor inside its thread body and marks itself owned, so the aux sweep never moves it; a refused pin logs one
     /// warn and the worker floats.  `split_by_groups` re-pins the workers to its groups over the spawn pin.
+    ///
+    /// On a non-hybrid host with more than one worker the constructor first places every worker thread in its L3
+    /// group's CPUs (the OS places a floating worker within the group); a pinning worker narrows itself to its own
+    /// core over that.
     ///
     /// `numa_split` plans the workers into one slice per memory node here, before any worker starts, and the plan is
     /// never revised (see platform/numa.hpp): a running plan gives every slice its own claim head and its own park and

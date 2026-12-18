@@ -153,6 +153,21 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
+    // Release homes of victim-quota-reserved experts (and occupants of reserved slots): they must stay
+    // unbacked across SLEEP/WAKE and reclaim cycles, or the reserve silently converts to backed experts.
+    auto release_quota_homes = [&]() {
+        if (!src.complement_ready()) return;
+        const int64_t quota_hi = src.quota_floor_slots();
+        if (quota_hi <= 0) return;
+        for (size_t j = 0; j < host_res.size(); ++j) {
+            const int64_t layer = (int64_t) j / g.n_expert, ex = (int64_t) j % g.n_expert;
+            if (src.quota_reserved(layer, ex) || (host_res[j] >= 0 && host_res[j] < quota_hi))
+                src.home_release(layer, ex);
+        }
+        for (const auto& [i, slot] : vram_evicted)
+            if (slot < quota_hi)
+                src.home_release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+    };
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
         128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
@@ -174,25 +189,37 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
                 host_res[i] = basalt::core::kNotResident;
             }
         res_upload();
-        if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+        if (!shrunk) { release_quota_homes(); return false; }
+    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const uint64_t* soff = xcache.slot_offsets();
+        auto fits_slot = [&](int32_t sl, int64_t l, int64_t ex) {
+            if (soff == nullptr) return true;
+            const uint64_t end = sl + 1 < xcache.full_slots() ? soff[sl + 1] : (uint64_t) xcache.full_bytes();
+            return lay.blob_size(l, ex) <= end - soff[sl];
+        };
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
+        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int64_t pick; };
         std::vector<Fill> fills;
+        std::vector<char> filled(host_res.size(), 0);   // picks queued below; host_res updates land after the sync
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
-            int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                pick = -1;
+            int64_t pick = (host_res[(size_t) i] < 0 && !filled[(size_t) i] &&
+                            fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+            // Below the victim quota's floor, only the slot's own expert may refill it: a backed
+            // substitute would spend the reserve the quota exists to keep.
+            if (pick < 0 && slot < src.quota_floor_slots()) { keep_out.emplace_back(i, slot); continue; }
+            if (pick < 0) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    if (host_res[j] >= 0 || filled[j] || (src.complement_ready() && !src.has_resident(layer, ex)) ||
+                        !fits_slot(slot, layer, ex)) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
                 }
@@ -201,10 +228,11 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
+                release_quota_homes();
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
-            host_res[(size_t) pick] = slot;
+            fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert), pick});
+            filled[(size_t) pick] = 1;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
         const bool repinning = src.complement_unpinned();
@@ -214,19 +242,26 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         for (const Fill& f : fills) {
             if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
                 e = "VRAM: the RAM copy could not be registered again";
+                release_quota_homes();
                 return false;
             }
             if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
                 e = "VRAM: refilling the cache failed: " + ferr;
+                release_quota_homes();
                 return false;
             }
         }
+        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.pick] = f.slot;
+            xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
+        }
         vram_evicted.swap(keep_out);
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
         res_upload();
         relend();
         release_loan_homes("VRAM");
     }
+    release_quota_homes();
     relend();
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print

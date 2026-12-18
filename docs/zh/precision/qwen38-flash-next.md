@@ -71,7 +71,9 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。单个请求把最多 `--sh
 |---|---|---|
 | 稠密投影 | fp16 权重与激活，cuBLAS，fp32 累加 | fp16 激活 |
 | 路由专家，MMQ | q8_1 激活，int8 mma | int8 激活舍入（每种 MMQ 格式） |
-| 路由专家，NVFP4 | E2M1 码经 16 项 int8 表进入 tile；q8_1 激活，int8 mma，每 16 值子块精确 int32；尾部缩放因子在 SwiGLU 步骤中以 fp32 施加 | int8 激活舍入，与其他 MMQ 格式相同 |
+| 路由专家，NVFP4 走 MMQ（Ada 与 Ampere 构建） | E2M1 码经 16 项 int8 表进入 tile；q8_1 激活，int8 mma，每 16 值子块精确 int32；尾部缩放因子在 SwiGLU 步骤中以 fp32 施加 | int8 激活舍入，与其他 MMQ 格式相同 |
+| 路由专家，FP4 张量核心（NVFP4，1,024 或更大的 chunk） | E2M1 激活，每 16 值一个 UE4M3 缩放因子，另加每 token 一个 fp32 缩放因子；`mma kind::mxf4nvf4` | W4A4；数值相对 MMQ 改变 |
+| 路由专家，融合 int8（原生 pack，6,144 或更大的 chunk）：IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、IQ3_S、IQ4_XS、Q4_K 或 Q8_0 gate/up（统一，v1 上还有 IQ2_S+IQ2_XXS）、Q2_0、IQ4_NL 或 Q8_0 down（256 整除专家宽度时还有 Q4_K down） | 权重在 mma fragment 中解码为精确 int8 值，int8 激活，int32 点积，fp32 缩放因子与求和 | 与 MMQ 相同的 int8 激活舍入，但求和顺序不同（相对早先融合核的 rel RMS 3e-5 到 6e-5） |
 | 路由专家，CPU 池（小于 6,144 token 的 chunk） | ggml 点积，与 decode 的 RAM 层相同 | 上述 CPU 舍入 |
 | Attention | int8 与 fp16 KV：q 与 p 取 fp16，一次 fp16 mma，fp32 累加（q4_0 KV：hi + lo 两个 fp16 部分） | 输出与 FP64 参考相差在 1.5e-3 以内 |
 | GDN | 分块 delta 规则，每 chunk 16 个 token；状态与门为 fp32；BF16 与 TF32 tensor core | 输出取决于 16-token 网格落在哪里（约 1e-3 相对） |

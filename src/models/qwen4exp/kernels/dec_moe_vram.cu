@@ -7,10 +7,11 @@ namespace basalt::kernels {
 // cooperative: the grid is resident at once (the down items wait on other blocks' gate/up items)
 template<typename F>
 void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
-                    float* gate, float* up, float* out, unsigned int* sync) {
+                    float* gate, float* up, float* out, unsigned int* sync, size_t dyn = 0) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3((unsigned) blocks);
     cfg.blockDim = dim3(kDmThreads);
+    cfg.dynamicSmemBytes = dyn;
     cfg.stream = (cudaStream_t) stream;
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeCooperative;
@@ -32,7 +33,8 @@ int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* pla
         switch (L.gu_type * 100 + L.d_type) {
 #define DM_T(TG, TD) case TG * 100 + TD: \
             blocks = dm_vram_staged_blocks<TG, TD>(); \
-            if (blocks > 0) dm_vram_launch(dm_vram_staged_kernel<TG, TD>, blocks, stream, plan, xq, L, gate, up, out, sync); \
+            if (blocks > 0) dm_vram_launch(dm_vram_staged_kernel<TG, TD>, blocks, stream, plan, xq, L, gate, up, out, sync, \
+                                           sizeof(DmStageShared)); \
             break;
             DM_PAIRS(DM_T)
 #undef DM_T

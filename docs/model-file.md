@@ -7,9 +7,9 @@ tokenizer and chat template, the MTP or DSpark drafter, the 8-bit hyper-connecti
 GGUF metadata with the default sampling. It carries nothing that is engine policy: no flags (those come from `--config` or
 the command line) and no expert profile (the engine's own).
 
-- **Layout:** a 64 KiB header (magic `BASALTMF`, version 3, up to 511 named sections with offset, size and SHA-256), then sections aligned
+- **Layout:** a 64 KiB header (magic `BASALTMF`, version 2 for one file and 3 for parts, up to 511 named sections with offset, size and SHA-256), then sections aligned
   to 2 MiB; a pack too large for one file comes in [parts](#packs-in-parts). Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
-- **Versions:** every pack written now is version 3, in one file or in parts; the engine reads version 2 packs (one file) too. Version 1 files convert with
+- **Versions:** a pack of one file is written as version 2, so older engines read it; a pack in parts is version 3 in every file, which an older engine refuses with its version error. Version 1 files convert with
   [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
 
@@ -40,6 +40,10 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
 - **Tools.** `verify_pack.py`, `tools/model_file.py` and the server read a pack of parts through part 1 and count it once, with its
   size the parts together. Tools that add a section to a pack (`--into`) or take a pack as input (`--sections-from`, `--splice`)
   read one file: join the parts first with `resplit.py`.
+- **Verification memory.** `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`
+  checks a standard pack without mapping its files into memory. The budget limits worker buffers (at least `64M`),
+  with interpreter and metadata overhead additional; Windows also caps the process working set. Packs converted from
+  the special BF16 source format use a separate verifier and require omitting `--max-ram`.
 
 ## Build a pack from a GGUF
 
@@ -49,7 +53,9 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 ```
 
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
-without the official tuned drafter is slower than the official file.
+without the official tuned drafter is slower than the official file. `--mmproj` takes the projector as llama.cpp's converter
+writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) gets them rewritten on the way into the pack
+(`pack_vision.projector_target_type`), so an F16 projector is not a problem.
 
 An expert layer the engine cannot run as stored -- the CPU path wants one activation format per layer, the GPU
 expert kernels one gate/up type per layer, and the Q6_K fast kernels pair that type only with a Q6_K or Q8_0 down,
@@ -110,3 +116,7 @@ The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack).
 ## ERNIE-5.5-Flash pack
 
 [ERNIE-5.5-Flash pack](model-file/ernie55.md).
+
+## Mistral 5 Nano pack
+
+[Mistral 5 Nano pack](model-file/mistral5.md).

@@ -435,6 +435,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.aux_cpus = o.aux_cpus;
     lreq.aux_cpus_list = o.aux_cpus_list;
     lreq.peer_reserve_mib = o.peer_reserve_mib;
+    lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
