@@ -37,12 +37,14 @@ constexpr uint64_t kMiB = 1ull << 20;
 struct KvSwitches {
     explicit KvSwitches(const std::string& kv) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
+        basalt::core::qsa_set_kv_q4(kv == "q4_0" || kv == "nvfp4");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
+        basalt::core::qsa_set_kv_q4(false);
         basalt::core::qsa_set_kv_fp4(false);
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
