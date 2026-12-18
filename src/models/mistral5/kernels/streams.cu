@@ -1,8 +1,9 @@
 // src/models/mistral5/kernels/streams.cu - the wide residual's step: a sublayer's write into the streams and the next
 // reads through their norms, one launch; and the squared ReLU with its q8_1 codes
-// (basalt/models/mistral5/kernels.hpp). A cluster of blocks per row, each a slice of it; a thread holds the same values of
-// every stream, so the write and the reads need no other thread until the norms' sums, which add in a fixed order (the
-// blocks' through each other's shared memory): a row's bits do not depend on the rows beside it.
+// (basalt/models/mistral5/kernels.hpp). A row's eight slices run as a cluster of blocks on sm_90+ and as the eight
+// slices of one block's threads below it; a thread holds the same values of every stream, so the write and the reads
+// need no other thread until the norms' sums, which add in a fixed order (the slices' through each other's shared
+// memory): a row's bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
@@ -23,7 +24,9 @@ namespace cg = cooperative_groups;
 
 constexpr int kSplit = 8;      // blocks a row: a cluster, their norms' sums through each other's shared memory
 constexpr int kThreads = 128;
+#if BASALT_CUDA_CC >= 90
 constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block a row
+#endif
 constexpr int kPer = 4;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 4,096
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -36,6 +39,7 @@ struct StepArgs {
     StreamRead read[2];
 };
 
+#if BASALT_CUDA_CC >= 90
 // Row blockIdx.y, its slice blockIdx.x of width / kSplit values (thread t its values t + kThreads k).
 __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
     __shared__ float2 part[kThreads / 32];
@@ -133,6 +137,7 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
         }
     }
 }
+#endif
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
@@ -253,10 +258,15 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+#if BASALT_CUDA_CC >= 90
     if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else
         bk::launch_pdl(step_kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
+#else
+    // no clusters below sm_90: a block a row whatever the row count, the same sums in the same order
+    bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+#endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
 }

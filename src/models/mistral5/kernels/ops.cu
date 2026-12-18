@@ -543,7 +543,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
 // A state row (kGdpK values) is spread over 8 lanes, 16 values each (4 float4 chunks, chunk c of lane p at c * 8 + p), a warp
 // holds 4 value rows, a block 4 warps: 16 value rows of one head. A fifth warp feeds them: a lane copies each row's q, k's,
-// record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
+// record and the block's v values to a ring of kScanStages rows in shared memory by cp.async and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
 constexpr int kScanStages = 8;
@@ -556,23 +556,37 @@ __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cv
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
 }
-__device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
-}
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
-    uint32_t done = 0;
-    while (!done)
-        asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                     : "=r"(done)
-                     : "r"(su32(b)), "r"(parity)
+    // try_wait.parity is sm_90's in this toolkit; test_wait.parity polls the same phase from sm_80 up, and the loop
+    // below is what try_wait does inside.
+    asm volatile("{\n"
+                 ".reg .pred done;\n"
+                 "wait_%=:\n"
+                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+                 "@!done bra wait_%=;\n"
+                 "}" ::"r"(su32(b)),
+                 "r"(parity)
+                 : "memory");
+}
+// A row's bytes to shared memory by cp.async: 16-byte pieces where both ends allow, 4-byte ones otherwise.
+__device__ __forceinline__ void cp_row(void* dst, const void* src, uint32_t bytes) {
+    uint32_t d = su32(dst);
+    const uint8_t* s = (const uint8_t*) src;
+    while (bytes >= 16 && ((reinterpret_cast<uintptr_t>(s) | d) & 15u) == 0) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(s)
+                     : "memory");
+        d += 16; s += 16; bytes -= 16;
+    }
+    for (; bytes >= 4; bytes -= 4, d += 4, s += 4)
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(d), "l"(s)
                      : "memory");
 }
-__device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)), "l"(src),
-                 "r"(bytes), "r"(su32(b))
+// The row's copies landing frees the stage: the arrive waits for every cp.async this thread issued before it.
+__device__ __forceinline__ void cp_arrive(uint64_t* b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b))
                  : "memory");
 }
 
@@ -594,7 +608,10 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int cols = qc + kc + heads * N * kGdpV;
     if (threadIdx.x == 0) {
         for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
+        // the cluster fence is sm_90's; below it these CTA-local inits are ordered by the __syncthreads after them
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {   // the producer: one lane
@@ -604,12 +621,12 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
             float* dst = stage + (size_t) sl * RS;
             const float* cr = conv + (size_t) r * cols;
-            mbar_expect(full + sl, RS * 4);
-            bulk_copy(dst, cr + (size_t) h * kGdpK, kGdpK * 4, full + sl);
-            bulk_copy(dst + kGdpK, cr + qc + (size_t) h * N * kGdpK, N * kGdpK * 4, full + sl);
-            bulk_copy(dst + REC, ab + (size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec, kScanRec * 4, full + sl);
+            cp_row(dst, cr + (size_t) h * kGdpK, kGdpK * 4);
+            cp_row(dst + kGdpK, cr + qc + (size_t) h * N * kGdpK, N * kGdpK * 4);
+            cp_row(dst + REC, ab + (size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec, kScanRec * 4);
             for (int j = 0; j < N; ++j)
-                bulk_copy(dst + VOFF + j * kScanBlkRows, cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0, kScanBlkRows * 4, full + sl);
+                cp_row(dst + VOFF + j * kScanBlkRows, cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0, kScanBlkRows * 4);
+            cp_arrive(full + sl);
         }
         return;
     }

@@ -142,6 +142,7 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     if (lane == 0) qw[(size_t) r * heads + h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
 }
 
+#if BASALT_CUDA_CC >= 120
 // m16n8k32 e4m3 x e4m3 -> f32 on the block-scaled MMA with both scales 2^0: the products exact, the sums the tensor core's.
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
@@ -151,12 +152,15 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
 }
+#endif
 
-// grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreKeys keys,
-// a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one column of B over the same
-// four k steps, so a row's scores do not depend on the rows beside it.
+// grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against the call's key
+// tile, a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one column of B, so a
+// row's scores do not depend on the rows beside it.
 constexpr int kIdxHeads = 4;
-constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+constexpr int kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+#if BASALT_CUDA_CC >= 120
+constexpr int kScoreKeys = 128;
 constexpr int kScoreLd = kIdxDim + 16;   // smem bytes a row: 36 words, so a fragment's 32 loads hit 32 banks
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
@@ -234,6 +238,92 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
             }
     }
 }
+#else
+// The scores without the block-scaled MMA, which is Blackwell's: the same tiles' slots and the same epilogue, the dots
+// by fp32 FMA over the dims in order. The E4M3 codes' values are exact in BF16 and their products in FP32 (four-bit
+// significands), so a score differs from the MMA's only in the order of the sums.
+constexpr int kScalarKeys = 64;               // the keys a block scores: both tiles stay within shared memory's 48 KB
+constexpr int kScalarALd = kIdxDim + 20;      // smem bytes a query row: 37 words, the warp's 16 rows' loads hit 32 banks
+constexpr int kScalarBLd = 2 * kIdxDim + 8;   // smem bytes a key row: its BF16 values, 66 words
+__global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_scalar_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t key0 = (int64_t) blockIdx.x * kScalarKeys;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;   // the most keys a scored row of the group has
+        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScalarALd];
+    __shared__ __align__(16) __nv_bfloat16 sb[kScalarKeys][kScalarBLd / 2];
+    __shared__ float sks[kScalarKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
+        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
+        uint32_t w = 0;
+        if (r0 + ar / kIdxHeads < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
+            w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
+                (uint32_t) to_e4m3(v.w) << 24;
+        }
+        *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
+    }
+    for (int i = threadIdx.x; i < kScalarKeys * (kIdxDim / 4 + 1); i += kScoreWarps * 32) {
+        const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
+        const int64_t key = key0 + kk;
+        const uint32_t w = key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * cs + 4 * c) : 0u;
+        if (c < kIdxDim / 4) {
+            __nv_bfloat16* b = sb[kk] + 4 * c;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) b[e] = __float2bfloat16_rn(from_e4m3((uint8_t) (w >> (8 * e))));
+        } else sks[kk] = __uint_as_float(w);
+    }
+    __syncthreads();
+    const int g = lane >> 2, t = lane & 3;
+    float acc[kScalarKeys / 8][4] = {};
+#pragma unroll
+    for (int d = 0; d < kIdxDim; ++d) {
+        const float ag = from_e4m3(sa[warp * 16 + g][d]);
+        const float ag8 = from_e4m3(sa[warp * 16 + g + 8][d]);
+#pragma unroll
+        for (int j = 0; j < kScalarKeys / 8; ++j) {
+            const float k0 = __bfloat162float(sb[j * 8 + 2 * t][d]);
+            const float k1 = __bfloat162float(sb[j * 8 + 2 * t + 1][d]);
+            acc[j][0] += ag * k0;
+            acc[j][1] += ag * k1;
+            acc[j][2] += ag8 * k0;
+            acc[j][3] += ag8 * k1;
+        }
+    }
+    // The MMA kernel's epilogue over the 64 keys: a row g of the warp's tile is (row warp * 4 + g / 4, head g % 4),
+    // row g + 8 the row two further on: the heads of a row are the lanes 4 apart, summed by two shuffles.
+    const int h = g & 3;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half;
+        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+        for (int j = 0; j < kScalarKeys / 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int kk = j * 8 + 2 * t + e;
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            }
+    }
+}
+#endif
 
 // An orderable key of a score: a larger score, a larger key.
 __device__ __forceinline__ uint32_t order_key(float f) {
@@ -800,9 +890,16 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
+#if BASALT_CUDA_CC >= 120
     const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
     bk::launch_pdl(idx_scores_kernel, dim3(grid), dim3(kScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw, pos, rows,
         top_k, c.idx, idx_stride(c), scores, ld);
+#else
+    // the block-scaled MMA is Blackwell's; below it the same scores by fp32 dots over the dims in order
+    const dim3 grid((unsigned) ((max_keys + kScalarKeys - 1) / kScalarKeys), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+    bk::launch_pdl(idx_scores_scalar_kernel, dim3(grid), dim3(kScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw, pos,
+        rows, top_k, c.idx, idx_stride(c), scores, ld);
+#endif
     check("idx_scores");
 }
 
