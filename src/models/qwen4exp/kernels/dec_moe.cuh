@@ -1088,7 +1088,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(13) X(14) X(21) X(18) X(22)   // Q5_K / Q6_K down: the UD packs' K-quant layers; IQ3_S / IQ3_XXS / IQ2_S down: the GSQ-RCO IQ3_S pack's
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(13) X(14) X(21) X(18) X(22) X(12)   // Q5_K / Q6_K down: the UD packs' K-quant layers; IQ3_S / IQ3_XXS / IQ2_S down: the GSQ-RCO IQ3_S pack's; Q4_K down: n_ff % 256 == 0
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
@@ -1096,7 +1096,8 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(22, 7) X(18, 7) X(21, 7) \
     X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
     X(12, 13) X(12, 14) X(13, 14) X(14, 14) X(23, 13) \
-    X(16, 21) X(17, 21) X(18, 21) X(21, 21) X(22, 21) X(29, 21) X(21, 18) X(16, 22)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down; the GSQ-RCO IQ3_S pack's IQ gate/up with IQ3_S / IQ3_XXS / IQ2_S down
+    X(16, 21) X(17, 21) X(18, 21) X(21, 21) X(22, 21) X(29, 21) X(21, 18) X(16, 22) \
+    X(23, 12) X(12, 12) X(14, 12) X(13, 12)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down; the GSQ-RCO IQ3_S pack's IQ gate/up with IQ3_S / IQ3_XXS / IQ2_S down; IQ4_XS / Q4_K / Q5_K / Q6_K gate/up, Q4_K down
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 
