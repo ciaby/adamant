@@ -90,7 +90,13 @@ void window_checks(LayerCase& c, int T) {
     auto& xq_stride = c.xq_stride;
 
     constexpr int NX = 48;
-    if (a3b && L.gu_type == 40 && L.d_type == 40) tile_destinations(c, T, NX);
+    if (a3b && L.gu_type == 40 && L.d_type == 40) {
+        // the NVFP4 tile kernels exist from compute capability 90; below it they trap
+        int cc_major = 0;
+        ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "tile cap");
+        if (cc_major >= 9) tile_destinations(c, T, NX);
+        else std::printf("  tile destinations: skipped (the NVFP4 tile kernels are compute capability 90+)\n");
+    }
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
