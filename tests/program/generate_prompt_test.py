@@ -93,8 +93,8 @@ def main():
             result = subprocess.run(argv, capture_output=True, text=True, timeout=180)
             if result.returncode:
                 raise RuntimeError(result.stderr[-3000:])
-            output = next((line for line in result.stdout.splitlines() if line.startswith("output  :")), None)
-            tokens = list(map(int, output.split(":", 1)[1].split())) if output else []
+            # the generate protocol: one "T <token>" line per generated token
+            tokens = [int(line.split()[1]) for line in result.stdout.splitlines() if line.startswith("T ")]
             if tokens != refs[prompt]:
                 raise AssertionError(f"prompt={prompt} spec={spec} prefill={prefill}: {tokens} != {refs[prompt]}")
             print(json.dumps({"prompt": prompt, "spec": spec, "prefill": prefill, "tokens": tokens}), flush=True)
