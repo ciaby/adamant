@@ -19,6 +19,12 @@ void quantize_mmq_q8_1_cuda(
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// Fused squared ReLU (cap * tanh(x / cap), clamped at zero, squared) + block_q8_1_mmq quantization of x rows
+// [rows][ne00], rows `ld` floats apart (both multiples of 4), output layout for weights of type_x.
+void relu2_quantize_mmq_q8_1_cuda(
+        const float * x, void * vy, ggml_type type_x,
+        int64_t ne00, int64_t ld, int64_t ne0, int64_t rows, float cap, cudaStream_t stream);
+
 // Fused clamped SwiGLU + block_q8_1_mmq quantization (requires ne00 % 4 == 0): if up == nullptr, gate is split
 // [r][2*ne00] (gate then up); otherwise gate and up are separate [r][ne00] matrices. Optional per-expert NVFP4 scale
 // tails apply s_gate/s_up/s_down.

@@ -182,7 +182,7 @@ struct Rig {
 
     // The batch starts at x[skip]. The group starts at row first of this batch.
     uint64_t launch(const Weights& w, const std::vector<int32_t>& cnt, int opt, const char* shape, bool list, Stats& st,
-                    int first = 0) {
+                    int first = 0, int64_t grid_rows = 0) {
         const int n = (int) cnt.size(), W = w.W;
         std::vector<int32_t> b((size_t) n + 1, first);
         int32_t most = 0;
@@ -199,7 +199,8 @@ struct Rig {
             mmq::Product p;
             p.w = ptr ? nullptr : w.flat.p; p.type = (int) w.t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
             p.n = n; p.xq = xq.p; p.bounds = bounds.as<int32_t>(); p.ids = ident.as<int32_t>();
-            p.total_rows = rows_max - skip; p.max_rows = most; p.dst = dst.as<float>(); p.ld_dst = LD;
+            p.total_rows = rows_max - skip; p.max_rows = grid_rows > 0 ? grid_rows : most; p.dst = dst.as<float>();
+            p.ld_dst = LD;
             p.opt_rows = opt;
             if (ptr) p.w_ptrs = w.ptrs.as<const void*>();
             ctx.run(p, s);
@@ -307,6 +308,16 @@ bool format(Rig& rig, ggml_type t, bool list) {
             rig.quantize(t, 17);
             const uint64_t part = rig.launch(w, cnt, 8, "without prefix", list, st);
             if (full != part) throw std::runtime_error(std::string(ggml_type_name(t)) + " group changed without prefix");
+        }
+        // The compact per-expert grid (whole tiles, more than 32 experts): the same bits as the full grid.
+        if (const int n = many; n > 32) {
+            std::vector<int32_t> cnt((size_t) n, 3);
+            cnt[0] = 4;
+            const int64_t rows = (int64_t) 3 * n + 1;
+            rig.quantize(t);
+            const uint64_t full = rig.launch(w, cnt, 4, "compact off", list, st);
+            const uint64_t compact = rig.launch(w, cnt, 4, "compact on", list, st, 0, rows);
+            if (full != compact) throw std::runtime_error(std::string(ggml_type_name(t)) + " compact grid DIFFERS");
         }
     }
     std::printf("%s: %d launches, relative RMS at most %.2e (mean %.2e), worst row %.2e, worst value %.3f of its row's RMS, "

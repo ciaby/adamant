@@ -53,6 +53,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/core/device.cu
     src/core/region_copy.cu
     src/prefill/mmq/quantize_swiglu.cu
+    src/prefill/mmq/quantize_relu2.cu
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu

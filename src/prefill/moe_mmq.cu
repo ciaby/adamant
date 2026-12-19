@@ -286,6 +286,16 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
+void relu2_quantize(const float* x, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, float cap, void* stream) {
+    if (rows <= 0) return;
+    if (t == kMxfp8) {
+        basalt::log::error("basalt", "prefill mmq: relu2_quantize does not take MXFP8");
+        std::exit(1);
+    }
+    relu2_quantize_mmq_q8_1_cuda(x, xq, (ggml_type) t, cols, ld, pad512(cols), rows, cap, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "relu2_quantize");
+}
+
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);

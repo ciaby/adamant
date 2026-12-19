@@ -152,7 +152,57 @@ PPL ratio 1.0205 ± 0.0013.
 
 ## Step 2: Mistral 5 prompt path beyond products
 
-Pending.
+Three changes to the Mistral 5 prompt slice at 2048-row chunks. None changes arithmetic: the stage copies move the same
+bytes, the fused activation rounds to the same q8_1 bytes, and the compact MMQ grid schedules the same tiles.
+
+2a. `gdp_scan_prompt` producer. The ring's producer warp now has all 32 lanes copy its q, k, record and v pieces with
+`cp.async` (one 16-byte piece per lane for q and each k; the record and v pieces on the low lanes) and all 32 lanes arrive
+on the stage's `full` mbarrier (initialized with count 32). Before, one lane issued every copy for a row. The consumer
+warps' reads and arithmetic are unchanged. `mistral5_kernels_parity` still passes (gdp_scan_prompt vs FP64 output
+1.55e-7, state 7.62e-7); its 2048 rows x 24 heads bench falls 3824 -> 1218 us (3.14x). memcheck on the kernel reports 0
+errors; racecheck reports the same `cp.async`/mbarrier hazards against the old single-lane producer and the new warp
+(racecheck does not follow the mbarrier-tracked copies).
+
+2b. Fused squared ReLU + MMQ q8_1 quantization (`relu2_quantize` in `src/prefill/mmq/quantize_relu2.cu`, compiled without
+`--use_fast_math`; the quantizer uses `__fdividef` as `quantize_mmq_q8_1` does under fast math). `expert_products` below
+12.0 replaces the `relu2` pass over FP32 H followed by `mmq::quantize` with one read of H that computes both. H no
+longer makes the extra write and read pass (the up product still writes FP32 H for the down product's input). The new
+parity check in `mistral5_kernels_parity` compares the output bytes against `relu2` then `mmq::quantize` for MXFP4 (D4),
+Q4_K (DS4) and Q2_K (D2S6), including zero/cap/out-of-range values: bitwise equal. At 2048 x 4096 the bench drops 185 ->
+40 us (L2-resident); on the full pp65536 profile the separate relu2 (1247 ms) + quantize (806 ms) kernels become one
+752 ms kernel (2.7x).
+
+2c. Compact MMQ grid for per-expert pointer products with more than 32 experts. The compact whole-tile grid in
+`src/prefill/mmq/mmq.cuh` was restricted to `nchannels_y <= 32` because it located an expert with one warp ballot; it
+now binary-searches the sorted expert bounds for every expert count. The launch grid for a whole-tile per-expert product
+becomes `nty` x (`total_rows / J + n_expert`) instead of `ntx * nty * n_expert` tiles over `max_rows`. For the pp65536
+up/down products (20480 pairs, J 128, 512 experts, weight tiles 32 and 6) that is 32 x 672 = 21,504 and 6 x 672 = 4,032
+blocks in place of 2,621,440 and 491,520. `prefill_mmq_tiles_test` now also runs compact against the full grid for every
+configured format and requires bitwise equal output; it passes, as does `prefill_mmq_mxfp4_test --no-bench`.
+A rejected attempt set `opt_rows` to the average rows per expert (40), which selected the J=40 tile: one run dropped to
+800 t/s because every expert past the tile width reloads its weight rows; the default J=128 tile was kept.
+
+Profile delta (nsys, same pack and command, one pp65536 run each; GPU kernel totals):
+
+| Kernel | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `gdp_scan_prompt_kernel` (928 calls) | 3214 ms | 1035 ms | 3.1x |
+| `relu2` (812) + `quantize_mmq_q8_1` (812) | 2053 ms | 752 ms fused | 2.7x |
+| `mul_mat_q` (1624) | 40,342 ms | 35,148 ms | -12.9% |
+| all GPU kernels | 58.25 s | 49.66 s | -14.8% |
+
+End to end (`basalt-bench --fixtures data/bench/mistral5 -p 4096,16384,65536`, same pack/profile, engine tok/s):
+
+| Measurement | Baseline (Step 1b/1c) | Step 2 | Change |
+| --- | ---: | ---: | ---: |
+| Mistral 5 pp4096 | 794 t/s | 806 t/s | +1.5% |
+| Mistral 5 pp16384 | 856 t/s | 863 t/s | +0.8% |
+| Mistral 5 pp65536 | 1062 t/s | 1246 t/s | +17.3% |
+
+At 65536 the wall rate moves 1051 -> 1229 tok/s. Quality: no arithmetic changed. `mistral5_kernels_parity` and
+`prefill_mmq_tiles_test` pass, `prefill_mmq_mxfp4_test --no-bench` passes, and `tools/greedy_identity.py` against the
+pre-Step-2 binary on the three Mistral 5 fixtures (144 greedy tokens, spec 0) prints `GREEDY IDENTICAL`. There is no
+local BF16 Mistral 5 quality reference; the Ada path's rounding is unchanged from Step 1b.
 
 ## Step 3: Qwen4exp Ada decode path
 

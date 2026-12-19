@@ -563,12 +563,17 @@ static __global__ void mul_mat_q(
     // kbc == k block continuous, current index in continuous ijk space.
     int kbc, kbc_stop;
     if (has_x_ptrs && gridDim.y > 1) {
-        // The compact grid owns whole tiles. Expert e starts at slot e + floor(bounds[e]/J).
+        // The compact grid owns whole tiles. Expert e starts at slot e + floor(bounds[e]/J); the first e whose
+        // slot threshold is at least this block's slot.
         const int slot = blockIdx.y;
-        const int lane = threadIdx.x;
         const int n = nchannels_y.z;
-        const int end = lane < n ? expert_bounds[lane + 1] : 0;
-        const int expert = __popc(__ballot_sync(0xffffffff, lane < n && slot > lane + end / J));
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (slot <= mid + expert_bounds[mid + 1] / J) hi = mid;
+            else lo = mid + 1;
+        }
+        const int expert = lo;
         if (expert == n) return;
         const int first = expert_bounds[expert];
         const int col = slot - expert - first / J;
@@ -903,7 +908,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const bool whole = tiles_efficiency_percent >= 90;
     dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
     if constexpr (has_x_ptrs) {
-        if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size) {
+        if (whole && args.ids_dst && args.nsamples_y == 1) {
             // Reserve an extra tile per expert to cover unaligned boundaries. A single grid row means stream-k.
             const int64_t slots = args.ncols_y / J + args.nchannels_y;
             if (slots > 1 && slots <= 65535 && slots < (int64_t) ntx * ntzw) {

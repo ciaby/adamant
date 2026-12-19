@@ -9,6 +9,8 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/ggml/ggml.h"
 
 #include <cuda_runtime.h>
 
@@ -1033,6 +1035,44 @@ void test_mxfp8_prompt() {
 #endif
 }
 
+// Prompt experts: the fused squared ReLU + q8_1 quantization is the bits of relu2 then quantize, and its one pass
+// over H is faster than the two.
+void test_relu2_quantize() {
+    namespace mmq = basalt::prefill::mmq;
+    const int R = 5, C = 4096;
+    auto x = rnd((size_t) R * C, -20, 20, 61);
+    x[0] = 0.f, x[1] = 16.f, x[2] = -100.f, x[3] = 100.f;
+    float* d_x = dev(x);
+    float* d_y = zeros<float>((size_t) R * C);
+    const size_t qb = mmq::q8_bytes(R, C);
+    uint8_t* d_qr = zeros<uint8_t>(qb);
+    uint8_t* d_qn = zeros<uint8_t>(qb);
+    relu2(d_x, d_y, (int64_t) x.size(), 16.f, nullptr);
+    for (const int type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K}) {   // D4, DS4, D2S6 layouts
+        cudaMemset(d_qr, 0, qb), cudaMemset(d_qn, 0, qb);
+        mmq::quantize(d_y, nullptr, d_qr, type, C, C, R, nullptr);
+        mmq::relu2_quantize(d_x, d_qn, type, C, C, R, 16.f, nullptr);
+        expect(host(d_qr, qb) == host(d_qn, qb), "relu2_quantize: the bits of relu2 then quantize");
+    }
+    cudaFree(d_x), cudaFree(d_y), cudaFree(d_qr), cudaFree(d_qn);
+    {
+        const int RB = 2048, CB = 4096;
+        auto bx = rnd((size_t) RB * CB, -20, 20, 62);
+        float* d_bx = dev(bx);
+        float* d_by = zeros<float>((size_t) RB * CB);
+        const size_t bq = mmq::q8_bytes(RB, CB);
+        uint8_t* d_bqr = zeros<uint8_t>(bq);
+        uint8_t* d_bqn = zeros<uint8_t>(bq);
+        const double sep = time_us([&] {
+            relu2(d_bx, d_by, (int64_t) RB * CB, 16.f, nullptr);
+            mmq::quantize(d_by, nullptr, d_bqr, 39, CB, CB, RB, nullptr);
+        }, 5);
+        const double fused = time_us([&] { mmq::relu2_quantize(d_bx, d_bqn, 39, CB, CB, RB, 16.f, nullptr); }, 5);
+        std::printf("bench relu2+q8 %d x %d: separate %.0f us, fused %.0f us\n", RB, CB, sep, fused);
+        cudaFree(d_bx), cudaFree(d_by), cudaFree(d_bqr), cudaFree(d_bqn);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1050,6 +1090,7 @@ int main() {
         test_vision();
         test_head_screen();
         test_mxfp8_prompt();
+        test_relu2_quantize();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

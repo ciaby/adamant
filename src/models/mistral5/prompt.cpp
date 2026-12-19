@@ -724,8 +724,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.ld_dst = F;
     up.w_ptrs = reinterpret_cast<const void* const*>(up_blobs);
     ctx->run(up, st);
-    relu2(b.hf, b.hf, max_pairs * F, g.clamp, st);
-    mmq::quantize(b.hf, nullptr, b.hq, kTypeMxfp4, F, F, max_pairs, st);
+    mmq::relu2_quantize(b.hf, b.hq, kTypeMxfp4, F, F, max_pairs, g.clamp, st);
     mmq::Product dn = up;
     dn.w_rows = LT;
     dn.w_cols = F;
