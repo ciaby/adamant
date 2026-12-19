@@ -2,6 +2,7 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_topk.cuh"
@@ -399,10 +400,182 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
+#elif BASALT_CUDA_CC >= 89
+// Below 12.0 the block-scaled e4m3 MMA has no direct form, and the plain e4m3 MMA's reduced-precision accumulation
+// moves scores by ~1e-4 of their magnitude.  The E4M3 codes are exact in BF16 and their products exact in FP32, so
+// this route stages BF16 tiles and uses the BF16 MMA's FP32 accumulation instead, keeping the scalar path's bound.
+constexpr int kBfKeys = 64;
+constexpr int kBfLd = kIdxDim + 8;   // bf16 values a staged key row: 272 B, so rows spread across banks
+
+__device__ __forceinline__ uint32_t bf16_pair(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+__device__ __forceinline__ void mma_bf16_k16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Read the keys' codes as BF16 (exact) and their one FP32 scale from each row's trailing word.
+template <int Keys, int Threads>
+__device__ __forceinline__ void bf16_key_tile_load(const uint8_t* __restrict__ idx, int64_t cs, int64_t key0,
+                                                   int64_t n, __nv_bfloat16 (*sb)[kBfLd], float* sks) {
+    constexpr int kWords = kIdxDim / 4 + 1;
+#pragma unroll
+    for (int it = 0; ; ++it) {
+        const int i = threadIdx.x + it * Threads;
+        if (i >= Keys * kWords) break;
+        const int kk = i / kWords, c = i % kWords;
+        const int64_t key = key0 + kk;
+        uint32_t w = *reinterpret_cast<const uint32_t*>(idx + (size_t) min(key, n - 1) * cs + 4 * c);
+        if (key >= n) w = 0u;
+        if (c < kIdxDim / 4) {
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&sb[kk][4 * c]);
+            dst[0] = bk::e4m3_bf16(w & 0xffu) | (bk::e4m3_bf16((w >> 8) & 0xffu) << 16);
+            dst[1] = bk::e4m3_bf16((w >> 16) & 0xffu) | (bk::e4m3_bf16(w >> 24) << 16);
+        } else {
+            sks[kk] = __uint_as_float(w);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_bf16_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t key0 = (int64_t) blockIdx.x * kBfKeys;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) __nv_bfloat16 sb[kBfKeys][kBfLd];
+    __shared__ float sks[kBfKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    bf16_key_tile_load<kBfKeys, kScoreWarps * 32>(idx, cs, key0, s_n, sb, sks);
+    __syncthreads();
+    const int g = lane >> 2, t = lane & 3, head = g & 3;
+    const int q_lo = r0 + warp * 4 + (g >> 2), q_hi = q_lo + 2;
+    const bool live_lo = q_lo < rows, live_hi = q_hi < rows;
+    const float* ql = qf + ((size_t) (live_lo ? q_lo : 0) * kIdxHeads + head) * kIdxDim;
+    const float* qh = qf + ((size_t) (live_hi ? q_hi : 0) * kIdxHeads + head) * kIdxDim;
+    float acc[kBfKeys / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 16; ++ks) {
+        const int c = ks * 16 + 2 * t;
+        uint32_t a[4];
+        a[0] = live_lo ? bf16_pair(ql[c], ql[c + 1]) : 0u;
+        a[1] = live_hi ? bf16_pair(qh[c], qh[c + 1]) : 0u;
+        a[2] = live_lo ? bf16_pair(ql[c + 8], ql[c + 9]) : 0u;
+        a[3] = live_hi ? bf16_pair(qh[c + 8], qh[c + 9]) : 0u;
+#pragma unroll
+        for (int j = 0; j < kBfKeys / 8; ++j) {
+            const __nv_bfloat16* kr = sb[j * 8 + g];
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr + c);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr + c + 8);
+            mma_bf16_k16(acc[j], a, b0, b1);
+        }
+    }
+    const int h = g & 3;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = r0 + warp * 4 + (g >> 2) + 2 * half;
+        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+        for (int j = 0; j < kBfKeys / 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int kk = j * 8 + 2 * t + e;
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            }
+    }
+}
+
+constexpr int kDecBfWarps = 4, kDecBfRows = 4, kDecBfKeys = 64, kDecBfWarpKeys = kDecBfKeys / kDecBfWarps;
+__global__ void __launch_bounds__(kDecBfWarps * 32, 4) idx_scores_bf16_decode_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    const int r0 = blockIdx.y * kDecBfRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t key0 = (int64_t) blockIdx.x * kDecBfKeys;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kDecBfRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) __nv_bfloat16 sa[kDecBfRows * kIdxHeads][kBfLd];
+    __shared__ __align__(16) __nv_bfloat16 sb[kDecBfKeys][kBfLd];
+    __shared__ float sks[kDecBfKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    constexpr int kThreads = kDecBfWarps * 32;
+    for (int i = threadIdx.x; i < kDecBfRows * kIdxHeads * (kIdxDim / 2); i += kThreads) {
+        const int ar = i / (kIdxDim / 2), c2 = i % (kIdxDim / 2);
+        const int r = r0 + ar / kIdxHeads, h = ar % kIdxHeads;
+        const bool live = r < rows;
+        const float* qp = qf + ((size_t) (live ? r : 0) * kIdxHeads + h) * kIdxDim + 2 * c2;
+        *reinterpret_cast<uint32_t*>(&sa[ar][2 * c2]) = live ? bf16_pair(qp[0], qp[1]) : 0u;
+    }
+    bf16_key_tile_load<kDecBfKeys, kThreads>(idx, cs, key0, s_n, sb, sks);
+    __syncthreads();
+    const int g = lane >> 2, t = lane & 3, wbase = warp * kDecBfWarpKeys;
+    float acc[kDecBfWarpKeys / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 16; ++ks) {
+        const int c = ks * 16 + 2 * t;
+        uint32_t a[4];
+        a[0] = *reinterpret_cast<const uint32_t*>(&sa[g][c]);
+        a[1] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][c]);
+        a[2] = *reinterpret_cast<const uint32_t*>(&sa[g][c + 8]);
+        a[3] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][c + 8]);
+#pragma unroll
+        for (int j = 0; j < kDecBfWarpKeys / 8; ++j) {
+            const __nv_bfloat16* kr = sb[wbase + j * 8 + g];
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr + c);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr + c + 8);
+            mma_bf16_k16(acc[j], a, b0, b1);
+        }
+    }
+    const int h = g & 3;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = r0 + (g >> 2) + 2 * half;
+        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+        for (int j = 0; j < kDecBfWarpKeys / 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int kk = wbase + j * 8 + 2 * t + e;
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            }
+    }
+}
 #else
-// The scores without the block-scaled MMA, which is Blackwell's: the same tiles' slots and the same epilogue, the dots
-// by fp32 FMA over the dims in order. The E4M3 codes' values are exact in BF16 and their products in FP32 (four-bit
-// significands), so a score differs from the MMA's only in the order of the sums.
+// The scores without an e4m3 MMA: the same tiles' slots and the same epilogue, the dots by fp32 FMA over the dims in
+// order. The E4M3 codes' values are exact in BF16 and their products in FP32 (four-bit significands), so a score
+// differs from the MMA's only in the order of the sums.
 constexpr int kScalarKeys = 64;               // the keys a block scores: both tiles stay within shared memory's 48 KB
 constexpr int kScalarALd = kIdxDim + 20;      // smem bytes a query row: 37 words, the warp's 16 rows' loads hit 32 banks
 constexpr int kScalarBLd = 2 * kIdxDim + 8;   // smem bytes a key row: its BF16 values, 66 words
@@ -765,6 +938,18 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                         (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
         bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
                        ld);
+    }
+#elif BASALT_CUDA_CC >= 89
+    if (rows <= 8) {
+        const dim3 grid((unsigned) ((max_keys + kDecBfKeys - 1) / kDecBfKeys),
+                        (unsigned) ((rows + kDecBfRows - 1) / kDecBfRows));
+        bk::launch_pdl(idx_scores_bf16_decode_kernel, grid, dim3(kDecBfWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                       cs, scores, ld);
+    } else {
+        const dim3 grid((unsigned) ((max_keys + kBfKeys - 1) / kBfKeys),
+                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        bk::launch_pdl(idx_scores_bf16_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
+                       scores, ld);
     }
 #else
     // the block-scaled MMA is Blackwell's; below it the same scores by fp32 dots over the dims in order
