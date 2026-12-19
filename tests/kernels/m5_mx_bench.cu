@@ -2,7 +2,8 @@
 // distinct copies to stay L2-cold, replayed as one graph; the time a call, the weights' GB/s and an FNV hash of the
 // outputs (the bits two builds must share). --cols N runs the shapes at N activation columns -- the prompt path's
 // widths -- adding the sliced quantize's own line and the product's TFLOP/s; there the copies share one output buffer
-// and the hash covers its first 1 Mi floats.
+// and the hash covers its first 1 Mi floats. Each shape's weights and inputs are seeded on their own, so a shape's
+// hash is comparable across widths and across builds.
 //
 //     build/m5_mx_bench [iters] [n_out n_in ...] [--cols N]   (default: the decode's shapes, one column)
 #include "basalt/kernels/native_mmvq.hpp"
@@ -75,8 +76,9 @@ int main(int argc, char** argv) {
         cudaFree(p);
         cudaFree(o);
     }
-    std::mt19937 rng(7);
-    for (auto [n_out, n_in] : shapes) {
+    for (size_t si = 0; si < shapes.size(); ++si) {
+        const auto [n_out, n_in] = shapes[si];
+        std::mt19937 rng(7 + (uint32_t) si);   // per shape: a shape's weights do not depend on the widths run before it
         const size_t wb = (size_t) n_out * (n_in / 128) * 132;
         const int copies = (int) std::max<size_t>(2, (400u << 20) / wb);
         std::vector<uint8_t> hw(wb);
