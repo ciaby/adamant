@@ -54,7 +54,7 @@ warnings as errors); still open on Ampere hardware:
 | Mistral 5 indexer scores | Below compute capability 12.0 `idx_scores` scores with an fp32 scalar kernel: the same E4M3 tiles staged in shared memory (query rows E4M3, key rows BF16), the same epilogue, the dots as fp32 FMAs over the dims in order | E4M3 codes are exact in BF16 and their products exact in fp32, so a score differs from the block-scaled MMA's only in the order of the sums; a near-tied top-k choice can flip. `mistral5_kernels_parity` checks the scores against an FP64 reference and the top-k against the kernel's own scores; pending on sm_89. |
 | Mistral 5 wide residual and scan ring | Below sm_90 `stream_step` runs a block a row instead of a cluster, and `gdp_scan_prompt`'s TMA bulk copies become `cp.async` copies waited on by `test_wait` polling and a `cp.async.mbarrier.arrive` | No arithmetic changes: the same values in the same sum order, so identity is intended. `mistral5_kernels_parity` covers both forms' outputs; the memory and race checks the changed copies and barriers need are pending on sm_89. |
 | Mistral 5 dense prompt products | Below 12.0 the block-scaled MXFP8 product does not run: `native_mxfp8_mmvq`'s tensor-core product takes q8_1 activations (the quantizer's 320-column cap is sliced), and the MLP's squared ReLU runs as its own `relu2_q8_1` pass between the up and down products, H landing in FP32 | Activations round to q8_1 instead of the block-scaled product's MXFP8 planes, and H rounds again for the down product instead of once in the epilogue, so prompt outputs are not bitwise equal to the 12.0 path's. Every column is bitwise equal to a single-column call, so a chunk's width does not move a row's bits. Serving checks through `generate_prompt_test` on the MXFP4 pack: serve and standalone agree on greedy tokens at position zero and after batched prefill. |
-| Mistral 5 routed prompt experts | Below 12.0 the experts run as two MMQ MXFP4 products (`prefill/moe_mmq.hpp`) over `moe_sort`'s bounds, the blobs read in place (both matrix dimensions are multiples of 256, so nothing is read past a matrix): the up product's FP32 H takes its own `relu2` pass, then MMQ's q8_1 quantization, then the down product scatters through `moe_sort`'s destinations | The W4A8 product's MXFP8 activation planes and fused relu²-to-MXFP8 epilogue become q8_1 activations and an unfused, doubly-rounded H, so expert outputs are not bitwise equal to the 12.0 path's; the weight bytes are read as packed. The FP32 H rows and their q8_1 dominate the prompt buffers, so a small card reads in narrower chunks. `prefill_mmq_mxfp4_test` covers the product; `generate_prompt_test` the path end to end. |
+| Mistral 5 routed prompt experts | Below 12.0 the experts run as two MMQ MXFP4 products (`prefill/moe_mmq.hpp`) over `moe_sort`'s bounds, the blobs read in place (both matrix dimensions are multiples of 256, so nothing is read past a matrix): the up product's FP32 H takes its own `relu2` pass, then MMQ's q8_1 quantization, then the down product scatters through `moe_sort`'s destinations | The W4A8 product's MXFP8 activation planes and fused relu²-to-MXFP8 epilogue become q8_1 activations and an unfused, doubly-rounded H, so expert outputs are not bitwise equal to the 12.0 path's; the weight bytes are read as packed. The FP32 H rows, their q8_1 and two layers' staging of the experts off the card price the fit's need together, so a small card reads in narrower chunks — 1920-2048 rows on 12 GB (the profile below). `prefill_mmq_mxfp4_test` covers the product; `generate_prompt_test` the path end to end. |
 
 ### 0.3.1 paths
 
@@ -89,6 +89,47 @@ Prompt splitting retains its existing NVFP4 pack-eligibility check using weight
 metadata, independently of the removed execution API. Its inherited cost model
 and chunk thresholds have not been calibrated for integer MMQ on Ada; neither
 split correctness nor its performance benefit has been established.
+
+## Mistral 5 prompt profile (sm_89)
+
+The portable prompt path's first profile: one RTX 4070 SUPER 12 GB at a 220 W power
+limit, single card, the Mistral 5 Nano MXFP4 pack (52.0 GiB: 4.28 GiB dense on the
+card, 59 of 512 experts per layer resident, the rest streamed from RAM; the tier
+carries 29 layers of expert copies). One run per depth; the 4096-token point is the
+first prompt after load. Engine `e7cb319e6`, `sync/basalt-0.9.0`.
+
+- **Micro** (`m5_mx_bench`, L2-cold weight copies behind a 478-479 GB/s read probe):
+  the dense products reach 10-20 TFLOP/s at prompt widths, and the widest shape is flat
+  from 512 to 16384 columns (13.7, 14.1, 14.0 TFLOP/s), so chunk width past ~512 rows
+  buys little product throughput. Mid-sized shapes dip ~18% from 512 to 4096 columns and
+  hold there ({3072,3072}: 19.7 → 16.2); the {512,3072} indexer-query shape drops to
+  10.1 at 16384 columns against 19.7 at 4096, cause not pinned (not DRAM traffic at
+  face value). The sliced quantizer costs 0.4-3.4% of a product's time (397-445 GB/s at
+  16384 columns, 547-779 at 512 where the inputs stay L2-resident). The widest shape's
+  output hash is identical at all three widths — same weights and input prefix, so
+  per-column bitwise invariance across a 32× width range. The expert-class product
+  (`prefill_mmq_mxfp4_test` bench mode, its own fixed geometry) runs 16.8 TFLOP/s, the
+  same class as the dense rates.
+- **Fit** (the engine log): every depth settles at 1920-2048-row chunks. The fit prices
+  the buffers plus two layers' staging of the experts off the card — 2 × ~511 × 3.34 MB
+  ≈ 3.2 GiB once the tier lends — and pp4096 was 194 MiB short at 4096 rows, pp16384
+  131 MiB short at 3840.
+- **End to end** (`basalt-bench -p 4096,16384,65536`, the serve's lines): 384.5, 417.1
+  and 471.2 tok/s (the bench's own table reads 408/424/473 engine-side; the gap is
+  per-request overhead it excludes). The marginal rate between the 4K and 64K points is
+  2.09 ms/token (478 tok/s); the depth progression is per-request fixed-cost
+  amortization (~1.9 s from the endpoint fit; the middle point runs 2.7 s over it and
+  also decoded 32 tokens at 37 tok/s). What the ~1.9 s is, and the middle point's
+  excess, are unattributed — warm second runs at each depth would separate them.
+- **The floor**: at the 64K depth, every bench shape on all 29 expert-carrying layers
+  would be 628 TFLOP dense plus 217 TFLOP of expert MMQ, ~50 s at the micro's measured
+  rates — at most ~40% of the 125.9 s run, and the bound is generous (the 8-shape set
+  is the union across block kinds). The rest of the run is the portable attention,
+  indexer, norm, sort and staging paths.
+- **Tier summary** (the 64K run): 45.9% of lookups hit VRAM, 54.1% the CPU pool,
+  25.3 GB over the bus in 471 ms (53.7 GB/s, at most 0.4% of the run) — at face value
+  staging traffic is not the prompt's bottleneck; what the lookups cover of the prompt
+  path's expert reads this run alone cannot say.
 
 ## Quality against BF16 (sm_89)
 
