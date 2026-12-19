@@ -13,13 +13,17 @@ def main():
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--expert-cache", default="auto")
+    parser.add_argument("--pin-flags", default="--adapt-swaps 0 --peer-adapt-swaps 0",
+                        help="engine flags pinning the expert placement; empty for a model that takes none")
+    parser.add_argument("--prefill-flag", default="--prefill",
+                        help="the batched-prefill width flag; empty for a model that takes none")
     args = parser.parse_args()
     if not Path(args.model).is_file():
         print("SKIP: model pack unavailable")
         return 77
     base = [str(Path(args.engine).resolve()), "--model", str(Path(args.model).resolve()),
             "--gpu", "0", "--max-context", "4096", "--kv", "int8", "--expert-cache", args.expert_cache,
-            "--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
+            *args.pin_flags.split()]
     prompts = ("1", "1,2")
     refs = {}
     with tempfile.TemporaryDirectory(prefix="basalt-generate-prompt-") as temp:
@@ -83,8 +87,10 @@ def main():
                 proc.stdin.close()
                 proc.stdout.close()
         for prompt, spec, prefill in (("1", "2", "auto"), ("1", "3", "512"), ("1,2", "3", "512")):
-            result = subprocess.run([*base, "--tokens", prompt, "--max-new", "8", "--temperature", "0",
-                                     "--spec", spec, "--prefill", prefill], capture_output=True, text=True, timeout=180)
+            argv = [*base, "--tokens", prompt, "--max-new", "8", "--temperature", "0", "--spec", spec]
+            if args.prefill_flag:
+                argv += [args.prefill_flag, prefill]
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=180)
             if result.returncode:
                 raise RuntimeError(result.stderr[-3000:])
             output = next((line for line in result.stdout.splitlines() if line.startswith("output  :")), None)
