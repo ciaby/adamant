@@ -2,7 +2,7 @@
 
 How a model's requests share the card without fixed slots, for engine contributors: requests are admitted as the KV pool
 has room, prompts read beside running requests' windows, and a short pool preempts the newest request instead of ending
-one. It builds on [batched decoding](batching/index.md): the rounds, the driver and the row-tagged window are those.
+one. It builds on [batched decoding](batching.md): the rounds, the driver and the row-tagged window are those.
 
 ## What changes for a model
 
@@ -22,7 +22,8 @@ one. It builds on [batched decoding](batching/index.md): the rounds, the driver 
   one slot over the pool. The engine makes them on one card or several alike while the pool still holds one conversation of
   the whole context: single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
-  one-slot placement.
+  one-slot placement. A frozen expert tier (`--diag-tier-frozen`) cannot lend its slots to a slot that starts later, so Mistral 5 keeps
+  every slot's state free at the start of a frozen tier instead.
 - **Batch windows sized by the slots.** Every model sizes its batch windows, and the buffers that hold a window's rows (the
   layers' scratch, the expert staging and its pinned rows, the head's logits, a second card's hand-off), from one rule,
   `model::batch_window_rows(slots, window, cap)`: every slot's whole draft window side by side, at most the model's widest
@@ -55,13 +56,12 @@ newest-first preemption with preempted requests resuming before new ones) with t
   every routed expert is computed on one side, all on the GPU or all on the CPU; with experts split between VRAM and RAM (an
   expert cache, the CPU pool, the PCIe share) a token's bits can depend on where its experts ran, which depends on the cache's
   history, so outputs can differ in the last bits between runs and between alone and batched
-  ([batching](batching/identity.md#lossless-identity)).
+  ([batching](batching.md#lossless-identity)).
 - **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
-- **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
-  client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
-  leftover budget. Only requests under half its length pass a read that gave way; longer ones wait until it ends, so long
-  reads run one after another. The server and the shared engine do it for every model alike.
+- **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
+  [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
+  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
@@ -195,7 +195,7 @@ slot waits for another's turn.
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the grid with no slot running and its shortest part, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
-| `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching/index.md) |
+| `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4 and Flash-Next, including shared batch windows) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |

@@ -261,7 +261,11 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
 ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity, bool pinning, platform::NumASplit numa_split,
                        bool tier_promotes, std::vector<int> split_nodes)
     : ExpertPool(n.workers, affinity, pinning, numa_split, tier_promotes, split_nodes) {
-    if (n.low >= 1 && n.low < n_) tune_low_ = n.low;
+    if (n.low >= 1 && n.low < n_) {
+        tune_low_ = n.low;
+        basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
+                          "CPU decode batches", tune_low_, n_, kTuneRuns, kTuneRuns * kTuneBlocks);
+    }
 }
 
 ExpertPool::~ExpertPool() {
@@ -277,6 +281,9 @@ ExpertPool::~ExpertPool() {
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+    if (tune_low_ > 0)
+        basalt::log::info("basalt", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
+                          tune_run_, kTuneRuns * (1 + kTuneBlocks));
 }
 
 void ExpertPool::publish() {

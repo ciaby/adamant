@@ -3,7 +3,7 @@
 // start on. A grow inside the floor takes no device memory and a release gives none back; above it the KV is elastic as
 // without a floor.
 #include "basalt/core/kv_floor.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 #include "pool_floor_room.hpp"
 
 #include <cstdint>
@@ -11,22 +11,22 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-int64_t QfnEngine::pool_floor_free(int side) const {
+int64_t Engine::pool_floor_free(int side) const {
     return side >= 0 && (size_t) side < kv_pools.size() ? (int64_t) kv_pools[(size_t) side]->reservoir.free_bytes() : 0;
 }
 
-int64_t QfnEngine::kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const {
+int64_t Engine::kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const {
     return std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(s, cells) - pool_floor_free(sd.idx));
 }
 
-std::vector<basalt::model::ModelSession::CardKv> QfnEngine::kv_unmapped_by_card() {
+std::vector<basalt::model::ModelSession::CardKv> Engine::kv_unmapped_by_card() {
     std::vector<basalt::model::ModelSession::CardKv> out;
     for (int k = 0; k <= (int) stages.size(); ++k)
         if (const int64_t held = pool_floor_free(k); held > 0) out.push_back({k == 0 ? home_dev() : stages[(size_t) k - 1]->dev, (uint64_t) held});
     return out;
 }
 
-bool QfnEngine::park_frees_vram(int side) const {
+bool Engine::park_frees_vram(int side) const {
     if (side < 0 || (size_t) side >= kv_pools.size()) return true;
     const basalt::core::KvReservoir& r = kv_pools[(size_t) side]->reservoir;
     return r.floor_pages() == 0 || r.owned_pages() > r.floor_pages();
@@ -37,7 +37,7 @@ bool QfnEngine::park_frees_vram(int side) const {
 // the expert cache's tail down to the slots a prompt chunk needs. The count a refusal names therefore starts. The cache
 // was sized as without a floor: a floor that fits the free memory beside it leaves the placement as it is, a larger one
 // takes the cache's tail, as the conversations it stands for would.
-bool QfnEngine::hold_pool_floor(std::string& e) {
+bool Engine::hold_pool_floor(std::string& e) {
     if (o.kv_floor == 0 || kv_floor <= 0 || kv_pools.empty() || kv_pools[0]->reservoir.floor_pages() > 0) return true;
     const int n = std::max(o.batch, 1);
     // the cells a conversation of p positions holds: a slot's positions and its next window, the solo session's as it grows

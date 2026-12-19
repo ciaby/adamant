@@ -1,6 +1,6 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 #include "tier_profile.hpp"
 
 #include <functional>
@@ -9,7 +9,7 @@ namespace basalt::models::qwen4exp::serve {
 
 // write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).  A swap or
 // async loan return still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
-void QfnEngine::save_profile(const char* why) {
+void Engine::save_profile(const char* why) {
     if (heat.empty()) return;
     const std::vector<uint8_t> resident =
         profile_residency(g.n_expert, host_res, pending, xq_stage, xq, xq_copy_ok,

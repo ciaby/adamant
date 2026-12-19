@@ -1,14 +1,14 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
-int32_t QfnEngine::loan_plan(const PfPart& p, int64_t live, int64_t& chunk) {
+int32_t Engine::loan_plan(const PfPart& p, int64_t live, int64_t& chunk) {
     auto fits = [&](int64_t c) {
         const int64_t k = part_slots(p, c);
         return k > 0 && k + 128 <= live && !(o.prefill_auto && k * 100 > auto_lend_pct * live);
@@ -25,7 +25,7 @@ int32_t QfnEngine::loan_plan(const PfPart& p, int64_t live, int64_t& chunk) {
     return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
 }
 
-void QfnEngine::relend() {   // the prompt path's loans: each part's end of the slots left; one chunk for all of them
+void Engine::relend() {   // the prompt path's loans: each part's end of the slots left; one chunk for all of them
     bool any = false;
     for (const PfPart& p : pf_parts) any = any || p.first >= 0;
     if (!any) return;
@@ -50,7 +50,7 @@ void QfnEngine::relend() {   // the prompt path's loans: each part's end of the 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
-bool QfnEngine::home_given_up(int64_t live, const char* why, std::string& e) {
+bool Engine::home_given_up(int64_t live, const char* why, std::string& e) {
     if (!src.complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
@@ -96,7 +96,7 @@ bool QfnEngine::home_given_up(int64_t live, const char* why, std::string& e) {
 // The slots the cache keeps hold their experts again: every expert in a slot below the loan has its RAM home freed
 // (the copy is the slots' now: those given back, those the loan range kept, and those the adaptive tier moved back).
 // The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
-size_t QfnEngine::release_loan_homes(const char* why) {
+size_t Engine::release_loan_homes(const char* why) {
     if (!src.complement_ready()) return 0;
     const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
     size_t released = 0;
@@ -115,7 +115,7 @@ size_t QfnEngine::release_loan_homes(const char* why) {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -284,7 +284,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     return true;
 }
 
-int QfnEngine::init_memory() {
+int Engine::init_memory() {
     // the load's own buffers and the RAM held for buffers nothing made are gone: RAM still free keeps the next-hottest
     // experts the copy left out
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)

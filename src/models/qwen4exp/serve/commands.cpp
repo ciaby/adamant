@@ -37,7 +37,7 @@ basalt::program::serve::LookupCounts Engine::lookup_counts() {
     return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
 }
 
-// an expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
+// a sampled expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
 bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     basalt::core::ExpertMapTally& m = drive.d.map;
     if (!m.is_open()) m.open((int) g.n_layers, (int) g.n_expert);
@@ -57,18 +57,11 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
         }
     std::vector<uint32_t> lookups;
     m.take(lookups);
-    // the zero-doorbell windows plan on the device and never show the host their routing: their counts come from the
-    // plan kernels' tally, the lookups since the last map added to the host's own
-    if (basalt::core::route_tally_read(total, tally_now_)) {
-        if (tally_prev_.size() == tally_now_.size()) {
-            for (size_t p = 0; p < tally_now_.size() && p < lookups.size(); ++p)
-                lookups[p] += tally_now_[p] - tally_prev_[p];   // wraps as the counts do
-        }
-        tally_prev_.swap(tally_now_);
-    }
     basalt::core::expert_map_build(pair_home, lookups, homes, routed);
     return true;
 }
+
+
 
 bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
@@ -93,31 +86,7 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     std::vector<std::string> perrs(all_peers.size());
     for (size_t i = 0; i < all_peers.size(); ++i)
         peer_ok[i] = (uint8_t) (down ? all_peers[i]->sleep(perrs[i]) : all_peers[i]->wake(perrs[i], ready));
-    bool any_slept = false;
-    if (down)
-        for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
-    bool wakes_joined = false;
-    std::function<bool(std::string&)> finish_wake;
-    if (!down) finish_wake = [&](std::string& err) {
-        if (!wakes_joined) {
-            for (size_t i = 0; i < all_peers.size(); ++i)
-                if (peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
-            wakes_joined = true;
-        }
-        for (size_t i = 0; i < all_peers.size(); ++i)
-            if (!peer_ok[i]) {
-                if (err.empty()) err = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
-                return false;
-            }
-        return true;
-    };
-    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply, finish_wake);
-    // Even if the main refill failed or had no homes to reclaim, join before changing the repin state.
-    if (finish_wake) (void) finish_wake(verr);
-    // after vram_command: its shrink step clears the error string on a path it does not fail on, so a
-    // refusal said before it would be wiped before the gates below see it
-    if (down && o.diag_sleep_refuse && verr.empty())
-        verr = "diag: the sleep is refused after the peer tiers slept";
+    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
@@ -133,32 +102,18 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {
+        if (!down && peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
         if (!peer_ok[i]) {
             any_peer_fail = true;
-            if (down)
+            if (!down) {
+                if (verr.empty()) verr = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
+            } else {
                 basalt::log::warn("basalt serve", "SLEEP: the peer tier on CUDA%d stays as it is (%s)",
                                   all_peers[i]->device(), perrs[i].c_str());
-        }
-    }
-    if (down && !verr.empty() && any_slept) {
-        // the sleep was refused after the peer tiers slept: the server does not suspend the process, so no WAKE
-        // command follows, and the tiers would stay asleep with their VRAM given back for the rest of the run
-        bool undo_ok = true;
-        for (size_t i = 0; i < all_peers.size(); ++i) {
-            if (!peer_ok[i]) continue;
-            std::string uerr;
-            if (all_peers[i]->wake(uerr, nullptr)) (void) all_peers[i]->wake_wait(uerr);
-            if (!uerr.empty()) {
-                undo_ok = false;
-                basalt::log::error("basalt serve", "SLEEP: the peer tier on CUDA%d could not come back after the"
-                                                   " refusal (%s)", all_peers[i]->device(), uerr.c_str());
             }
         }
-        if (undo_ok)
-            basalt::log::warn("basalt serve", "SLEEP: %s; the peer tier is back", verr.c_str());
-    } else if (down && !verr.empty())
-        basalt::log::warn("basalt serve", "SLEEP: %s", verr.c_str());
-    if (!all_peers.empty() && !any_peer_fail && !(down && !verr.empty())) {
+    }
+    if (!all_peers.empty() && !any_peer_fail) {
         basalt::log::info("basalt serve", "%s: the peer tier%s %s; %.0f ms with the main cache",
                           (down ? "SLEEP" : "WAKE"), all_peers.size() > 1 ? "s" : "",
                           down ? "gave VRAM back" : "is back",
@@ -188,6 +143,7 @@ Engine::~Engine() {
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
+        if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
@@ -215,8 +171,6 @@ Engine::~Engine() {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
         d_hist = nullptr;
-        if (d_hist_b != nullptr) cudaFree(d_hist_b);
-        d_hist_b = nullptr;
     }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;
@@ -251,7 +205,7 @@ std::string Engine::info_words() {
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                  "vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                  "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
                   "ram_experts_mib=%lld ",
@@ -260,8 +214,8 @@ std::string Engine::info_words() {
                                    ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
-                  o.spec,
-                  (long long) (free_b >> 20), cvec_summary.c_str(),
+                  o.spec, o.mtp_max_t,
+                  o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                   pool.workers(), o.pcie_frac,
                   (long long) o.conversation_cache_mib, o.conversation_cache_slots,

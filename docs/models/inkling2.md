@@ -46,6 +46,12 @@ the text model.
 
 ## Memory
 
+All experts spilled from the main card need page-locked physical RAM at load.
+There is no file-backed fallback for that allocation. The GPU plan checks the
+spill against available RAM when known. CUDA may still refuse a smaller allocation
+because the driver limits pinned pages. Increasing a page file adds commit capacity
+but does not increase physical RAM. Freeing VRAM can reduce the spill.
+
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
 - **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
@@ -231,7 +237,7 @@ outside `gpu-mode split`, the slots whose own buffers and the batch's shared one
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
 while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
 (prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
-([batched decoding](../architecture/batching/index.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
+([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
 from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
 grid beside the other slots' windows ([continuous batching](../architecture/continuous.md)), staging its RAM experts from RAM.
 A request alone in its slot gives the same greedy tokens as with one slot, and requests decoding together each give the

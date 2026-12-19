@@ -10,12 +10,12 @@ and performance on Ampere are still to be measured.
 | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 |
 | Compiler, build | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+, Ninja |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ |
+| CUDA, Python | 13, 3.12-3.14 | 13, 3.12-3.14 |
 | GPU | NVIDIA Ada Lovelace (sm_89) or Ampere (sm_86); optional second GPU as a peer expert tier (`gpu 0,1`) | NVIDIA Ada Lovelace (sm_89) or Ampere (sm_86); optional second GPU as a peer expert tier (`gpu 0,1`) |
 
 CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
 compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
-environment and installs a Python 3.12+ where there is none.
+environment and installs a Python 3.12-3.14 where there is none.
 
 ## Release archives
 
@@ -28,11 +28,17 @@ They hold no CUDA libraries and no Python environment. Needs:
   publishes no Windows minimum since 13.0, so use a current driver there.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), from the
-  CUDA 13 toolkit or its cuBLAS package, where the system finds it: the loader's path on Linux (`ldconfig` or
-  `LD_LIBRARY_PATH`; a source build also looks in the folder of the toolkit it was built with), a `PATH` directory on
-  Windows. The CUDA runtime is linked into the programs. Without cuBLAS the programs still start;
-  `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), where the
+  system finds it: on Linux, the loader's path (`ldconfig` or `LD_LIBRARY_PATH`; a source build also looks in the folder
+  of the toolkit it was built with); on Windows, download a CUDA 13 `libcublas` zip from
+  `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/` and
+  copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` beside `basalt.exe` (or put
+  that folder on `PATH`), or install the CUDA 13 toolkit. The CUDA runtime is linked into the programs. Without cuBLAS
+  the programs still start; `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+- For v0.9.0 Windows archives and builds using the dynamic MSVC runtime, install the
+  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  for x64. Those executables need it before `doctor` can run. Current source builds link the MSVC runtime
+  statically by default.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
@@ -40,7 +46,7 @@ They hold no CUDA libraries and no Python environment. Needs:
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
 - The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
   there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
-  installs a Python 3.12+ when the machine has none:
+  installs a Python 3.12-3.14 when the machine has none:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
@@ -121,6 +127,11 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
+- WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications).
+  CUDA can fail to pin memory even with free RAM in the guest. If Qwen4 reports `cannot pin the encoder weights` with
+  dynamic vision, try `--vision cpu`. The CPU encoder is slower but does not need to pin the weights.
+  If `verify: mapped staging allocation failed` follows a failed `cudaHostRegister`, try reducing `--checkpoint-pool-mib`
+  to leave more page-locked memory for staging. The pool must still fit at least two checkpoints.
 
 ## Windows limitations
 

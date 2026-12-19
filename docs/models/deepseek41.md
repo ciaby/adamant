@@ -156,6 +156,16 @@ modes it runs.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
 
+## Tool calls
+
+With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
+Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
+tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+
+Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
+Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
+`--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
+
 ## Drafting
 
 On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under
@@ -193,7 +203,7 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 
 ## Parallel slots
 
-Slots share one decode stream through the shared batch driver ([batching](../architecture/batching/index.md)), as on every model: a round
+Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
 runs the busy slots' windows as one batch of 8 rows a slot up to 64 (sized for `--max-running` at start), each slot's window at most 8. The attention's projections (window latent,
 query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
 conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.

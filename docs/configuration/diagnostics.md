@@ -3,6 +3,29 @@
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
 Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
 
+## A native crash in the Python server
+
+Check which process exited. If stderr shows `Fatal Python error` and frames from
+`serve.server`, save the traceback from the server. The server enables Python's
+`faulthandler` at import. A failing allocation in the tokenizer may be where the
+allocator detected damage from an earlier write. An instrumented engine binary
+cannot check the separate Python process's heap.
+
+For a short reproduction from a Linux checkout, use the same Python environment,
+engine and configuration as the failing run. Start the server with CPython's
+debug allocator and allocation traces enabled.
+
+```sh
+PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/basalt --config basalt_config.json
+```
+
+Replay a synthetic request with the same image count, approximate token count and
+concurrency. Compare it with a text-only request and a single client. Save the first
+allocator diagnostic, Python version, package versions and server revision. Tracing adds
+memory and CPU overhead. The checks only cover Python-managed allocations and cannot
+rule out errors in native libraries. Keep core dumps private because they can contain
+credentials and prompt data. Review any backtraces for sensitive values before sharing.
+
 ## One-shot generation
 
 <!-- flag rows: engine -->
@@ -42,6 +65,15 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window). |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
 
+For `--reproducible` replays with a partially resident [adaptive expert tier](adaptive.md), check the expert
+cache slot count in the startup log. With [`--expert-cache auto`](index.md#expert-cache-and-memory), available
+VRAM can change that count between starts. For a fresh-start comparison, choose an explicit count that fits
+both runs and replay the same requests in the same order, one at a time.
+
+Repeating a prompt later in a session can give a different result because earlier requests may have moved
+experts. To exclude adaptive swaps from an identity check, set `--adapt-swaps 0` and, for a peer tier,
+`--peer-adapt-swaps 0`.
+
 On the Qwen4 request decode loop, `--decode-timing` prints `basalt decode timing` and `basalt decode host`.
 The first summarizes verify, commit/emit and drafting; the second breaks out host phases at the loop's timing
 marks. The `profile read` and `draft prof read` marks do little without `--profile`. Adaptive copy-worker
@@ -70,7 +102,7 @@ pass; the server's queue is not counted.
 | `--spec-oracle FILE` | CLI | With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test. |
 | `--prefill-until P` | CLI | Batch the first P prompt positions; run the rest teacher-forced. |
 | `--spec-corrupt N` | CLI | Replace every Nth draft with a wrong token, to test rejection. |
-| `--diag-batch-check` | CLI | With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching/index.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only). |
+| `--diag-batch-check` | CLI | With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only). |
 | `--diag-gpu-check` | CLI | With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md)). |
 | `--diag-gpu-cut L` | CLI, serve | With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model. |
 | `--diag-gpu-same` | serve | Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference. |
@@ -86,6 +118,10 @@ pass; the server's queue is not counted.
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
 
+With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
+A prompt part containing media reports media rows, total tokens and wall time for the whole part,
+including text and any interleaved work. Reusing cached embeddings skips the encode.
+
 ## Experts and n-gram table
 
 The per-layer n-gram (PLE) table stays on disk and its rows are read as needed. It is read from the model file unless
@@ -98,6 +134,14 @@ are whichever of `IQ4_NL`, `Q5_0`, `Q8_0` or `BF16` the file has: 90 B, 110 B, 1
 | `--ple-gguf` | engine | the model file | Read the table from this GGUF instead of the model file. |
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+
+### CPU expert pool measurements
+
+On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+CPU decode batches that have work. A generated token can account for several batches or none.
+The final `active workers` line names the chosen count. If the pool shuts down early, the log
+gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
+threads and stays the same when the comparison parks some of them.
 
 ## Quality suite, KLD gate and bench
 

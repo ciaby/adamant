@@ -36,9 +36,6 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
         sv.imgs = std::move(imgs);
         sv.range = 0;
         sv.off = (int32_t) shift;
-        sv.dirty_from = 0;
-        sv.uploaded_to = 0;
-        sv.needs_sync = false;
         ver.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
@@ -54,110 +51,42 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
             return false;
         }
         range = r;
-        sv.dirty_from = 0;
-        sv.uploaded_to = 0;
-        sv.needs_sync = true;   // newly acquired range: sync once before overwriting any prior owner's device rows
-    } else {
-        size_t same = 0;
-        while (same < sv.imgs.size() && same < imgs.size() &&
-               sv.imgs[same].start == imgs[same].start && sv.imgs[same].n == imgs[same].n &&
-               sv.imgs[same].nx == imgs[same].nx && sv.imgs[same].ny == imgs[same].ny)
-            ++same;
-        int64_t diff_pos = cells;
-        if (same < sv.imgs.size()) diff_pos = std::min<int64_t>(diff_pos, sv.imgs[same].start);
-        if (same < imgs.size()) diff_pos = std::min<int64_t>(diff_pos, imgs[same].start);
-        if (diff_pos < sv.uploaded_to) {
-            sv.needs_sync = true;   // overwriting cells previously uploaded to device
-            sv.uploaded_to = diff_pos;
-        }
-        sv.dirty_from = std::min(sv.dirty_from, diff_pos);
     }
+    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
+    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
+    int64_t delta = 0, c = 0;
+    const auto text_to = [&](int64_t end) {
+        for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
+    };
+    for (const VisImg& im : imgs) {
+        text_to(im.start);
+        const int64_t p = im.start + delta;
+        const bool grid = im.grid();
+        for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
+            t[c * 3] = (int32_t) (grid ? p : p + j);
+            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
+            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        }
+        if (grid) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    text_to(cells);
+    const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
+    if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    bool ok = true;
+    {
+        const basalt::core::OnDevice on0(0);
+        ok = basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    for (auto& st : stages) {
+        const basalt::core::OnDevice on(st->dev);
+        ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    if (!ok) { e = "the image position upload failed"; return false; }
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
     ver.set_slot_rope_offset(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
-    return true;
-}
-
-bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
-    if (mrope_host.empty()) return true;
-    SlotVision& sv = vis_slot[(size_t) b];
-    if (sv.range == 0) return true;
-    const int64_t cells = mrope_cells();
-    const int64_t target = std::clamp<int64_t>(need_end, 0, cells);
-    const int64_t from = std::clamp<int64_t>(std::min(sv.dirty_from, sv.uploaded_to), 0, cells);
-    if (from >= target) return true;
-
-    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + (size_t) sv.range * (size_t) cells * 3;
-    int64_t delta = 0;
-    size_t idx = 0;
-    while (idx < sv.imgs.size() && (int64_t) sv.imgs[idx].start + sv.imgs[idx].n <= from) {
-        const VisImg& im = sv.imgs[idx++];
-        if (im.grid()) delta += std::max(im.nx, im.ny) - im.n;
-    }
-    int64_t c = from;
-    const auto text_to = [&](int64_t end) {
-        const int64_t stop = std::min(end, target);
-        for (; c < stop; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
-    };
-    for (; idx < sv.imgs.size() && c < target; ++idx) {
-        const VisImg& im = sv.imgs[idx];
-        text_to(im.start);
-        if (c >= target) break;
-        const int64_t p = im.start + delta;
-        const bool grid = im.grid();
-        const int64_t j0 = std::max<int64_t>(0, c - im.start);
-        const int64_t j_end = std::min<int64_t>(im.n, target - im.start);
-        for (int64_t j = j0; j < j_end; ++j, ++c) {
-            t[c * 3] = (int32_t) (grid ? p : p + j);
-            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
-            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
-        }
-        if (c >= (int64_t) im.start + im.n && grid) delta += std::max(im.nx, im.ny) - im.n;
-    }
-    text_to(target);
-
-    if (sv.needs_sync) {
-        {
-            const basalt::core::OnDevice on0(0);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        }
-        for (auto& st : stages) {
-            const basalt::core::OnDevice on(st->dev);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        }
-        sv.needs_sync = false;
-    }
-
-    const size_t off = ((size_t) sv.range * (size_t) cells + (size_t) from) * 3;
-    const size_t bytes = (size_t) (target - from) * 3 * sizeof(int32_t);
-    bool ok = true;
-    {
-        const basalt::core::OnDevice on0(0);
-        ok = (sync_upload
-                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
-                  : cudaMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, main_stream)) ==
-             cudaSuccess;
-    }
-    for (auto& st : stages) {
-        const basalt::core::OnDevice on(st->dev);
-        ok = ok &&
-             (sync_upload
-                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
-                  : cudaMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, st->stream)) ==
-                 cudaSuccess;
-    }
-    if (!ok) { e = "the image position upload failed"; return false; }
-    sv.dirty_from = target;
-    sv.uploaded_to = target;
     return true;
 }
 
@@ -239,7 +168,7 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 // ---- the encoder
 
 // The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
-// missing meanwhile, and vis_detach gives each its expert back from RAM.
+// missing meanwhile, and vis_detach gives each its expert back from RAM or the mapped experts file.
 bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
@@ -257,9 +186,10 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
     const uint64_t need = vis_enc.arena_bytes(tokens);
-    // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
-    // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
-    // numbers), so the floor is read over this card's rows alone.
+    // The room: prefer the main card's cache tail down to the first slot whose expert has no RAM copy (or the prompt
+    // path's loan), and fall back to the mapped experts file when the live cache holds the encode. A layer split keeps
+    // only its own layers in this cache (the others' host_res values are another cache's slot numbers), so the floor
+    // is read over this card's rows alone.
     std::vector<uint8_t> in_ram;
     if (srcp == &src && src.complement_ready()) {
         in_ram.resize(host_res.size());
@@ -272,13 +202,17 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     const size_t row1 = (size_t) std::max<int64_t>(0, p.le) * (size_t) g.n_expert;
     // The prompt path may hold no loan at all (a split's main card often keeps its own buffers), so `first` is -1 and
     // the whole tail down to the floor is lendable.
-    auto lendable = [&]() {
+    const bool file_refill = srcp == &src;
+    auto lendable = [&](bool allow_file) {
         const int64_t floor = basalt::program::image_lend_floor_rows(host_res, in_ram, p.cache->slots(), row0, row1);
-        const int64_t lend_first = p.first >= 0 ? p.first : p.cache->slots();
-        return p.cache->slots() - std::min<int64_t>(floor, lend_first);
+        return basalt::program::image_lend_room(p.cache->slots(), floor, p.first, allow_file);
     };
-    int64_t k = serve_loans::cache_slots_for(*p.cache, need), room = lendable();
-    if (k > room && kv_floor > 0 && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
+    auto need_kv_giveback = [&](int64_t need_slots, int64_t ram_room) {
+        return basalt::program::image_kv_giveback_needed(need_slots, p.cache->slots(), ram_room, host_res, in_ram,
+                                                         row0, row1, file_refill);
+    };
+    int64_t k = serve_loans::cache_slots_for(*p.cache, need), room = lendable(false);
+    if (need_kv_giveback(k, room) && kv_floor > 0 && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
         // The encoder is on CUDA0. Return only the backing beyond its sessions' live cells, then regrow
         // the cache after each trim so there is no need to touch a different card's KV or evict a conversation.
         std::vector<basalt::program::KvHold> holds;
@@ -297,14 +231,15 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
             given += holds[(size_t) b].backed - basalt::core::session_kv_cells(s);
             // Per-expert slot sizes can vary, so both room and the required slot count depend on the live tail.
             k = serve_loans::cache_slots_for(*p.cache, need);
-            room = lendable();
-            if (k <= room) break;
+            room = lendable(false);
+            if (!need_kv_giveback(k, room)) break;
         }
         if (given > 0)
             basalt::log::info("basalt serve", "image encoder: %lld spare KV cells given back for the encode", (long long) given);
     }
-    if (k <= 0 || k > room) {
-        e = image_lend_refusal(k, room, need, p.cache->slots(), p.cache->bytes());
+    const int64_t usable = file_refill ? lendable(true) : room;
+    if (k <= 0 || k > usable) {
+        e = image_lend_refusal(k, usable, need, p.cache->slots(), p.cache->bytes());
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);
@@ -327,7 +262,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM, in the same slots, then the table goes up again
+// the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
 void Engine::vis_detach() {
     if (pf_parts.empty()) return;
     // the refill targets the main card's cache: its own device must be current while the copies are queued
@@ -338,7 +273,7 @@ void Engine::vis_detach() {
     std::string e;
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
         if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
             basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
             return;
@@ -395,8 +330,8 @@ void Session::images_done() {
     e_.vis_kv_holds.clear();
 }
 
-Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
-    clear_drawn();
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
+                                   const basalt::model::PrefillCallbacks&) {
     reading_ = true;
     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
 }

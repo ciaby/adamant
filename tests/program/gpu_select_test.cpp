@@ -66,9 +66,15 @@ static std::string cards(const GpuChoice& c) {
 
 int main() {
     // The capability gate shared with the runtime.
+#if BASALT_CUDA_CC == 120
+    static_assert(basalt::cuda_target::supports(12, 0) == (BASALT_CUDA_CC == 120));
+    static_assert(!basalt::cuda_target::supports(8, 9));
+    static_assert(!basalt::cuda_target::supports(8, 6));
+#else
     static_assert(basalt::cuda_target::supports(8, 9));
     static_assert(basalt::cuda_target::supports(8, 6));
-    static_assert(!basalt::cuda_target::supports(12, 0));
+    static_assert(basalt::cuda_target::supports(12, 0) == (BASALT_CUDA_CC == 120));
+#endif
 
     // --plan-reclaim-mib: CARD:MIB pairs by --gpu number, in bytes; the card each names, else 0
     {
@@ -191,13 +197,20 @@ int main() {
         GpuModes peer{2, 0, 0, false};
         GpuModes peer_ada{2, 0, 0, true};
         CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", none, v),
-                  "gpu-mode peer: Qwen3.8-Flash-Next does not run it; it runs ");
+                  "gpu-mode peer: Qwen3.8-Flash-Next does not run it; it runs on one card");
         CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", peer, v),
                   "gpu-mode peer: GPU 1 (b) is sm_89; Qwen3.8-Flash-Next runs peer on sm_89 or sm_86 cards");
         CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", peer_ada, v), "");
         GpuModes one{1, 0, 0, false};
         CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Qwen3.8-Flash-Next", one, v),
                   "gpu-mode split: Qwen3.8-Flash-Next does not run it; it runs peer");
+        const GpuModes gemma{0, 0, 0};
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Gemma-4-31B", gemma),
+                  "gpu-mode split: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Gemma-4-31B", gemma),
+                  "gpu-mode peer: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Gemma-4-31B", gemma),
+                  "gpu-mode tensor: Gemma-4-31B does not run it; it runs on one card");
     }
 
     // No card list: numbers pass as given, all and auto cannot run.

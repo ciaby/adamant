@@ -212,5 +212,3 @@ The gate is not complete. Kernel parity and memory, race, initialization and
 synchronization checks pass on sm_89, and the end-to-end quality result against the BF16
 reference is established above — the first full-suite measurement, with no paired pre-merge
 baseline against this reference yet. MTP on/off checks and performance claims remain open.
-The development measurements taken so far, with their power limit and configuration, are
-in the [Strata comparison](../benchmarks/strata-comparison.md).
