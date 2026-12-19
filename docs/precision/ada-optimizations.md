@@ -206,7 +206,53 @@ local BF16 Mistral 5 quality reference; the Ada path's rounding is unchanged fro
 
 ## Step 3: Qwen4exp Ada decode path
 
-Pending.
+The deployed Qwen4-35B-A3B IQ3_S pack failed to load after upstream began accepting BF16 (GGUF type 30) in the
+native MMVQ capability check: `NativeDense` tried to override the pack's exact `blk.*.attn_k/v.weight` matrices, whose
+canonical dense rows are BF16 and already resident. `NativeDense` now leaves BF16 GGUF matrices to those canonical
+rows (`served_type` excludes type 30); `native_dense_ple_key_test` adds a BF16 source K projection with a BF16
+canonical row and checks it stays resident while quantized tensors still go native.
+
+The 2048-wide Qwen4 output head is Q6_K, but the wide-head kernels only accepted `n_in` 2560 (and 5120 for the
+two-stage verify head), so the head fell back to the generic Q6_K MMVQ path. `q6k_head.cu` now instantiates the exact
+(bitwise-equal to `native_mmvq` type 14) wide head for `n_in` 2048 as well as 2560, and `q6k_vhead.cu` accepts 8 Q6_K
+blocks per row as well as 10 and 20. The two-stage head's quad-to-warp mapping is generalized (4 warps x 4 quads for
+BPR 8, 4 x 5 for BPR 10, 8 x 5 for BPR 20), with the same disjoint-chunk thresholds, width-invariant columns and
+exact rescoring of rows at or above each column's threshold. `NativeHead` now plans, uploads and packs the 2-bit copy
+for the 2048-wide head too (151.6 MiB on IQ3_S); the verify window's Q6_K head uses `q6k_vhead`, and exact fallback
+calls use `q6k_head_mmvq`.
+
+Micro (`q6k_head_parity` / `q6k_vhead_parity`, RTX 4070 SUPER 12 GB, 220 W):
+the exact head is bitwise equal to `native_mmvq` at 248320 rows x 2048 for 1..8 columns; at the head's shape its
+full-weight read is equal/slower at 2-4 columns and faster at 5-8 (`ncols 7`: 1439 -> 967 us, 1.49x; `ncols 8`:
+1613 -> 993 us, 1.62x). The two-stage head at 248320 x 2048 (cold 256 MiB flush, synthetic rows scaled to a head's
+logit spread):
+
+| Columns | `native_mmvq` | `q6k_vhead` | Speedup |
+| ---: | ---: | ---: | ---: |
+| 2 | 963 us | 392 us | 2.45x |
+| 3 | 969 us | 397 us | 2.44x |
+| 4 | 1000 us | 405 us | 2.47x |
+| 5 | 1135 us | 414 us | 2.74x |
+| 6 | 1312 us | 421 us | 3.12x |
+| 7 | 1467 us | 430 us | 3.41x |
+| 8 | 1639 us | 435 us | 3.77x |
+
+`q6k_vhead_parity` now checks `n_in 2048` too (`q6k_vhead_2048_parity`, 1..64 columns, spread/flat, width invariance and
+`col_from`), and `q6k_head_2048_parity` checks the exact head bitwise. In the decode node trace (three 256-token
+requests, same pack/config) the verify head's old Q6_K MMVQ calls totaled about 266 ms per trace (the fixed 7-column
+DFlash 2 drafter head, 240 calls at 1.36 ms, remains on the generic path in this step); the new `q6k_vscore` 2-bit
+pass totaled 89.8 ms (265 calls) and exact rescoring 21.0 ms. Per verify window that is roughly 1.04 -> 0.42 ms of
+head time. The 151.6 MiB proxy reduces the automatic expert cache on the 12 GiB IQ3_S config from 6844 to 6720 slots
+(8.12 -> 7.97 GiB; 124 slots), with hit rates nearly unchanged (97.20% vs 97.20% conv, 99.14% vs 99.03% struct,
+98.09% vs 97.73% prose). Paired end-to-end A/B runs on this shared host were noisy because CPU-pool misses wait on
+host scheduling; at matched window widths the verify window fell by about 0.2-0.5 ms, with T=8 the clearest case.
+
+Quality: numerics change for rows below the two-stage head's exact-rescore threshold (the top rows and argmax are
+still exact; lower logits are approximated by the 2-bit fit, as on the 2560-wide head). On the BF16 smoke reference
+(10 conversations, 4861 rows, max-context 5120, `basalt-bench --quality ref_smoke_assistant.safetensors`) the same
+IQ3_S pack reads KLD 0.0963 +/- 0.0289, top-1 93.33 +/- 1.68%, PPL ratio 1.0813 +/- 0.0303 with the new head, against
+0.0982 +/- 0.0299, 93.07 +/- 1.75%, 1.0827 +/- 0.0289 for the paired pre-change binary (separate runs, same host).
+The exact `q6k_head` path is bitwise equal to `native_mmvq`; `q6k_vhead_parity` and `q6k_head_parity` pass on sm_89.
 
 ## Step 4: Drafting and serving tuning
 

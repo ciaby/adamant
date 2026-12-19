@@ -1,9 +1,8 @@
 // tests/models/qwen4exp/kernels/q6k_head_parity.cpp - q6k_head_mmvq against native_mmvq (Q6_K, the exact layout), bitwise, on random
-// Q6_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.  Last, the draft
-// head read through a row map (rows of the whole head) against the same rows gathered into a copy, bitwise: the 2-bit
-// copy, the two-stage argmax, the one-column head, and the copy's 2..8-column head against the row map one column at a
-// time.
-//   q6k_head_parity [rows] [iters]
+// Q6_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.  Last (n_in 2560 only),
+// the draft head read through a row map (rows of the whole head) against the same rows gathered into a copy, bitwise: the 2-bit
+// copy, the two-stage argmax, the one-column head, and the copy's 2..8-column head against the row map one column at a time.
+//   q6k_head_parity [rows] [iters] [n_in]
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -33,7 +32,11 @@ void ck(cudaError_t e, const char* w) {
 int main(int argc, char** argv) {
     const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
-    const int n_in = 2560, MT = 8, blk = 210, bpr = n_in / 256;
+    const int n_in = argc > 3 ? std::atoi(argv[3]) : 2560, MT = 8, blk = 210, bpr = n_in / 256;
+    if (!k::q6k_head_supported(n_in, 1)) {
+        std::fprintf(stderr, "unsupported shape n_in=%d\n", n_in);
+        return 2;
+    }
     const size_t wbytes = (size_t) rows * bpr * blk;
     std::mt19937 rng(5);
     std::vector<uint8_t> hw(wbytes);
@@ -94,6 +97,10 @@ int main(int argc, char** argv) {
         std::printf("ncols %d: %s (%zu of %zu differ) | native_mmvq %7.1f us %6.0f GB/s | q6k_head %7.1f us %6.0f GB/s | %.2fx\n",
                     nc, bad ? "FAIL" : "bitwise", bad, a.size(), u0, wbytes / u0 / 1e3, u1, wbytes / u1 / 1e3, u0 / u1);
         if (bad) fail = 1;
+    }
+    if (n_in != 2560) {
+        std::printf("%s\n", fail ? "q6k_head_parity: FAIL" : "q6k_head_parity: OK (bitwise)");
+        return fail;
     }
     // the fused argmax + probability (one column) against the logits' argmax and row_top_prob's probability
     {
