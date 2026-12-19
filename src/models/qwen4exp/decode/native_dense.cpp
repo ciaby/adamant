@@ -39,6 +39,11 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
+// Only the source's quantized matrices are served as native overrides; a BF16 GGUF matrix is the resident BF16 row
+// the canonical dense pool already holds (the QSA K/V projections in a pack that leaves them exact).
+bool served_type(int type) {
+    return type != 30 && basalt::kernels::native_mmvq_supported(type);
+}
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -56,7 +61,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         for (const auto& path : shards) {
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && basalt::kernels::native_mmvq_supported(tensor.type) &&
+                if (eligible(tensor, include_ple_key) && served_type(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
@@ -81,7 +86,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name) || g_elsewhere.count(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
-                if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
+                if (!served_type(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
                 out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
@@ -104,7 +109,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || g_elsewhere.count(tensor.name) ||
-                    !basalt::kernels::native_mmvq_supported(tensor.type) ||
+                    !served_type(tensor.type) ||
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
@@ -259,7 +264,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
+                if (!served_type(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||

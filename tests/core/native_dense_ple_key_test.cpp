@@ -159,7 +159,33 @@ int main() {
         check(l.dense.tensor_count() == 2, "two native matrices");
     }
 
-    std::printf("3. index_code_bits edge cases\n");
+    std::printf("3. BF16 source K projection with a BF16 canonical row stays resident\n");
+    {
+        const std::string attn_k = "blk.3.attn_k.weight";
+        const fs::path pack = tmp.path / "bf16kv";
+        fs::create_directories(pack);
+        const uint64_t bytes = NE0 * NE1 * 2;
+        std::string idx = "# align 256 pool " + std::to_string(256 + bytes) + " tensors 2\n";
+        idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += attn_k + " 0 4 0 " + std::to_string(bytes) + " 256 " + std::to_string(bytes) + " 256 4 0 0 1 0 0 0 0 0 0 0\n";
+        std::ofstream(pack / "index.txt", std::ios::binary) << idx;
+        std::vector<char> buf(bytes);
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = (char) fixture::pattern(11, i);
+        std::ofstream(pack / "dense.bin", std::ios::binary).write(buf.data(), (std::streamsize) buf.size());
+        const std::string shard = (tmp.path / "bf16kv.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {attn_k, {NE0, NE1}, 30, 2}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, "the dense index loads " + l.err);
+        check(!l.skip.count(attn_k) && l.skip.count(QKV), "the BF16 K projection is not skipped, qkv is");
+        const auto* k = l.wt.find(attn_k);
+        check(k && k->resident && k->data && !k->quantized() && !k->native_data, "the K projection is resident BF16, no native override");
+        const auto* q = l.wt.find(QKV);
+        check(q && q->native_data && q->native_type == 8, "qkv still served natively");
+        check(l.dense.tensor_count() == 1, "one native matrix");
+    }
+
+    std::printf("4. index_code_bits edge cases\n");
     {
         int bits = 0;
         std::string err;
