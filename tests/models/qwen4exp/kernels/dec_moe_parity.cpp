@@ -215,12 +215,13 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
-            {   // groups past the rows a tile holds (the persistent kernel runs them in tiles), up to a group of 64
+            {   // groups up to what the persistent kernel stages at once: kVerifyDmMaxT entries, one per token
+                // (the peer window's bound); wider groups are unreachable from an engine plan
                 Groups W;
-                const int wsizes[] = {13, 16, 25, 32, 40, 64};
+                const int wsizes[] = {K::kVerifyDmMaxT - 3, K::kVerifyDmMaxT - 2, K::kVerifyDmMaxT - 1, K::kVerifyDmMaxT};
                 int we = 0;
                 std::vector<int> wrows;
-                for (int g = 0; g < 6; ++g) {
+                for (int g = 0; g < 4; ++g) {
                     W.ptr.push_back((unsigned long long) (dv[d].blob + (size_t) ((g * 7 + 2) % NX) * L.bytes));
                     W.start.push_back(we);
                     for (int j = 0; j < wsizes[g]; ++j, ++we) {
