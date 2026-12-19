@@ -947,6 +947,92 @@ void test_head_screen() {
 }
 
 
+// Prompt-width MXFP8 product (native_mxfp8_prompt_mmvq) on sm_89: random block_mxfp8 weights and
+// MXFP8 activation planes against an FP64 reference over the same codes, and the relu2 epilogue's decoded
+// values against the squared ReLU of the plain product's rows (within E4M3's block quantization step).
+void test_mxfp8_prompt() {
+#if BASALT_CUDA_CC >= 89
+    constexpr int R = 37, N = 320, K = 384;
+    std::mt19937 rng(17);
+    const int nblk = N * (K / 128);
+    std::vector<uint8_t> w((size_t) nblk * 132);
+    for (int b = 0; b < nblk; ++b) {
+        for (int s = 0; s < 4; ++s) w[(size_t) b * 132 + s] = (uint8_t) (118 + rng() % 8);
+        for (int k = 0; k < 128; ++k) {
+            uint8_t c = (uint8_t) rng();
+            if ((c & 0x7f) == 0x7f) c = 0x38;
+            w[(size_t) b * 132 + 4 + k] = c;
+        }
+    }
+    const size_t aoff = ((size_t) R * K + 15) & ~(size_t) 15;
+    std::vector<uint8_t> a(aoff + (size_t) R * (K / 32));
+    for (int r = 0; r < R; ++r) {
+        for (int k = 0; k < K; ++k) {
+            uint8_t c = (uint8_t) rng();
+            if ((c & 0x7f) == 0x7f) c = 0x38;
+            a[(size_t) r * K + k] = c;
+        }
+        for (int b = 0; b < K / 32; ++b) a[aoff + (size_t) r * (K / 32) + b] = (uint8_t) (124 + rng() % 7);
+    }
+    auto e4m3 = [](uint8_t c) {
+        const int sg = c >> 7, e = (c >> 3) & 15, m = c & 7;
+        const double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+        return sg ? -v : v;
+    };
+    auto ue8m0 = [](uint8_t u) { return u == 255 ? 0.0 : std::ldexp(1.0, (int) u - 127); };
+    uint8_t *dw = dev(w), *da = dev(a);
+    float* dy = zeros<float>((size_t) R * N);
+    basalt::kernels::native_mxfp8_prompt_mmvq(dw, da, dy, K, N, R, nullptr);
+    cudaDeviceSynchronize();
+    const auto y = host(dy, (size_t) R * N);
+    double max_mag_rel = 0.0;
+    int non_finite = 0;
+    for (int tr = 0; tr < R; ++tr)
+        for (int wr = 0; wr < N; ++wr) {
+            double ref = 0.0, mag = 0.0;
+            for (int b = 0; b < K / 128; ++b)
+                for (int sb = 0; sb < 4; ++sb) {
+                    double part = 0.0, pmag = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        const double t = e4m3(a[(size_t) tr * K + b * 128 + sb * 32 + k]) *
+                                         e4m3(w[((size_t) wr * (K / 128) + b) * 132 + 4 + sb * 32 + k]);
+                        part += t;
+                        pmag += std::fabs(t);
+                    }
+                    const double sc = ue8m0(a[aoff + (size_t) tr * (K / 32) + b * 4 + sb]) *
+                                      ue8m0(w[((size_t) wr * (K / 128) + b) * 132 + sb]);
+                    ref += part * sc;
+                    mag += pmag * sc;
+                }
+            const double got = (double) y[(size_t) tr * N + wr];
+            const double rel = std::fabs(got - ref) / std::max(1e-30, mag);
+            if (!std::isfinite(got) || !std::isfinite(rel)) ++non_finite;
+            else max_mag_rel = std::max(max_mag_rel, rel);
+        }
+    const int n = N, rows = R;
+    const int64_t n_out = n;
+    uint8_t* dr2 = zeros<uint8_t>((size_t) ((rows * n_out + 15) & ~int64_t(15)) + (size_t) rows * (n_out / 32));
+    basalt::kernels::native_mxfp8_prompt_relu2_mmvq(dw, da, dr2, K, n, rows, 16.f, nullptr);
+    cudaDeviceSynchronize();
+    const size_t roff = ((size_t) rows * n_out + 15) & ~(size_t) 15;
+    const auto r2 = host(dr2, roff + (size_t) rows * (n_out / 32));
+    double rmax = 0.0;
+    for (int tr = 0; tr < rows; ++tr)
+        for (int wr = 0; wr < n; ++wr) {
+            float v = 16.f * std::tanh(y[(size_t) tr * n + wr] / 16.f);
+            v = std::max(v, 0.f);
+            const double ref = (double) v * (double) v;
+            const double got = e4m3(r2[(size_t) tr * n_out + wr]) *
+                               ue8m0(r2[roff + (size_t) tr * (n_out / 32) + wr / 32]);
+            rmax = std::max(rmax, std::fabs(got - ref) / std::max(1.0, std::fabs(ref)));
+        }
+    expect(non_finite == 0 && max_mag_rel < 1e-3, "mxfp8 prompt product vs fp64");
+    expect(rmax < 0.09, "mxfp8 prompt relu2 planes");
+    std::printf("mxfp8 prompt: max_rel=%.3e, relu2 max_rel=%.3e\n", max_mag_rel, rmax);
+    for (void* q : {(void*) dw, (void*) da, (void*) dy, (void*) dr2}) cudaFree(q);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -963,6 +1049,7 @@ int main() {
         test_topk_split();
         test_vision();
         test_head_screen();
+        test_mxfp8_prompt();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

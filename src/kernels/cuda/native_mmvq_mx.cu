@@ -296,7 +296,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
     pdl_wait();
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
-                                             (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
+                                             (int) blockIdx.y * RPB, (int) blockIdx.x * 8 * CT, (int) threadIdx.x,
                                              s_part);
 }
 
@@ -364,7 +364,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const int row_blocks = n_out / kRowsPerBlock;
     const int y_tiles = (ncols + 8 * ct - 1) / (8 * ct);
     const int nb = n_in / 32;
-    const dim3 grid((unsigned) row_blocks, (unsigned) y_tiles);
+    const dim3 grid((unsigned) y_tiles, (unsigned) row_blocks);
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -498,6 +498,146 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 grouped MMVQ launch: ") + cudaGetErrorString(e));
 }
 
+// ---- prompt-width MXFP8 on sm_89's plain e4m3 tensor cores ---------------------------------------------------------
+// Tile: 32 tokens x 128 weight rows per CTA, eight warps (two 16-token halves, four 32-row quarters). Each 128-K stage
+// stages the MXFP8 activation codes/scales and the block_mxfp8 weight codes/scales in shared memory; each k32 MMA is
+// multiplied by its block's two UE8M0 scales and added in fp32. This replaces the q8_1 fallback's f16 MMA on prompt
+// widths, where weights are reused across the CTA's tokens.
+#if BASALT_CUDA_CC >= 89
+__device__ __forceinline__ void mma_e4m3_f32(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+constexpr int kPromptTokens = 32, kPromptRows = 128;
+constexpr int kPromptStride = 132;   // 128 codes + 4 bytes of padding: rows spread across banks
+
+template <bool RELU2>
+__global__ void __launch_bounds__(256) mxfp8_prompt_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ A,
+                                                          float* __restrict__ Y, uint8_t* __restrict__ R2, int n_in,
+                                                          int n_out, int ncols, float cap) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int warp_m = warp >> 2, warp_n = warp & 3;
+    const int g = lane >> 2, t = lane & 3;
+    const int tok0 = (int) blockIdx.x * kPromptTokens, row0 = (int) blockIdx.y * kPromptRows;
+    const int tbase = warp_m * 16, wbase = warp_n * 32;
+    const int nkt = n_in / 128;
+    const size_t a_scale_off = ((size_t) ncols * (size_t) n_in + 15) & ~(size_t) 15;
+    const uint8_t* a_codes = A;
+    const uint8_t* a_scales = A + a_scale_off;
+    __shared__ __align__(16) uint8_t sa[kPromptTokens][kPromptStride];
+    __shared__ __align__(16) uint8_t sw[kPromptRows][kPromptStride];
+    __shared__ uint32_t sas[kPromptTokens];
+    __shared__ uint32_t sws[kPromptRows];
+    float acc[4][4] = {};
+    for (int kt = 0; kt < nkt; ++kt) {
+        // 32 tokens x 32 code words
+        for (int i = tid; i < kPromptTokens * 32; i += 256) {
+            const int r = i >> 5, w = i & 31, tr = tok0 + r;
+            const uint32_t v = tr < ncols ? *reinterpret_cast<const uint32_t*>(a_codes + (size_t) tr * n_in + kt * 128 + 4 * w) : 0u;
+            *reinterpret_cast<uint32_t*>(&sa[r][4 * w]) = v;
+        }
+        if (tid < kPromptTokens) {
+            const int tr = tok0 + tid;
+            sas[tid] = tr < ncols ? *reinterpret_cast<const uint32_t*>(a_scales + (size_t) tr * (n_in >> 5) + kt * 4) : 0u;
+        }
+        // 128 weight rows x 33 words: the scale word then 128 code bytes
+        for (int i = tid; i < kPromptRows * 33; i += 256) {
+            const int r = i / 33, c = i - r * 33, wr = row0 + r;
+            uint32_t v = 0u;
+            if (wr < n_out)
+                v = *reinterpret_cast<const uint32_t*>(W + ((size_t) wr * nkt + kt) * 132 + 4 * c);
+            if (c == 0)
+                sws[r] = v;
+            else
+                *reinterpret_cast<uint32_t*>(&sw[r][4 * (c - 1)]) = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sa[tbase + g][ks * 32 + 4 * t]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sa[tbase + g + 8][ks * 32 + 4 * t]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sa[tbase + g][ks * 32 + 16 + 4 * t]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sa[tbase + g + 8][ks * 32 + 16 + 4 * t]);
+            const float as0 = mxmma::ue8m0_f32((sas[tbase + g] >> (8 * ks)) & 0xffu);
+            const float as1 = mxmma::ue8m0_f32((sas[tbase + g + 8] >> (8 * ks)) & 0xffu);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int wrow = wbase + j * 8 + g;
+                const uint8_t* wr = sw[wrow];
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(wr + ks * 32 + 4 * t);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(wr + ks * 32 + 16 + 4 * t);
+                float c[4] = {0.f, 0.f, 0.f, 0.f};
+                mma_e4m3_f32(c, a, b0, b1);
+                const int wc0 = wbase + j * 8 + 2 * t, wc1 = wc0 + 1;
+                const float bs0 = mxmma::ue8m0_f32((sws[wc0] >> (8 * ks)) & 0xffu);
+                const float bs1 = mxmma::ue8m0_f32((sws[wc1] >> (8 * ks)) & 0xffu);
+                acc[j][0] = __fmaf_rn(as0 * bs0, c[0], acc[j][0]);
+                acc[j][1] = __fmaf_rn(as0 * bs1, c[1], acc[j][1]);
+                acc[j][2] = __fmaf_rn(as1 * bs0, c[2], acc[j][2]);
+                acc[j][3] = __fmaf_rn(as1 * bs1, c[3], acc[j][3]);
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr (!RELU2) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int tr = tok0 + tbase + g + 8 * half;
+            if (tr >= ncols) continue;
+            float* yr = Y + (size_t) tr * n_out + row0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int w0 = wbase + j * 8 + 2 * t;
+                if (w0 < n_out) yr[w0] = acc[j][2 * half];
+                if (w0 + 1 < n_out) yr[w0 + 1] = acc[j][2 * half + 1];
+            }
+        }
+    } else {
+        const size_t r_scale_off = ((size_t) ncols * (size_t) n_out + 15) & ~(size_t) 15;
+        uint8_t* codes = R2;
+        uint8_t* scales = R2 + r_scale_off;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int tr = tok0 + tbase + g + 8 * half;
+            const bool live = tr < ncols && row0 + wbase < n_out;
+            float v[8];
+            float amax = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float yv = acc[j][2 * half + e];
+                    const float cval = fmaxf(cap * tanhf(yv / cap), 0.f);
+                    v[2 * j + e] = cval * cval;
+                    amax = fmaxf(amax, v[2 * j + e]);
+                }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            if (!live) continue;
+            uint8_t sb = 0u;
+            float inv = 0.f;
+            if (amax > 0.f) {
+                const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+                e = max(-127, min(127, e));
+                sb = (uint8_t) (e + 127);
+                inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+            }
+            uint8_t* row = codes + (size_t) tr * n_out + row0 + wbase + 2 * t;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                *reinterpret_cast<uint16_t*>(row + j * 8) = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                    make_float2(v[2 * j] * inv, v[2 * j + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+            if (t == 0) scales[(size_t) tr * (n_out >> 5) + (row0 + wbase) / 32] = sb;
+        }
+    }
+}
+#endif
 }  // namespace
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -520,6 +660,49 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
         throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
     launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (cudaStream_t) stream,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+}
+
+#if BASALT_CUDA_CC >= 89
+static void launch_prompt_mxfp8(const void* weights, const void* act, float* y, void* r2, int n_in, int n_out, int ncols,
+                                float cap, bool relu2, void* stream) {
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* a = static_cast<const uint8_t*>(act);
+    const dim3 grid((unsigned) ((ncols + kPromptTokens - 1) / kPromptTokens),
+                    (unsigned) ((n_out + kPromptRows - 1) / kPromptRows));
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (relu2)
+        launch_pdl(mxfp8_prompt_kernel<true>, grid, dim3(256), 0, s, w, a, y, static_cast<uint8_t*>(r2), n_in, n_out, ncols, cap);
+    else
+        launch_pdl(mxfp8_prompt_kernel<false>, grid, dim3(256), 0, s, w, a, y, static_cast<uint8_t*>(r2), n_in, n_out, ncols, cap);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("native MXFP8 prompt product launch: ") + cudaGetErrorString(e));
+}
+#endif
+
+void native_mxfp8_prompt_mmvq(const void* weights, const void* act, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if BASALT_CUDA_CC < 89
+    (void) weights; (void) act; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    throw std::invalid_argument("native MXFP8 prompt product requires compute capability 8.9");
+#else
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 16 != 0 || ncols <= 0)
+        throw std::invalid_argument("native MXFP8 prompt product: n_in a positive multiple of 128, n_out of 16, ncols > 0");
+    if (!weights || !act || !y) throw std::invalid_argument("native MXFP8 prompt product: null pointer");
+    launch_prompt_mxfp8(weights, act, y, nullptr, n_in, n_out, ncols, 0.f, false, stream);
+#endif
+}
+
+void native_mxfp8_prompt_relu2_mmvq(const void* weights, const void* act, void* relu2_act, int n_in, int n_out, int ncols,
+                                    float cap, void* stream) {
+#if BASALT_CUDA_CC < 89
+    (void) weights; (void) act; (void) relu2_act; (void) n_in; (void) n_out; (void) ncols; (void) cap; (void) stream;
+    throw std::invalid_argument("native MXFP8 prompt product requires compute capability 8.9");
+#else
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 32 != 0 || ncols <= 0 || !(cap > 0.0f))
+        throw std::invalid_argument("native MXFP8 prompt relu2: n_in a positive multiple of 128, n_out of 32, ncols > 0, cap > 0");
+    if (!weights || !act || !relu2_act) throw std::invalid_argument("native MXFP8 prompt relu2: null pointer");
+    launch_prompt_mxfp8(weights, act, nullptr, relu2_act, n_in, n_out, ncols, cap, true, stream);
+#endif
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {

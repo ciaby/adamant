@@ -176,6 +176,11 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += mx::act_bytes(R, wide);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
+#elif BASALT_CUDA_CC >= 89
+    sum += mx::act_bytes(R, wide);           // the MXFP8 input planes
+    sum += mx::act_bytes(R, up_wide());      // the MLP's H planes
+    sum += ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);   // the experts' MMQ buffers
+    sum += mmq::q8_bytes(R, LT);
 #else
     sum += (uint64_t) R * bk::native_q8_1_bytes((int) std::max(wide, up_wide()), 1);   // the products' inputs and the MLP's H codes: R columns of one column's bytes
     sum += ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);
@@ -203,6 +208,7 @@ cudaError_t PromptPath::alloc_all() {
     const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
     [[maybe_unused]] const int64_t F = g.n_ff_exp;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
+    const int64_t PH = std::max(P, (int64_t) (g.n_ff + F - 1) / F * R);   // the H planes hold an MLP's [R][n_ff] too
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
 #if BASALT_CUDA_CC >= 120
@@ -213,9 +219,17 @@ cudaError_t PromptPath::alloc_all() {
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
+#elif BASALT_CUDA_CC >= 89
+    xq_ = a(mx::act_bytes(R, wide));
+    eb_.xq_h = a(mx::act_bytes(R, up_wide()));
+    eb_.sort_scr = a(bk::moe_sort_scratch((int) PH, g.n_expert));
+    eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    eb_.tok = (int32_t*) a((size_t) PH * 4), eb_.dst = (int32_t*) a((size_t) PH * 4), eb_.exp = (int32_t*) a((size_t) PH * 4);
+    eb_.xq_g = a(mmq::q8_bytes(PH, LT));
+    eb_.hf = (float*) a((size_t) PH * F * 4);
+    eb_.hq = a(mmq::q8_bytes(PH, F));
 #else
     xq_ = a((size_t) R * bk::native_q8_1_bytes((int) std::max(wide, up_wide()), 1));   // the products' inputs and the MLP's H codes
-    const int64_t PH = std::max(P, (int64_t) (g.n_ff + F - 1) / F * R);   // the H planes hold an MLP's [R][n_ff] too
     eb_.sort_scr = a(bk::moe_sort_scratch((int) PH, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) PH * 4), eb_.dst = (int32_t*) a((size_t) PH * 4), eb_.exp = (int32_t*) a((size_t) PH * 4);
@@ -226,6 +240,8 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
 #if BASALT_CUDA_CC >= 120
     xq_lat_ = a(mx::act_bytes(R, LT));
+#elif BASALT_CUDA_CC >= 89
+    xq_lat_ = a(mmq::q8_bytes(R, LT));
 #else
     xq_lat_ = a(mmq::q8_bytes(R, LT));
     hf_ = (float*) a((size_t) R * up_wide() * 4);
@@ -568,6 +584,9 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     p.dst = y;
     p.ld_dst = m.rows;
     mx::run(p, st);
+#elif BASALT_CUDA_CC >= 89
+    mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+    bk::native_mxfp8_prompt_mmvq(m.w, xq_, y, (int) m.K, (int) m.rows, rows, st);
 #else
     quantize_q8_1(x, xq_, m.K, rows, st);
     bk::native_mxfp8_mmvq(m.w, xq_, y, (int) m.K, (int) m.rows, rows, st);
@@ -587,6 +606,10 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
+#elif BASALT_CUDA_CC >= 89
+    mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
+    bk::native_mxfp8_prompt_relu2_mmvq(up.w, xq_, eb_.xq_h, (int) up.K, (int) up.rows, rows, m_.geo().clamp, st);
+    bk::native_mxfp8_prompt_mmvq(down.w, eb_.xq_h, y, (int) down.K, (int) down.rows, rows, st);
 #else
     quantize_q8_1(x, xq_, up.K, rows, st);
     bk::native_mxfp8_mmvq(up.w, xq_, hf_, (int) up.K, (int) up.rows, rows, st);

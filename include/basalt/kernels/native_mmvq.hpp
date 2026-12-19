@@ -184,6 +184,16 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
 /// be valid row indices (their logits are written too); cap a multiple of 16.
 void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
                             int ncols, float* y, void* stream);
+/// Prompt-width MXFP8 (type 46) product on sm_89's plain e4m3 tensor cores: `act` is MXFP8 planes (E4M3 codes
+/// [ncols][n_in], then UE8M0 scales [ncols][n_in/32] padded to 16 bytes, prefill::mxfp8::act_bytes layout), the
+/// weights a block_mxfp8 matrix [n_out][n_in]. Each 32-value block's scaled fp32 partial is accumulated in fp32.
+/// n_in a multiple of 128, n_out a multiple of 16; ncols > 0.  On targets without the e4m3 MMA it throws.
+void native_mxfp8_prompt_mmvq(const void* weights, const void* act, float* y, int n_in, int n_out, int ncols, void* stream);
+/// As native_mxfp8_prompt_mmvq, but outputs the squared-ReLU of each row (cap*tanh(y/cap), clamped at 0, squared)
+/// as MXFP8 planes in `relu2_act` (prefill::mxfp8::act_bytes(ncols, n_out) bytes), in the layout
+/// quantize_tokens produces; n_out a multiple of 32.
+void native_mxfp8_prompt_relu2_mmvq(const void* weights, const void* act, void* relu2_act, int n_in, int n_out, int ncols,
+                                    float cap, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;

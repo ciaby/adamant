@@ -78,7 +78,31 @@ page's stated rounding remain the quality evidence.
 
 ### 1b. Mistral 5 MXFP8 prompt projections
 
-Pending.
+Change: on sm_89 the prompt path's dense MXFP8 products (`PromptPath::mx8` and `mlp`) now use
+`native_mxfp8_prompt_mmvq` / `native_mxfp8_prompt_relu2_mmvq` in `src/kernels/cuda/native_mmvq_mx.cu`:
+activations are quantized to MXFP8 planes with `prefill::mxfp8::quantize_tokens`, a 32-token x 128-row
+CTA stages 128-K blocks and runs plain `mma.sync...e4m3` per 32-value block, scaling each partial by its two
+UE8M0 block scales and accumulating in FP32. The squared ReLU is fused into the up product's epilogue and
+writes H's MXFP8 planes, removing the FP32 H pass and `relu2_q8_1` from the dense MLP. The q8_1 fallback stays
+for sm_86 and decode windows; its launch grid order was also swapped to reuse weights across token tiles
+(bitwise-identical FNV hashes: `m5_mx_bench` 4096 columns, 14.11 -> 19.86 TFLOP/s on `18432x3072`,
+16.17 -> 19.72 on `3072x4096`).
+
+| Measurement | Baseline | Step 1a | Step 1b |
+| --- | ---: | ---: | ---: |
+| Mistral 5 pp4096 | 725 t/s | 731 t/s | 794 t/s |
+| Mistral 5 pp16384 | 817 t/s | 804 t/s | 856 t/s |
+| Mistral 5 pp65536 | 473 t/s | 801 t/s | 1062 t/s |
+
+At 65536 that is +124% against the pre-optimization baseline and +33% from 1a to 1b.
+
+Quality: new `mistral5_kernels_parity` section `test_mxfp8_prompt` checks the plain product against an FP64
+reference (`max_rel=5.66e-4` of the terms' magnitude summed, the plain e4m3 MMA's reduced-precision block
+accumulation) and relu2 decoded values within E4M3's quantization step (`max_rel=3.59e-2`). `tools/greedy_identity.py`
+against the pre-optimization binary over the three Mistral 5 fixtures (144 greedy tokens, spec 0) prints
+`GREEDY IDENTICAL`. Numerics still move: MXFP8 activations replace q8_1 activations in the prompt path, so it is
+closer to the reference format but not bitwise the old Ada fallback; no local BF16 Mistral 5 quality reference is
+available for KLD.
 
 ### 1c. Qwen4exp FP8 hyper-connection read
 
