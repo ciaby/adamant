@@ -4,9 +4,11 @@
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
 // card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. Below compute
+// capability 12.0 the block-scaled products have no form: the MXFP8 ones run on native_mxfp8_mmvq's tensor cores over
+// q8_1 rows, the routed experts through prefill/moe_mmq.hpp's MMQ MXFP4 in place, and the squared ReLU is a pass of its
+// own between the two products. The path's buffers and the staging are borrowed from the tier's copies while prompts are
+// read (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -18,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -33,7 +36,10 @@ struct Work;
 struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
-    void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp] (the block-scaled path's epilogue)
+    void* xq_g = nullptr;   // MMQ q8_1 rows [max_pairs][n_latent] gathered by token (the portable path)
+    float* hf = nullptr;    // H [max_pairs][n_ff_exp] in FP32 (the portable path)
+    void* hq = nullptr;     // MMQ q8_1 rows [max_pairs][n_ff_exp] of H (the portable path)
     /// Their bytes (each buffer allocated on its own): moe_sort walks every choice, so its scratch is sized for all
     /// `choices` (rows * n_used of the call) even when max_pairs is fewer.
     static uint64_t bytes(const Geometry& g, int64_t max_pairs, int64_t choices);
@@ -41,12 +47,14 @@ struct ExpertBufs {
 
 /// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
 /// over the layer's blobs (device tables [n_expert] of the up and down matrices' addresses): the pairs sorted by expert,
-/// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
-/// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
-/// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
+/// the up product on the lat_rows latent rows of xq_lat gathered by token, the squared ReLU, the down product's FP32
+/// rows to out [pair = row * n_used + slot] [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and
+/// size the products' grids. At 12.0 and above xq_lat is the latent rows' MXFP8 planes, the up product is W4A8 and the
+/// squared ReLU runs in its epilogue into H's MXFP8 planes; below, xq_lat is the latent rows' MMQ q8_1, the experts run
+/// through MMQ MXFP4 in place and the squared ReLU is a pass between the two products (ctx: the MMQ launch context).
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st);
+                     int64_t max_pairs, float* out, prefill::mmq::Context* ctx, cudaStream_t st);
 
 class PromptPath {
 public:
@@ -73,10 +81,11 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
+    /// y [rows][m.rows] = x [rows][m.K] . m^T on the tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
-    /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
-    /// product's epilogue to MXFP8 planes, never to FP32 rows.
+    /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): at 12.0 and above
+    /// H goes from the up product's epilogue to MXFP8 planes, never to FP32 rows; below, it lands in FP32 and rounds to
+    /// q8_1 for the down product.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
@@ -85,10 +94,11 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
-    /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
+    /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' input planes (MXFP8 at 12.0 and above,
+    /// MMQ q8_1 below; lat_planes()).
     void latent(const float* lat, int rows, cudaStream_t st);
     const void* lat_planes() const { return xq_lat_; }
-    /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
+    /// The routed experts of MoE layer `l` on the input rows latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
@@ -101,6 +111,7 @@ private:
     bool alloc_all(std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
+    int64_t up_wide() const;   // the widest up product's rows the MLP's H buffer holds
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
@@ -120,6 +131,8 @@ private:
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
+    float* hf_ = nullptr;   // the MLP's H rows in FP32 (the portable path)
+    std::unique_ptr<prefill::mmq::Context> mmq_ctx_;   // the portable path's MMQ launches
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

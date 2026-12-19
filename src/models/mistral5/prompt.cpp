@@ -7,8 +7,10 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -19,6 +21,7 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+namespace mmq = basalt::prefill::mmq;
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
@@ -28,6 +31,18 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+constexpr int kQuantCols = 320;            // the native quantizer's columns per call
+
+#if BASALT_CUDA_CC < 120
+// The native quantizer takes kQuantCols activation columns (tokens) at most: quantize the tokens in slices into one
+// buffer — a token's input floats and its Q8_1 codes are each contiguous, so the slices are contiguous byte ranges.
+void quantize_q8_1(const float* x, void* xq, int64_t K, int rows, cudaStream_t st) {
+    const int64_t col = bk::native_q8_1_bytes((int) K, 1);
+    for (int c0 = 0; c0 < rows; c0 += kQuantCols)
+        bk::native_quantize_q8_1(x + (int64_t) c0 * K, (uint8_t*) xq + c0 * col, (int) K, std::min(rows - c0, kQuantCols),
+                                 st);
+}
+#endif
 
 }  // namespace
 
@@ -108,6 +123,16 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+#if BASALT_CUDA_CC < 120
+    const Geometry& g = m_.geo();
+    if (!mmq::built() || !mmq::fits(kTypeMxfp4, g.n_ff_exp) || !mmq::fits(kTypeMxfp4, g.n_latent)) {
+        err = "no MMQ tiles for the experts' MXFP4 on this card";
+        return false;
+    }
+    mmq_ctx_ = std::make_unique<mmq::Context>();
+    mmq::load(kTypeMxfp4, g.n_ff_exp, true);
+    mmq::load(kTypeMxfp4, g.n_latent, true);
+#endif
     return open_bounce(err);
 }
 
@@ -119,12 +144,30 @@ uint64_t PromptPath::work_bytes(int rows) const {
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
+#if BASALT_CUDA_CC >= 120
     sum += mx::act_bytes(R, wide);
     sum += 16 + ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);   // its H planes hold an MLP's too
     sum += mx::act_bytes(R, LT);
+#else
+    sum += bk::native_q8_1_bytes((int) std::max(wide, up_wide()), (int) R);   // the products' inputs and the MLP's H codes
+    sum += ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);
+    sum += (uint64_t) R * up_wide() * 4;   // the MLP's H in FP32
+    sum += mmq::q8_bytes(R, LT);
+#endif
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
+}
+
+// The widest up product's rows an MLP call takes: the dense blocks', the shared experts' and the MTP block's.
+int64_t PromptPath::up_wide() const {
+    int64_t n = m_.geo().n_ff;
+    for (const BlockWeights& b : m_.blocks()) {
+        if (b.b.kind == Kind::Mlp) n = std::max(n, b.up.rows);
+        if (b.moe.layer >= 0) n = std::max(n, b.moe.sh_up.rows);
+    }
+    if (const MtpWeights* mt = m_.mtp()) n = std::max(n, mt->moe.sh_up.rows);
+    return n;
 }
 
 bool PromptPath::alloc_all(std::string& err) {
@@ -133,16 +176,28 @@ bool PromptPath::alloc_all(std::string& err) {
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
+#if BASALT_CUDA_CC >= 120
     xq_ = a(mx::act_bytes(R, wide));
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
+#else
+    xq_ = a(bk::native_q8_1_bytes((int) std::max(wide, up_wide()), (int) R));   // the products' inputs and the MLP's H codes
+#endif
     const int64_t PH = std::max(P, (int64_t) (g.n_ff + F - 1) / F * R);   // the H planes hold an MLP's [R][n_ff] too
     eb_.sort_scr = a(bk::moe_sort_scratch((int) PH, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) PH * 4), eb_.dst = (int32_t*) a((size_t) PH * 4), eb_.exp = (int32_t*) a((size_t) PH * 4);
+#if BASALT_CUDA_CC >= 120
     eb_.xq_h = a(mx::act_bytes(PH, F));
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
+#else
+    eb_.xq_g = a(mmq::q8_bytes(PH, LT));
+    eb_.hf = (float*) a((size_t) PH * F * 4);
+    eb_.hq = a(mmq::q8_bytes(PH, F));
+    xq_lat_ = a(mmq::q8_bytes(R, LT));
+    hf_ = (float*) a((size_t) R * up_wide() * 4);
+#endif
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
@@ -361,15 +416,21 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+#if BASALT_CUDA_CC >= 120
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
     p.dst = y;
     p.ld_dst = m.rows;
     mx::run(p, st);
+#else
+    quantize_q8_1(x, xq_, m.K, rows, st);
+    bk::native_mxfp8_mmvq(m.w, xq_, y, (int) m.K, (int) m.rows, rows, st);
+#endif
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+#if BASALT_CUDA_CC >= 120
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
@@ -381,6 +442,12 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
+#else
+    quantize_q8_1(x, xq_, up.K, rows, st);
+    bk::native_mxfp8_mmvq(up.w, xq_, hf_, (int) up.K, (int) up.rows, rows, st);
+    relu2_q8_1(hf_, hf_, xq_, (int64_t) rows * up.rows, m_.geo().clamp, st);   // H's codes take the input's place
+    bk::native_mxfp8_mmvq(down.w, xq_, y, (int) down.K, (int) down.rows, rows, st);
+#endif
 }
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
@@ -417,14 +484,20 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
 
 uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs, int64_t choices) {
     const int64_t P = max_pairs;
+#if BASALT_CUDA_CC >= 120
     return bk::moe_sort_scratch((int) std::max(P, choices), g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
            mx::act_bytes(P, g.n_ff_exp) + 6 * 256;   // and the allocations' alignment
+#else
+    return bk::moe_sort_scratch((int) std::max(P, choices), g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
+           mmq::q8_bytes(P, g.n_latent) + (uint64_t) P * g.n_ff_exp * 4 + mmq::q8_bytes(P, g.n_ff_exp) + 6 * 256;
+#endif
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st) {
+                     int64_t max_pairs, float* out, [[maybe_unused]] mmq::Context* ctx, cudaStream_t st) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+#if BASALT_CUDA_CC >= 120
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
     mx::plan_blocks(b.bounds, NE, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
@@ -455,11 +528,46 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.dst = out;
     dn.ld_dst = LT;
     mx::run(dn, st);
+#else
+    cudaMemsetAsync(b.tok, 0, (size_t) max_pairs * 4, st);   // the gathers of the pairs a negative id leaves out read row 0
+    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
+    mmq::gather_q8(xq_lat, lat_rows, b.tok, b.xq_g, max_pairs, LT, st);
+    mmq::Product up;   // the experts' MXFP4 read in place against MMQ's q8_1 rows
+    up.type = kTypeMxfp4;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.expert_bytes = mmq::matrix_bytes(kTypeMxfp4, F, LT);
+    up.n = NE;
+    up.xq = b.xq_g;
+    up.bounds = b.bounds;
+    up.total_rows = max_pairs;
+    up.max_rows = max_pairs;
+    up.dst = b.hf;
+    up.ld_dst = F;
+    up.w_ptrs = reinterpret_cast<const void* const*>(up_blobs);
+    ctx->run(up, st);
+    relu2(b.hf, b.hf, max_pairs * F, g.clamp, st);
+    mmq::quantize(b.hf, nullptr, b.hq, kTypeMxfp4, F, F, max_pairs, st);
+    mmq::Product dn = up;
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.expert_bytes = mmq::matrix_bytes(kTypeMxfp4, LT, F);
+    dn.xq = b.hq;
+    dn.ids = b.dst;   // MMQ reads a row's destination inside its expert's bounds
+    dn.dst = out;
+    dn.ld_dst = LT;
+    dn.w_ptrs = reinterpret_cast<const void* const*>(dn_blobs);
+    ctx->run(dn, st);
+#endif
 }
 
 void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
+#if BASALT_CUDA_CC >= 120
     mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
+#else
+    mmq::quantize(lat, nullptr, xq_lat_, kTypeMxfp4, LT, LT, rows, st);
+#endif
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
@@ -468,7 +576,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st);
+                    (int64_t) rows * g.n_used, out, mmq_ctx_.get(), st);
     if (staging_) {   // the buffer is free for the layer after the next
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
