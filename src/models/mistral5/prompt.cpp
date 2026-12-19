@@ -149,7 +149,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += 16 + ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);   // its H planes hold an MLP's too
     sum += mx::act_bytes(R, LT);
 #else
-    sum += bk::native_q8_1_bytes((int) std::max(wide, up_wide()), (int) R);   // the products' inputs and the MLP's H codes
+    sum += (uint64_t) R * bk::native_q8_1_bytes((int) std::max(wide, up_wide()), 1);   // the products' inputs and the MLP's H codes: R columns of one column's bytes
     sum += ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);
     sum += (uint64_t) R * up_wide() * 4;   // the MLP's H in FP32
     sum += mmq::q8_bytes(R, LT);
@@ -181,7 +181,7 @@ bool PromptPath::alloc_all(std::string& err) {
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
 #else
-    xq_ = a(bk::native_q8_1_bytes((int) std::max(wide, up_wide()), (int) R));   // the products' inputs and the MLP's H codes
+    xq_ = a((size_t) R * bk::native_q8_1_bytes((int) std::max(wide, up_wide()), 1));   // the products' inputs and the MLP's H codes
 #endif
     const int64_t PH = std::max(P, (int64_t) (g.n_ff + F - 1) / F * R);   // the H planes hold an MLP's [R][n_ff] too
     eb_.sort_scr = a(bk::moe_sort_scratch((int) PH, g.n_expert));
