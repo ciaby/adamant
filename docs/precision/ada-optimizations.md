@@ -250,10 +250,40 @@ host scheduling; at matched window widths the verify window fell by about 0.2-0.
 Quality: numerics change for rows below the two-stage head's exact-rescore threshold (the top rows and argmax are
 still exact; lower logits are approximated by the 2-bit fit, as on the 2560-wide head). On the BF16 smoke reference
 (10 conversations, 4861 rows, max-context 5120, `basalt-bench --quality ref_smoke_assistant.safetensors`) the same
-IQ3_S pack reads KLD 0.0963 +/- 0.0289, top-1 93.33 +/- 1.68%, PPL ratio 1.0813 +/- 0.0303 with the new head, against
-0.0982 +/- 0.0299, 93.07 +/- 1.75%, 1.0827 +/- 0.0289 for the paired pre-change binary (separate runs, same host).
+IQ3_S pack reads KLD 0.0963 +/- 0.0289, top-1 93.33 +/- 1.68%, PPL ratio 1.0813 +/- 0.0303 with the new head
+(0.0974 +/- 0.0289, 93.27 +/- 1.70%, 1.0848 +/- 0.0309 on a final rerun), against 0.0982 +/- 0.0299, 93.07 +/- 1.75%,
+1.0827 +/- 0.0289 for the paired pre-change binary (separate runs, same host).
 The exact `q6k_head` path is bitwise equal to `native_mmvq`; `q6k_vhead_parity` and `q6k_head_parity` pass on sm_89.
 
 ## Step 4: Drafting and serving tuning
 
-Pending.
+DFlash 2's Q6_K drafter head used the generic `native_mmvq` on its fixed 7-column read (343 ms in the 3-request decode
+node trace). It now reads the target head's shared 2-bit proxy through `q6k_vhead` whenever the proxy and its 256 KiB
+scratch fit (`bind_bytes` plans the scratch; `head_logits` checks `q6k_vhead_supported` for the run's rows), and falls
+back to the exact `q6k_head_mmvq` (bitwise equal to `native_mmvq`, 1.49x at 7 columns) when the proxy is absent.
+The draft head's top-k rows and argmax remain exact rescored rows; lower rows keep the proxy's approximate logits.
+
+Micro and trace: in the same three-256-token-request node trace the fixed 7-column native Q6_K calls (252 calls,
+343.2 ms, 1361.7 us each) become `q6k_vscore_kernel<8,7>` (259 calls, 88.2 ms, 340.5 us each) plus exact rescoring;
+total rescoring for target and drafter is 521 calls / 38.4 ms (73.6 us each), against 265 calls / 21.0 ms for the
+target alone in the previous trace. The drafter head drops from about 1.36 ms to about 0.42 ms per draft, about
+0.94 ms per window.
+
+Direct engine `--serve --decode-timing`, three 256-token requests, same IQ3_S config and restored profile
+(previous binary = Step 3 without the drafter head change):
+
+| Fixture | Windows | ms/window | Draft ms/window | Draft wait ms/window |
+| --- | ---: | --- | --- | --- |
+| conv | 114 | 14.17 -> 13.59 (-4.1%) | 2.35 -> 1.42 | 2.154 -> 1.228 |
+| struct | 37 | 20.01 -> 19.02 (-4.9%) | 2.22 -> 1.35 | 2.034 -> 1.162 |
+| prose | 116 | 13.69 -> 12.93 (-5.6%) | 2.35 -> 1.43 | 2.185 -> 1.262 |
+
+The generated outputs' hit/size statistics were identical between the two runs (conv 121754/128320, struct
+78067/88000, prose 115621/120320 lookups/hits; same token counts). `basalt-bench --config basalt_config.iq3s.json -t
+conv,struct,prose --seed 1` kept acceptance and token counts unchanged (64.17% / 96.03% / 59.33%; 1113 / 7630 / 919
+tokens); one run read conv 153.5 t/s (15.90 ms/window), struct 393.0 t/s (19.28 ms/window), prose 130.4 t/s
+(14.74 ms/window), against Step 3's 156.1 / 382.6 / 129.3 t/s in a different host-load interval. Host scheduling made
+absolute wall rates fluctuate several percent; the deterministic draft-wait and node-trace deltas above are the
+clean comparison. Quality: the target's BF16 smoke result is unchanged (drafting is off in the quality harness);
+draft head top-k ids and logprobs stay exact at the rescored rows, and acceptance/token counts on the benchmark
+fixture did not change.

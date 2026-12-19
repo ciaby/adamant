@@ -10,6 +10,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
@@ -110,6 +111,28 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
         return false;
     }
     return true;
+}
+
+uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
+                                    const NativeHead::Form& head, int64_t n_vocab) {
+    if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop) {
+        // with a draft vocabulary: the top-k scratch over its rows and the context rows, and their map, as bind sizes them
+        const int columns = c.block * std::min(std::max(sessions, 1), kBatchSlots);
+        std::vector<int32_t> base;
+        std::string err;
+        if (dflash2_head_mode(vocab.empty() ? 0 : vocab.size()) == Dflash2Head::Listed &&
+            dflash2_read_list(vocab, n_vocab, c.top_k, base, err)) {
+            const int64_t rows = listed_rows((int64_t) base.size());
+            return kernels::head_topk::scratch_bytes(rows, columns) + (uint64_t) rows * 4;
+        }
+        return kernels::head_topk::scratch_bytes(n_vocab, columns);
+    }
+    uint64_t bytes = (uint64_t) c.block * (uint64_t) n_vocab * 4 +
+                     kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
+    if (head.type == 14 && head.vproxy_bytes > 0 && n_embd <= INT_MAX && n_vocab <= INT_MAX &&
+        kernels::q6k_vhead_supported((int) n_embd, (int) n_vocab, c.block - 1))
+        bytes += kernels::q6k_vhead_scratch_bytes();
+    return bytes;
 }
 
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
