@@ -277,14 +277,19 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// The E4M3 form: the F8 product is Blackwell's end to end (the plan refuses FP8 rows below 12.0, layer.cpp),
-// and sm_86 has no FP8 tensor cores, so below 12.0 neither this form nor gr_up_mix_f8's kernel exists.
-#if BASALT_CUDA_CC >= 120
+// The E4M3 form: on sm_89 the plain E4M3 MMA (reduced-precision accumulation), on sm_120 the same plain form; the
+// hc_fp8 loaders refuse sm_86 (hc8.cpp), so the fallback below is not reached.
+#if BASALT_CUDA_CC >= 89
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) a; (void) b0; (void) b1;
+    d[0] = d[1] = d[2] = d[3] = 0.0f;
+#endif
 }
 #endif
 // The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
@@ -1096,12 +1101,11 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                   void* stream) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 #else
-    // Unreachable: the plan refuses FP8 rows below 12.0 (layer.cpp), and the E4M3 mma the kernel needs
-    // has no form in this build.
-    basalt::log::error("basalt", "prefill gr_up_mix_f8: the E4M3 product is Blackwell's, not this build's");
+    // Unreachable: the hc_fp8 loaders refuse sm_86 (hc8.cpp), and the E4M3 MMA the kernel needs starts at 8.9.
+    basalt::log::error("basalt", "prefill gr_up_mix_f8: the E4M3 product needs compute capability 8.9 or 12.0");
     std::exit(1);
 #endif
 }

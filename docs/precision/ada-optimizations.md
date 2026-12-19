@@ -104,9 +104,51 @@ against the pre-optimization binary over the three Mistral 5 fixtures (144 greed
 closer to the reference format but not bitwise the old Ada fallback; no local BF16 Mistral 5 quality reference is
 available for KLD.
 
-### 1c. Qwen4exp FP8 hyper-connection read
+### 1c. Qwen4exp FP8 hyper-connection rows on sm_89
 
-Pending.
+Change: an `hc_fp8` pack (the 2048-wide shape's E4M3 down and up matrices, one BF16 scale a row, their only form)
+now loads and runs on sm_89; previously the loader refused it below compute capability 12.0. `hc_fp8_mix.cu` keeps
+its TMA/programmatic path on sm_120 and uses a cp.async `down_small` schedule on sm_89 (the same 16x16 tiles and k32
+MMA order; plain launches because sm_89 has no programmatic launch). `mma_fp8_e4m3` in
+`include/basalt/kernels/fp8_tma/common.cuh` selects the plain `mma.sync...e4m3` on sm_89 (the block-scaled form stays
+on sm_120). The prompt path's `fp8_a8_gemm_f32` uses the cp.async FP8 GEMM tiers on sm_89 (`Thin`, `Mid`, `Narrow`,
+`Bulk`), and `gr_up_mix_f8` runs its existing plain-E4M3 kernel; `hc_read_f8` is unchanged. The load and dispatch
+gates are `BASALT_CUDA_CC >= 89`; an `hc_fp8` pack is still refused at load on sm_86 (including a runtime check in a
+mixed `86;89` build). The parity tests build on sm_89.
+
+Micro (RTX 4070 SUPER 12 GB, 220 W, CUDA 13.4, single card; the `hc_fp8_mix_ref_parity` bench runs its launches
+plain on sm_89):
+
+| Measurement | sm_89 |
+| --- | ---: |
+| `hc_fp8_mix_ref_parity --bench --reps 11`, T=1 stream read block hot/cold | 11.1 / 16.0 us |
+| T=1 stream read parts hot/cold | 12.4 / 17.4 us |
+| encoded route T=3..8 block hot/cold | 8.0-8.9 / 15.5-16.2 us |
+| encoded route T=3..8 parts hot/cold | 9.1-10.0 / 16.5-17.2 us |
+| stream route kernels T=1, down / up hot | 8.45 / 2.67 us |
+| `fp8_a8_gemm_f32` T=200 / 300 / 1024 / 4096 / 16743, rows 256, k 8192 | 48.6 / 55.2 / 58.8 / 167.9 / 619.6 us (17 / 23 / 73 / 102 / 113 TFLOP/s) |
+| `gr_up_mix_f8` T=8192, 2048 wide, rank 256 | 634.6 us, 423 GB/s (int8 `gr_up_mix_q` 648.1 us, 414 GB/s) |
+
+End to end on the converted `hc_fp8` pack (UD-Q4_K_XL plus `--hc-fp8` from the BF16 checkpoint, then `--one-copy`),
+which the previous Ada build refused at load: `basalt-bench -p 4096 -t conv,struct,prose --seed 1`, one cold run,
+default spec 8, 220 W: pp4096 3123 t/s engine (3081 wall, 1342 ms); decode conv 16.38 ms/window, 61.1 passes/s,
+mean_t 3.37; struct 23.37 ms/window, 42.8 passes/s, mean_t 7.80; prose 18.36 ms/window, 54.5 passes/s, mean_t 2.63.
+Draft acceptance moves with the generated text, so these are the format's first running numbers, not a paired
+speed comparison; the same pack's hc8 form ran pp4096 3305 t/s in one unpaired run.
+
+Quality: `hc_fp8_mix_ref_parity` passes with worst mixed max 0.00433 of max |mixed| (limit 3e-2), rms 0.00376
+(limit 1e-2), R_out max 9.12e-8 (limit 2e-6), inject 5.72e-7 (limit 1e-5); stream vs encoded route, dependent vs
+plain launches, graph chains, in-place and q8_1 rows are bitwise equal; `hc_fp8_mix_parity` reports 0 window/token
+mismatches (including T=81..256 vs T=1). `fp8_a8_gemm_test` passes against the CPU double product under a plain-E4M3
+accumulation bound of `1e-3` of the summed product magnitudes (worst 0.675 of the bound), with the same bits at
+every call length, the zero token, and 100 copy-traffic repeats; `prefill_hc_up_mix_q_test` measures `gr_up_mix_f8`
+within 0.088 of the same bound (max abs 0.004). The numerical tradeoff is the plain E4M3 MMA's reduced-precision
+accumulation before the FP32 row scales, which the sm_120 block-scaled MMA does not have. On the BF16 smoke reference
+(10 conversations, 4861 rows, max-context 5120) the `hc_fp8` pack reads KLD 0.0382 ± 0.0122, top-1 95.82 ± 1.10%,
+PPL ratio 1.0167 ± 0.0064; the same pack's hc8 form reads 0.0402 ± 0.0126, top-1 95.52 ± 1.06%, PPL ratio
+1.0218 ± 0.0095 (separate runs, not paired). The full BF16 reference run with max-context 5120 scores 410 of the 417 conversations
+(199,277 assistant rows): KLD mean 0.0503 ± 0.0027 (median 0.000241, p99 0.846, max 16.07), top-1 94.79 ± 0.22%,
+PPL ratio 1.0205 ± 0.0013.
 
 ## Step 2: Mistral 5 prompt path beyond products
 

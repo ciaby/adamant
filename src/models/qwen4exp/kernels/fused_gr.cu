@@ -49,7 +49,7 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #undef Q4_SHAPE
 // the 2048-wide shape's matrices are the pack's FP8 rows (read by hc_fp8, NInfer's FP8 mix chain, one token at a time)
 // or its 8-bit copies (the copy of the body above)
-#if BASALT_CUDA_CC >= 120   // the FP8 read is Blackwell's; elsewhere a pack of FP8 rows only is refused at load (hc8.cpp)
+#if BASALT_CUDA_CC >= 89   // sm_89 plain E4M3 tensor core / sm_120 block-scaled; sm_86 refuses the pack at load (hc8.cpp)
 static void a3b_fp8_read(const FusedGrArgs& a, void* stream) {
     HcFusedArgs h;
     h.T = 1;
@@ -73,7 +73,7 @@ static void a3b_fp8_read(const FusedGrArgs& a, void* stream) {
 }
 #endif
 static void a3b_read(const FusedGrArgs& a, void* stream) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     if (hc_fp8_mix_has(a.w_down)) {
         a3b_fp8_read(a, stream);
         return;
@@ -83,7 +83,7 @@ static void a3b_read(const FusedGrArgs& a, void* stream) {
 }
 static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                            int stamp_i0) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     if (n_tok > 0 && hc_fp8_mix_has(a[0].w_down)) {
         for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], stream);
         return;

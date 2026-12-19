@@ -77,7 +77,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
                      ws.bytes, gr_workspace_bytes(s));
         std::exit(1);
     }
-#if BASALT_CUDA_CC >= 120   // the FP8 read is Blackwell's; elsewhere a pack of FP8 rows only is refused at load (hc8.cpp)
+#if BASALT_CUDA_CC >= 89   // sm_89 plain E4M3 tensor core / sm_120 block-scaled; sm_86 refuses the pack at load (hc8.cpp)
     if (hc_fp8_mix_has(w_down)) {   // the 2048-wide shape's FP8 rows (its only form)
         HcFusedArgs h;
         h.T = 1;

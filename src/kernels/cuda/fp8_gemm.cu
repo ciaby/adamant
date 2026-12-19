@@ -110,7 +110,9 @@ struct LinearF32Output {
     }
 };
 
-// The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk).
+// The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk) on
+// Blackwell's TMA path; the same tile tiers on cp.async for sm_89 (the stage layout differs, the MMA order does not).
+#if BASALT_CUDA_CC >= 120
 using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
 using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
 using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
@@ -118,21 +120,49 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // CTAs a SM, a token tile's two row tiles launched next to each other (the second can find the activations in L2); the
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
+#elif BASALT_CUDA_CC >= 89
+using Thin = Fp8A8MmaSchedule<32, 64, 128, 1, 2, 3, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                              Fp8MmaRaster::TokenFast>;
+using Mid = Fp8A8MmaSchedule<64, 128, 128, 2, 4, 3, 1, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                             Fp8MmaRaster::TokenFast>;
+using Bulk = Fp8A8MmaSchedule<128, 128, 128, 2, 4, 2, 1, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                              Fp8MmaRaster::TokenFast>;
+using Narrow = Fp8A8MmaSchedule<64, 128, 128, 1, 4, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                                Fp8MmaRaster::RowFast>;
+#else
+using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
+using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
+using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
+using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
+#endif
+
+template <class Schedule, class Output>
+void launch_plain(const Fp8A8Operands& p, Output out, cudaStream_t s) {
+#if BASALT_CUDA_CC >= 120
+    launch_fp8_a8_tma_mma<Schedule>(p, out, LinearIdentityEpilogue{}, s);
+#elif BASALT_CUDA_CC >= 89
+    launch_fp8_a8_mma<Schedule>(p, out, LinearIdentityEpilogue{}, s);
+#else
+    (void) p; (void) out; (void) s;
+    basalt::log::error("basalt", "fp8 gemm: the FP8 W8A8 product needs compute capability 8.9 or 12.0");
+    std::abort();
+#endif
+}
 
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     if (g.tokens <= 32 || g.rows % 128 != 0)
-        launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
+        launch_plain<Thin>(p, out, s);
     else if (g.tokens <= 256)
-        launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
+        launch_plain<Mid>(p, out, s);
     else if constexpr (std::is_same_v<Output, LinearF32Output>) {
         if (g.rows == 256)
-            launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
+            launch_plain<Narrow>(p, out, s);
         else
-            launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
+            launch_plain<Bulk>(p, out, s);
     } else
-        launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
+        launch_plain<Bulk>(p, out, s);
 }
 
 void check(const Fp8A8Gemm& g) {
@@ -175,6 +205,7 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
         return;
     }
+#if BASALT_CUDA_CC >= 120
     const auto launch = [&]<class Schedule> {
         using S = Schedule;
         launch_fp8_a8_tma_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, nullptr, SwiGluTokenMajorMmaRows<S>{});
@@ -187,6 +218,22 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch.template operator()<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>();
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
+#elif BASALT_CUDA_CC >= 89
+    const auto launch = [&]<class Schedule> {
+        using S = Schedule;
+        launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
+    };
+    if (g.tokens <= 512)
+        launch.template operator()<Fp8A8MmaSchedule<32, 64, 128, 2, 2, 2, 2, Cache::cg, Cache::cg,
+                                                     Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>>();
+    else
+        launch.template operator()<Fp8A8MmaSchedule<64, 128, 128, 2, 4, 2, 1, Cache::cg, Cache::cg,
+                                                     Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>>();
+#else
+    (void) p; (void) out; (void) stream;
+    basalt::log::error("basalt", "fp8 gemm: the FP8 SwiGLU product needs compute capability 8.9 or 12.0");
+    std::abort();
+#endif
 }
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
@@ -197,12 +244,30 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
     if (g.tokens <= 64) {
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
-    } else if (g.tokens <= 256) {
-        using S = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 4, 2, 2>;
-        launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     } else {
-        using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
-        launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
+#if BASALT_CUDA_CC >= 120
+        if (g.tokens <= 256) {
+            using S = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 4, 2, 2>;
+            launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
+        } else {
+            using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
+            launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
+        }
+#elif BASALT_CUDA_CC >= 89
+        if (g.tokens <= 256) {
+            using S = Fp8A8MmaSchedule<32, 64, 128, 1, 4, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                                       Fp8MmaRaster::TokenFast>;
+            launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
+        } else {
+            using S = Fp8A8MmaSchedule<64, 128, 128, 2, 4, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                                       Fp8MmaRaster::TokenFast>;
+            launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
+        }
+#else
+        (void) p; (void) out; (void) stream;
+        basalt::log::error("basalt", "fp8 gemm: the FP8 shared down product needs compute capability 8.9 or 12.0");
+        std::abort();
+#endif
     }
 }
 

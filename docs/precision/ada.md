@@ -10,10 +10,10 @@ measurements in [qwen38-flash-next.md](qwen38-flash-next.md) and the pages besid
 `include/basalt/cuda_target.hpp` accepts compute capability 8.6 alongside 8.9;
 `CMAKE_CUDA_ARCHITECTURES` takes `86`, `89` or `86;89` (default `89`), anything else is a
 configure error. `gpu "auto"` selects every visible Ada or Ampere card; an explicit card of
-another capability stops the start. No kernel uses FP8 or FP4 tensor instructions (NVFP4 runs
+another capability stops the start. No kernel runs FP8 or FP4 tensor instructions on 8.6 (NVFP4 runs
 as integer MMQ), so no weight pack or KV format is excluded on 8.6 by design — except MXFP8
-expert packs, which every build below compute capability 12.0 refuses at load (see the table
-below).
+expert packs, which every build below compute capability 12.0 refuses at load, and Qwen4 `hc_fp8`
+packs, which every build below compute capability 8.9 refuses at load (see the table below).
 
 Ampere is not yet validated. The sm_86 and mixed `86;89` builds compile (the whole tree,
 warnings as errors); still open on Ampere hardware:
@@ -32,6 +32,7 @@ warnings as errors); still open on Ampere hardware:
 | NVFP4 prompt experts | Integer MMQ at all prompt sizes, not native FP4 tensor instructions | Activations use MMQ's q8_1 rounding instead of E2M1/UE4M3 rounding for long prompts. This changes numerics relative to upstream's native FP4 path. Weight bytes remain in the same format. |
 | Dense tensor-core projections and QSA middle | Local async-copy staging and supported integer MMA instructions | Must compare scale application and reduction order to the reference and test token-width invariance. |
 | Fused hyper-connection read | Cooperative async copies replace tensor-map transfers; hc8 storage and the unfused implementation remain | Copy/layout equivalence and unchanged arithmetic are design intentions, not measured bitwise identity. Selecting this read instead of the unfused read can change numerics. |
+| Qwen4exp FP8 hyper-connection rows (`hc_fp8`) | The 2048-wide E4M3 down and up matrices load on sm_89 (and sm_120): `hc_fp8_mix` uses cp.async `down_small` and plain E4M3 MMA on sm_89, TMA/PDL and the block-scaled MMA on sm_120; the prompt down product uses the cp.async W8A8 tiers and the up product the plain E4M3 kernel; sm_86 refuses an `hc_fp8` pack at load | The plain E4M3 MMA on sm_89 accumulates 32 products in reduced precision before the FP32 row scales (bound 1e-3 of summed terms; measured within 0.09-0.68 of it in `prefill_hc_up_mix_q_test` and `fp8_a8_gemm_test`); `hc_fp8_mix_ref_parity` measures mixed max 0.00433 / rms 0.00376 and bitwise route and width invariance. Not bitwise equal to the sm_120 block-scaled path; the BF16 reference on a converted UD-Q4_K_XL `hc_fp8` pack gives KLD 0.0503 ± 0.0027, top-1 94.79 ± 0.22%, PPL ratio 1.0205 ± 0.0013 over 199,277 assistant rows; the smoke slice gives 0.0382 ± 0.0122 against the hc8 form's 0.0402 ± 0.0126 (95.52 ± 1.06%, 1.0218 ± 0.0095). See [ada-optimizations](ada-optimizations.md). |
 | Fused GDN recurrence and norm | Four column groups in one block, with local shared-memory exchange instead of distributed shared memory | Each rank's arithmetic and the order of norm partials are intended to match the reference. Requires output/state parity and synchronization validation. The separate recurrence/norm path remains. |
 | Persistent GDN middle | Not part of the Ada implementation; projections, recurrence, and norm execute as separate kernels | Path selection and reduction order can differ from the upstream persistent path. Evaluate quality rather than assuming identity. |
 | Staged GPU expert rows | Cooperative async copies and block barriers replace bulk-copy completion barriers | Weight bytes and row-dot arithmetic are intended to remain unchanged. Validate stage reuse, tail work items, and peer execution. |
@@ -162,6 +163,26 @@ The first end-to-end quality measurement of the Ada port, on the merged build (`
   reference, so no paired "same or better" number exists yet; later changes pair against this run
   ([paired mode](quality-suite.md)). The distribution is heavily right-tailed (median 0.0008, p99
   1.92, max 20.8): most rows are near-identical, a few cascade.
+
+### The UD-Q4_K_XL `hc_fp8` pack
+
+The converted pack (`Qwen4-35B-A3B-UD-Q4_K_XL.basalt` plus `--hc-fp8` from the local BF16 checkpoint, then
+`--one-copy`) was scored with the same reference (`ref_assistant.safetensors`) and defaults; max-context 5120:
+`basalt-bench --model <pack> --quality ref_assistant.safetensors --quality-max-context 5120`, one RTX 4070 Super at
+220 W, Xeon E5-2680 v4. The run took 1205 s.
+
+- **Results:** 410 of the 417 conversations (7 skipped above max-context), 199,277 assistant rows.
+
+| KLD mean | median | p99 | max | top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.050337 ± 0.002747 | 0.000241 | 0.846277 | 16.074366 | 94.79 ± 0.22% | 1.020535 ± 0.001348 |
+
+  Mean dp -1.50 ± 0.08%, RMS dp 10.04 ± 0.25%; PPL 1.1990 ± 0.0078 against the reference's 1.1748 ± 0.0065.
+  2,989,776 reference ids fell outside the engine's top-256 rows and were bounded by the row minimum. On the
+  10-conversation smoke reference (4861 rows) the same pack scored KLD 0.0382 ± 0.0122, top-1 95.82 ± 1.10%, PPL
+  ratio 1.0167 ± 0.0064, against the same pack's hc8 form 0.0402 ± 0.0126, 95.52 ± 1.06%, 1.0218 ± 0.0095
+  (separate runs, not paired). The pack's own quantization dominates the distance; this run is not a paired A/B
+  against a previous Ada build because the pack was refused at load before.
 
 ### The Unbound Q4_K_M pack
 

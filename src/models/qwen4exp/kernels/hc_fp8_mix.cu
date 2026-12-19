@@ -6,12 +6,13 @@
 // CUDA cores, so a token's bits would depend on its window's size.
 //
 // The matrices are the pack's hc_fp8 copies (E4M3 codes, one BF16 scale a row, rounded once from the checkpoint's BF16).
-// The chain at m tokens:
+// On sm_120 the MMA is the block-scaled E4M3 form with unit scales; on sm_89 it is the plain E4M3 form, whose dot
+// accumulation has reduced precision before the FP32 output scales. The chain at m tokens:
 //   m <= 2:   combine_stream_down (the encoded route's combine, codes, down product and SiLU in one kernel) +
 //             grouped_up_kernel quantizing the rank vector itself: the same bits as the route below
-//   m > 2:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
-//             finish_small_down (silu, E4M3 rank vector) + the up product with the fused gate/mix epilogue:
-//             grouped_up_kernel in tiles of 16 columns
+//   m > 2:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA on
+//             sm_120, cp.async on sm_89) + finish_small_down (silu, E4M3 rank vector) + the up product with the fused
+//             gate/mix epilogue: grouped_up_kernel in tiles of 16 columns
 // Every width takes the same K segments (16 a stream row) and the same up kernel: a token's bits do not depend on its
 // window.
 //
@@ -394,6 +395,28 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     store_vec(codes + start, load_vec<uint2>(bits));
 }
 
+// Every CTA owns one fixed row/K partition and publishes raw FP32 partials.
+template <class Sg, class S>
+__device__ __forceinline__ void store_down_partials(const float (&sum)[S::kMmaTokens][S::kMmaRows][4], float* partials,
+                                                    int token0, int row, int part, int warp, int lane) {
+    constexpr int Rows = S::kBlockRows;
+#pragma unroll
+    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+        for (int mr = 0; mr < S::kMmaRows; ++mr) {
+            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
+            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
+            auto* out = Sg::kTokenMajorPartials
+                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
+                            : partials + blockIdx.x * S::kBlockTokens * Rows + token * Rows + r;
+            *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+            *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+        }
+    }
+}
+
+#if BASALT_CUDA_CC >= 120
 // a stage for every K step of a partition: the CTA's weight tiles are all requested before the wait
 template <class Sg, int Columns>
 struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
@@ -401,8 +424,8 @@ struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Col
     static constexpr std::size_t kPartialBytes = std::size_t(Sg::kRank) * Sg::kSegmentPartitions * Columns * sizeof(float);
 };
 
-// Every CTA owns one fixed row/K partition and publishes raw FP32 partials.  The first stages' weight tiles are requested
-// before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
+// The first stages' weight tiles are requested before the dependency wait (a programmatic launch loads them during the
+// combine), the combine's codes after it.
 template <class Sg, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void down_small(
     const __grid_constant__ Fp8TmaDescriptors maps, float* partials) {
@@ -465,22 +488,79 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
         __syncwarp();
         if (lane == 0) cta_mbarrier_arrive(empty + stage);
     }
-#pragma unroll
-    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
-#pragma unroll
-        for (int mr = 0; mr < S::kMmaRows; ++mr) {
-            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
-            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
-            const int part = blockIdx.x % Sg::kSegmentPartitions;
-            auto* out = Sg::kTokenMajorPartials
-                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
-                            : partials + blockIdx.x * Columns * Rows + token * Rows + r;
-            *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
-            *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
-        }
-    }
+    store_down_partials<Sg, S>(sum, partials, token0, row, blockIdx.x % Sg::kSegmentPartitions, warp, lane);
 }
+#else
+// sm_89's form: cp.async stages the same tiles in shared memory and the same k32 MMA chain runs on the plain E4M3
+// tensor core. All of a partition's stages fit at once, so they are issued together and waited on a stage at a time.
+template <class Sg, int Columns>
+struct SmallDownSchedule : Fp8A8MmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
+                                            Sg::kSegmentK / 128, 1, Cache::cg, Cache::ca,
+                                            Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {
+    static constexpr std::size_t kPartialBytes = std::size_t(Sg::kRank) * Sg::kSegmentPartitions * Columns * sizeof(float);
+};
+
+template <class Sg, int Columns>
+__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void down_small(
+    const std::uint8_t* __restrict__ activation, const std::uint8_t* __restrict__ weight, float* partials, int m) {
+    using S = SmallDownSchedule<Sg, Columns>;
+    constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
+    constexpr int Steps = Sg::kSegmentK / K;
+    static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0);
+    static_assert(Steps == Stages && Steps <= 8);
+    extern __shared__ __align__(128) unsigned char storage[];
+    auto* x = storage;
+    auto* w = x + Stages * Columns * K;
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
+    const int first_k = blockIdx.x % Sg::kSegmentPartitions * Steps;
+    const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
+    const auto stage = [&](int st, int kt) {
+        const int k_begin = (first_k + kt) * K;
+        auto* xs = x + st * Columns * K;
+        auto* ws = w + st * Rows * K;
+#pragma unroll
+        for (int task = tid; task < Columns * S::kSegmentsPerRow; task += S::kThreads) {
+            const int r = task / S::kSegmentsPerRow, seg = task - r * S::kSegmentsPerRow;
+            const int logical = seg * 16;
+            const int token = token0 + r;
+            const bool valid = token < m;
+            cp_async_zfill<16, S::kActivationCache>(
+                xs + r * K + fp8_mma_shared_byte<S>(r, logical),
+                activation + static_cast<std::size_t>(valid ? token : 0) * G::kTotal + k_begin + logical, valid ? 16 : 0);
+        }
+#pragma unroll
+        for (int task = tid; task < Rows * S::kSegmentsPerRow; task += S::kThreads) {
+            const int r = task / S::kSegmentsPerRow, seg = task - r * S::kSegmentsPerRow;
+            const int logical = seg * 16;
+            cp_async<16, S::kWeightCache>(ws + r * K + fp8_mma_shared_byte<S>(r, logical),
+                                          weight + static_cast<std::size_t>(row + r) * G::kTotal + k_begin + logical);
+        }
+    };
+#pragma unroll
+    for (int kt = 0; kt < Steps; ++kt) {
+        stage(kt, kt);
+        cp_commit();
+    }
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+#pragma unroll
+    for (int kt = 0; kt < Steps; ++kt) {
+        switch (Steps - 1 - kt) {
+        case 0: cp_wait<0>(); break;
+        case 1: cp_wait<1>(); break;
+        case 2: cp_wait<2>(); break;
+        case 3: cp_wait<3>(); break;
+        case 4: cp_wait<4>(); break;
+        case 5: cp_wait<5>(); break;
+        case 6: cp_wait<6>(); break;
+        default: cp_wait<7>(); break;
+        }
+        __syncthreads();
+        fp8_mma_compute_stage<S>(x + kt * Columns * K, w + kt * Rows * K, sum, 0, lane);
+    }
+    store_down_partials<Sg, S>(sum, partials, token0, row, blockIdx.x % Sg::kSegmentPartitions, 0, lane);
+}
+#endif
 
 template <class Sg>
 inline int down_control_elements(int columns, bool injection) {
@@ -978,20 +1058,25 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 }
 
 // `dependent`: down_small starts during the combine (its weight tiles load while the combine runs); otherwise it is a
-// plain launch after it
+// plain launch after it.  Below compute capability 9.0 there is no programmatic launch: both are plain launches.
 template <class Sg, int T, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
     using D = SmallDownSchedule<Sg, T>;
-    const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
-                                 fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     constexpr auto kernel = down_small<Sg, T>;
     const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
+#if BASALT_CUDA_CC >= 120
+    const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
+                                 fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     if (dependent)
         FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials));
     else
         kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
+#else
+    (void) dependent;
+    kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, s.partials, m);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);

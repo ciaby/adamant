@@ -46,6 +46,25 @@ namespace {
 // a copy's bytes on a device: the codes, padded to 256 bytes, then the BF16 row scales
 uint64_t fp8_codes_room(const HcFp8Copy& c) { return ((uint64_t) c.rows * c.cols + 255) & ~255ull; }
 uint64_t fp8_room(const HcFp8Copy& c) { return fp8_codes_room(c) + (((uint64_t) c.rows * 2 + 255) & ~255ull); }
+// The FP8 hyper-connection rows read through the E4M3 tensor core (8.9+); a mixed 86;89 build refuses an 8.6 card.
+bool hc_fp8_device_ok() {
+#if BASALT_CUDA_CC < 89
+    return false;
+#else
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return major > 8 || (major == 8 && minor >= 9);
+#endif
+}
+
 // the copies a card's table holds: the layers [lb, le) and every matrix outside the layers but the draft layer's
 bool fp8_held(const std::string& name, int64_t lb, int64_t le) {
     if (name.rfind("mtp.", 0) == 0) return false;
@@ -68,7 +87,7 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     it.bytes = (uint64_t) c.rows * 2;
     it.dev = at + fp8_codes_room(c);
     reads.add(it);
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
 #endif
 }
@@ -83,10 +102,14 @@ uint64_t hc_fp8_bytes(int64_t lb, int64_t le) {
 
 bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err) {
     const uint64_t bytes = hc_fp8_bytes(lb, le);
-#if BASALT_CUDA_CC < 120
-    // the FP8 read is Blackwell's (block-scaled mma and TMA); below it the rows have no read
+#if BASALT_CUDA_CC < 89
     if (bytes > 0) {
-        err = "hc_fp8: the pack's FP8 hyper-connection rows need a Blackwell build";
+        err = "hc_fp8: the pack's FP8 hyper-connection rows need compute capability 8.9 or 12.0";
+        return false;
+    }
+#else
+    if (bytes > 0 && !hc_fp8_device_ok()) {
+        err = "hc_fp8: the pack's FP8 hyper-connection rows need compute capability 8.9 or 12.0";
         return false;
     }
 #endif
@@ -114,7 +137,7 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads) {
     const HcFp8Copy* c = hc_fp8_find(name, rows, cols);
     uint8_t* at = nullptr;
-    if (c == nullptr || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
+    if (c == nullptr || !hc_fp8_device_ok() || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }

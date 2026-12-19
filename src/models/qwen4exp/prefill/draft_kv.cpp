@@ -40,7 +40,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     constexpr int64_t kHcFp8MaxT = 512;   // hc_fp8_mix_read's widest window
 #endif
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
@@ -51,12 +51,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
     // the hc matrices: the pack's FP8 rows (hc_fp8, read by the drafter's own FP8 read), else BF16
     const uint16_t* w_dn = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_down.weight");
     const uint16_t* w_up = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_up.weight");
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     const bool f8 = basalt::kernels::hc_fp8_mix_has(w_dn);
     if (f8 != basalt::kernels::hc_fp8_mix_has(w_up)) return false;   // one FP8 and one BF16 matrix: no read takes both
     const uint16_t* w_inj = f8 ? mtp.tensor_bf16("attn_hyper_connection.block_inject_weight.weight") : nullptr;
 #else
-    const bool f8 = false;   // the FP8 hc rows are refused at load below 12.0 (hc8.cpp), so the BF16 read takes every pack
+    const bool f8 = false;   // the FP8 hc rows are refused at load below 8.9 (hc8.cpp), so the BF16 read takes every pack
 #endif
     const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
     const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
@@ -165,7 +165,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         basalt::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
         if (f8) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
             // the drafter's own read, as many tokens a call as it takes (a token's bits do not depend on its window);
             // the injection dots land in grs, unused
             for (int64_t t0 = 0; t0 < nb; t0 += kHcFp8MaxT) {
@@ -186,8 +186,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
             }
             if (!q8) to_f16(mixed, mixed_h, nb * Nn, m.cs);
 #else
-            // unreachable: the FP8 hc rows are refused at load below 12.0
-            basalt::log::error("basalt", "draft kv: the FP8 hc read needs compute capability 12.0");
+            // unreachable: the FP8 hc rows are refused at load below 8.9
+            basalt::log::error("basalt", "draft kv: the FP8 hc read needs compute capability 8.9 or 12.0");
             std::exit(1);
 #endif
         } else {

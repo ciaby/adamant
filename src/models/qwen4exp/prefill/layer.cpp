@@ -85,7 +85,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         normed = false;
         if (f8) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
             basalt::kernels::Fp8A8Gemm fg;
             fg.x = (const uint8_t*) m.gemm.i8_plane();
             fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
@@ -96,7 +96,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             fg.tokens = (int) T;
             basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
 #else
-            // The row-scaled E4M3 product is Blackwell's (fp8_tma builds there only), and below it the table holds
+            // The row-scaled E4M3 product needs sm_89 or sm_120 (fp8_tma builds there); below it the table holds
             // no FP8 rows (hc8 does not register them), so this branch does not run.
             err = "prefill: " + v.name(sd.c_str()) + " is FP8 rows, which this build does not read";
             return false;
@@ -207,7 +207,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                 (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, D), nt, m.cs);
                     bool down_ok = true;
                     if (f8) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
                         basalt::kernels::Fp8A8Gemm fg;
                         fg.x = (const uint8_t*) m.gemm.i8_plane();
                         fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), nt, D);
@@ -218,7 +218,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         fg.tokens = (int) nt;
                         basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
 #else
-                        // The row-scaled E4M3 product is Blackwell's (fp8_tma builds there only), and below it the
+                        // The row-scaled E4M3 product needs sm_89 or sm_120 (fp8_tma builds there); below it the
                         // pack's FP8 rows are refused at load, so this branch does not run.
                         err = "prefill: output_hc_down.weight is FP8 rows, which this build does not read";
                         return false;

@@ -227,21 +227,6 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME bf16_chunk_test COMMAND bf16_chunk_test)
   set_tests_properties(bf16_chunk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
-# NInfer's row-scaled E4M3 W8A8 GEMM (the block-scaled FP8 mma needs the a-variant of the architecture); its device
-# templates are include/basalt/kernels/fp8_tma/*.cuh
-add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
-set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
-target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
-if(BUILD_TESTING)
-  # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
-  # --bench for us a call, --tiers for tile schedules through the same launcher
-  add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
-  set_target_properties(fp8_a8_gemm_test PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
-  target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
-  basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
-  set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-endif()
 if(BUILD_TESTING)
   # the epilogues bit for bit: BF16 is Store's value rounded, Add adds it, on every path
   add_executable(i8_gemm_epilogue_test tests/kernels/i8_gemm_epilogue_test.cpp)
@@ -249,6 +234,23 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME i8_gemm_epilogue_test COMMAND i8_gemm_epilogue_test)
   set_tests_properties(i8_gemm_epilogue_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+endif()
+# NInfer's row-scaled E4M3 W8A8 GEMM: the block-scaled FP8 MMA on sm_120 and the plain E4M3 tensor core with cp.async
+# on sm_89; its device templates are include/basalt/kernels/fp8_tma/*.cuh
+if(BASALT_CUDA_CC GREATER_EQUAL 89)
+  add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
+  set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
+  target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+  if(BUILD_TESTING)
+    # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
+    # --bench for us a call, --tiers for tile schedules through the same launcher
+    add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
+    set_target_properties(fp8_a8_gemm_test PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
+    target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
+    basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
+    set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 # the FP4, MXFP8 and Q8 prefill libraries build everywhere: their block-scaled and TMA kernels are the Blackwell's
 # (guarded inside their sources), the quantizers and planners are portable, and the model's layout sizing links them

@@ -39,6 +39,13 @@ struct Out {
 }  // namespace
 
 int main() {
+    int ndev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        prop.major * 10 + prop.minor < 89) {
+        std::printf("hc_fp8_mix_parity: no sm_89 or sm_120 device\n");
+        return 77;
+    }
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {

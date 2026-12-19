@@ -249,7 +249,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
 
 // the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
 int Verifier::WindowRecorder::comb_columns(int64_t l) const {
-#if BASALT_CUDA_CC >= 120   // the FP8 read is Blackwell's; elsewhere a pack of FP8 rows only is refused at load (hc8.cpp)
+#if BASALT_CUDA_CC >= 89   // sm_89 plain E4M3 tensor core / sm_120 block-scaled; sm_86 refuses the pack at load (hc8.cpp)
     const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
     return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
 #else

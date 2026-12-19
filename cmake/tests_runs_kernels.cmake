@@ -490,7 +490,7 @@ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp
 target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
-if(BASALT_BLACKWELL)   # the FP8 mix chain is Blackwell's (its library builds there only)
+if(BASALT_CUDA_CC GREATER_EQUAL 89)   # the FP8 mix chain builds for sm_89 and sm_120
   add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
   target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

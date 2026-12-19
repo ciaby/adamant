@@ -1,12 +1,13 @@
 // include/basalt/kernels/fp8_gemm.hpp - row-scaled E4M3 activations times row-scaled E4M3 weights on the FP8 tensor
-// cores (W8A8): NInfer's TMA GEMM (Apache-2.0), shared by every model.  The device templates are in
+// cores (W8A8): NInfer's TMA GEMM on sm_120 and the same tile tiers on cp.async on sm_89 (Apache-2.0), shared by every
+// model.  The device templates are in
 // include/basalt/kernels/fp8_tma/fp8_gemm.cuh for callers that fuse their own epilogue; these entry points cover the plain
 // projection.
 //
 // Layouts: activations x [tokens][k] E4M3 codes with one FP32 scale per token (x = codes * scale); weights w [rows][k]
 // E4M3 codes with one BF16 scale per row; y[token][row] = (x[token] . w[row]) * x_scale[token] * w_scale[row].
-// k a multiple of 128, rows a multiple of 64, every pointer 16-byte aligned.  Graph capture safe (the tensor maps are
-// kernel arguments).
+// k a multiple of 128, rows a multiple of 64, every pointer 16-byte aligned.  Graph capture safe (on sm_120 the
+// tensor maps are kernel arguments).
 #pragma once
 
 #include <cstddef>

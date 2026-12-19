@@ -77,7 +77,7 @@ if(_qwen4exp_cuobjdump)
     core kernels kernels_tile window_gemm mmq
     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_prefill model_qwen4exp_moe_fused)
-  if(BASALT_BLACKWELL)
+  if(BASALT_CUDA_CC GREATER_EQUAL 89)
   list(APPEND _qwen4exp_kernel_archives fp8_tma model_qwen4exp_hc_fp8_mix)
   endif()
   set(_qwen4exp_stack_inputs)

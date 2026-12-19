@@ -167,35 +167,49 @@ void check_case(bool f8, int64_t T, bool bench) {
     hash = fnv(m16.data(), m16.size() * 2, hash);
     hash = fnv(mh.data(), mh.size() * 2, hash);
     std::printf("%s T=%lld: output hash %016llx\n", name, (long long) T, (unsigned long long) hash);
-    // the CPU reference from the kernel's own 8-bit silu image: sample tokens
-    double max_abs = 0, max_rel = 0, ref_max = 0;
+    // the CPU reference from the kernel's own 8-bit silu image: sample tokens.  For the E4M3 product below sm_120
+    // the plain MMA accumulates 32 products in reduced precision: its error is bounded against the sum of the
+    // products' magnitudes that feed each gate (1e-3, as Mistral 5's prompt parity measures).
+    double max_abs = 0, max_rel = 0, ref_max = 0, worst_bound = 0;
     for (int64_t t = 0; t < T; t += std::max<int64_t>(1, T / 24)) {
         for (int d_ = 0; d_ < N; d_ += 7) {
-            double s = 0;
+            double s = 0, bound = 0;
             for (int c = 0; c < HC; ++c) {
                 const size_t row = (size_t) c * N + d_;
-                double dot = 0;
+                double dot = 0, mag = 0;
                 for (int k = 0; k < LR; ++k) {
                     const double a = f8 ? e4m3(lq[(size_t) t * LR + k]) : (double) (int8_t) lq[(size_t) t * LR + k];
                     const double b = f8 ? e4m3(in.wq[row * LR + k]) : (double) (int8_t) in.wq[row * LR + k];
                     dot += a * b;
+                    mag += std::fabs(a * b);
                 }
                 const double sw = f8 ? (double) bf16_to_f(in.ws_h[row]) : (double) in.ws_f[row];
                 const double gate = dot * ls[t] * sw;
                 const double x = (double) bf16_to_f(in.R[(size_t) t * D + row]) * in.rs[(size_t) t * HC + c] * in.w[row];
                 s += x / (1.0 + std::exp(-gate));
+                if (f8) bound += std::fabs(x) * 0.25 * mag * std::fabs(ls[t] * sw) * 1e-3;
             }
             s /= HC;
+            bound /= HC;
             const double got = mixed[(size_t) t * N + d_];
             const double err = std::fabs(got - s);
             max_abs = std::max(max_abs, err);
             ref_max = std::max(ref_max, std::fabs(s));
             max_rel = std::max(max_rel, err / std::max(std::fabs(s), 1e-3 * 1.0));
+            if (f8) worst_bound = std::max(worst_bound, err / std::max(bound, 1e-12));
         }
     }
-    std::printf("%s T=%lld: vs CPU double: max abs %.3g, max rel (floor 1e-3) %.3g, |ref| max %.3g\n", name, (long long) T,
-                max_abs, max_rel, ref_max);
+    std::printf("%s T=%lld: vs CPU double: max abs %.3g, max rel (floor 1e-3) %.3g, |ref| max %.3g%s\n", name, (long long) T,
+                max_abs, max_rel, ref_max, f8 ? (", error / E4M3 bound " + std::to_string(worst_bound)).c_str() : "");
+#if BASALT_CUDA_CC >= 120
     expect(max_abs < 1e-4 * std::max(1.0, ref_max), std::string(name) + ": mix within 1e-4 of the double reference");
+#else
+    if (f8)
+        expect(worst_bound <= 1.0 && max_abs < 1e-2 * std::max(1.0, ref_max),
+               std::string(name) + ": E4M3 product within the plain-MMA accumulation bound");
+    else
+        expect(max_abs < 1e-4 * std::max(1.0, ref_max), std::string(name) + ": mix within 1e-4 of the double reference");
+#endif
     // chunk width and place do not change a token's bits: rows [T/3, T/3 + 77) run as a chunk of their own
     const int64_t r0 = T / 3, nr = 77;
     Dev e;
@@ -232,12 +246,17 @@ int main(int argc, char** argv) {
     const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    int major = 0, minor = 0;
+    const bool f8_ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess &&
+                       major * 10 + minor >= 89;
     basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
     for (const int64_t T : {int64_t{1000}, int64_t{8192}}) {
-#if BASALT_CUDA_CC >= 900
-        check_case(true, T, bench && T == 8192);
+#if BASALT_CUDA_CC >= 89
+        if (f8_ok) check_case(true, T, bench && T == 8192);
+        else if (T == 1000) std::printf("gr_up_mix_f8: skipped, the E4M3 product needs compute capability 8.9\n");
 #else
-        if (T == 1000) std::printf("gr_up_mix_f8: skipped, the E4M3 product is Blackwell's\n");
+        if (T == 1000) std::printf("gr_up_mix_f8: skipped, the E4M3 product needs compute capability 8.9\n");
 #endif
         check_case(false, T, bench && T == 8192);
     }

@@ -1,5 +1,6 @@
-// tests/kernels/fp8_a8_gemm_test.cu - the plain FP8 W8A8 product (fp8_a8_gemm_f32, NInfer's TMA GEMM) at the shape of
-// the qwen4exp prompt path's hyper-connection down product: k 8192 (four streams of 2048), 256 rows, up to 16743 tokens.
+// tests/kernels/fp8_a8_gemm_test.cu - the plain FP8 W8A8 product (fp8_a8_gemm_f32: NInfer's TMA GEMM on sm_120,
+// cp.async on sm_89) at the shape of the qwen4exp prompt path's hyper-connection down product: k 8192 (four streams of
+// 2048), 256 rows, up to 16743 tokens.
 // Synthetic E4M3 codes (every finite code), FP32 token scales, BF16 row scales; one token all zero.
 // Each check fails the test:
 //   - every output of the short calls and sampled tokens of the long one against a CPU product: the sum of the codes'
@@ -137,7 +138,14 @@ void check_ref(const Inputs& in, const std::vector<float>& out, const std::vecto
             }
             const double sc = (double) in.xs[(size_t) t] * (double) bf16f(in.ws[(size_t) r]);
             const double ref = s * sc;
-            const double acc = (K * std::ldexp(1.0, -24) * a * sc) * (1.0 + std::ldexp(1.0, -8));
+#if BASALT_CUDA_CC >= 120
+            constexpr double kMmaAcc = K * std::ldexp(1.0, -24);   // FP32 accumulation of the block-scaled product
+#else
+            // The plain E4M3 MMA on sm_89 accumulates 32 products in reduced precision; 1e-3 of sum|p| bounds it
+            // (the Mistral 5 prompt parity measures 5.7e-4 of the summed terms).
+            constexpr double kMmaAcc = 1e-3;
+#endif
+            const double acc = (kMmaAcc * a * sc) * (1.0 + std::ldexp(1.0, -8));
             const double tol = acc + std::ldexp(1.0, -8) * (std::fabs(ref) + acc) * 1.01 + 1e-30;
             const double got = out[(size_t) t * ROWS + r];
             const double e = std::fabs(got - ref) / tol;
@@ -152,6 +160,7 @@ void check_ref(const Inputs& in, const std::vector<float>& out, const std::vecto
 }
 
 // a tile schedule run through the fp8_tma launcher, as fp8_a8_gemm_f32 runs its tiers
+#if BASALT_CUDA_CC >= 120
 struct F32Out {
     float* data;
     std::int32_t rows;
@@ -159,6 +168,7 @@ struct F32Out {
         data[static_cast<std::int64_t>(token) * rows + row] = value;
     }
 };
+#endif
 
 // us a call: the best of three rounds of 20
 template <typename F> double time_us(F f, cudaEvent_t a, cudaEvent_t b) {
@@ -175,6 +185,7 @@ template <typename F> double time_us(F f, cudaEvent_t a, cudaEvent_t b) {
     return best;
 }
 
+#if BASALT_CUDA_CC >= 120
 struct Bench {
     ft::Fp8A8Operands p;
     float* y;
@@ -208,6 +219,7 @@ struct Bench {
                     same ? "bitwise" : "DIFFERS");
     }
 };
+#endif
 
 }  // namespace
 
@@ -222,11 +234,18 @@ static int stress_count(const char* s) {
 }
 
 int main(int argc, char** argv) {
-    bool bench = false, tiers = false, stress_given = false, bad_args = false;
+    bool bench = false, stress_given = false, bad_args = false;
+#if BASALT_CUDA_CC >= 120
+    bool tiers = false;
+#endif
     int stress = 100;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) bench = true;
+#if BASALT_CUDA_CC >= 120
         else if (!std::strcmp(argv[i], "--tiers")) tiers = true;
+#else
+        else if (!std::strcmp(argv[i], "--tiers")) {}
+#endif
         else if (!std::strcmp(argv[i], "--stress") && i + 1 < argc && !stress_given) {
             stress = stress_count(argv[++i]);
             stress_given = true;
@@ -243,6 +262,11 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("fp8_a8_gemm_test: no CUDA device, skipped\n");
+        return 77;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major * 10 + prop.minor < 89) {
+        std::printf("fp8_a8_gemm_test: no sm_89 or sm_120 device, skipped\n");
         return 77;
     }
     const Inputs in = make_inputs();
@@ -323,7 +347,9 @@ int main(int argc, char** argv) {
         const size_t n = (size_t) TMAX * ROWS;
         std::vector<float> out(n);
         g.tokens = TMAX;
+#if BASALT_CUDA_CC >= 120
         const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
+#endif
         const auto repeat = [&](const char* name, auto call) {
             int differ = 0;
             size_t first = n;
@@ -350,10 +376,12 @@ int main(int argc, char** argv) {
                             stress, TMAX);
         };
         repeat("fp8_a8_gemm_f32", [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
+#if BASALT_CUDA_CC >= 120
         repeat("64x128 2x4 two CTAs a SM", [&] {
             ft::launch_fp8_a8_tma_mma<ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>(p, F32Out{dy, ROWS},
                                                                                        ft::LinearIdentityEpilogue{}, s1);
         });
+#endif
         cudaFree(d1);
         cudaFree(d2);
         cudaFreeHost(host);
@@ -370,6 +398,7 @@ int main(int argc, char** argv) {
             const double us = time_us([&] { bk::fp8_a8_gemm_f32(g, dy, nullptr); }, a, b);
             std::printf("bench fp8_a8_gemm_f32 T %d k %d rows %d: %.1f us a call (%.0f TFLOP/s)\n", T, K, ROWS, us,
                         2.0 * T * K * ROWS / us * 1e-6);
+#if BASALT_CUDA_CC >= 120
             if (!tiers) continue;
             Bench bt{{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, T}, dy, full, a, b};
             using ft::Fp8A8TmaMmaSchedule;
@@ -380,6 +409,7 @@ int main(int argc, char** argv) {
             bt.run<Fp8A8TmaMmaSchedule<64, 256, 128, 1, 8, 2, 1>>("64x256 k128 1x8");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1>>("64x128 k128 1x4 token-fast");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1, R::RowFast>>("64x128 k128 1x4 row-fast");
+#endif
         }
     }
     cudaFree(dx);
