@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
         float *dx = nullptr, *dy = nullptr;
         void* dq = nullptr;
         CK(cudaMalloc(&dx, (size_t) cols * n_in * 4));
-        CK(cudaMalloc(&dq, K::native_q8_1_bytes(n_in, cols)));
+        CK(cudaMalloc(&dq, (size_t) cols * K::native_q8_1_bytes(n_in, 1)));
         const size_t dy_step = cols > 1 ? 0 : (size_t) n_out;   // prompt widths share one output: the weights stay distinct
         CK(cudaMalloc(&dy, ((size_t) cols * n_out + dy_step * (copies - 1)) * 4));
         CK(cudaMemcpy(dx, hx.data(), (size_t) cols * n_in * 4, cudaMemcpyHostToDevice));
