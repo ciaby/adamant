@@ -232,3 +232,14 @@ against the pre-change binary on the three Mistral 5 fixtures (144 tokens, spec 
 Mistral 5 prompt (`-p 4096,16384,65536`, 220 W, same host): engine 844/866/1247 -> **861/874/2300 t/s**; wall
 768/851/2253 t/s on the same run. The 4096-row chunk fit is unchanged (still 188-194 MiB short on 12 GB), so the
 remaining item 8/9 work is the FP32 H buffer / chunk fit.
+
+## Review items 8/9: compact grid for the Mistral up product
+
+The up product has no destination id map (`ids = nullptr`, rows are written at sorted pair indices), so the
+compact whole-tile per-expert grid was not selected for it: at 2048-row chunks its dense grid launched
+`ceil(2048/128) * 32 * 512 = 262144` blocks per layer against `32 * (20480/128 + 512) = 21504` compact slots.
+`mmq::Product::compact` opts into the compact grid; both expert products now use it. `prefill_mmq_tiles_test`
+checks the compact grid with and without an id map against the dense grid on all 20 formats (all pass), and
+`greedy_identity.py` against the pre-change binary prints `GREEDY IDENTICAL` (144 tokens, spec 0).
+
+Mistral 5 prompt (`-p 4096,16384,65536`, 220 W): engine 861/874/2300 -> **860/870/2490 t/s**; wall 767/848/2436 t/s.
