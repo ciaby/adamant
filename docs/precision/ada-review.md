@@ -171,3 +171,15 @@ from 82.9 to 71.8 us average (91.7 -> 79.3 ms total). `tools/greedy_identity.py`
 ## Review item 14 dropped
 
 Qwen3.8-Flash-Next on Ada (review item 14) is dropped at the maintainer's request and will not be pursued.
+
+## Review item 6: startup expert fill
+
+Startup timestamps on the Qwen4 IQ3_S pack (serve to READY, 13-15 s): planning/profile load 3.8-4.3 s;
+`fault_complement_slices` 2.5-2.6 s (2.87M page faults, one thread per NUMA slice; the calling thread is pinned
+to the host core, so only that CPU was available); the Loader pass 3.9-7.7 s (9.44 GiB of card copies at
+1.7-4.6 s depending on host load, the rest RAM reads); verify-window capture 0.4 s; prompt warm-up 2 s. The
+complement and Loader phases dominate and are slightly noisy on this shared host.
+
+Change (`loader: fault the NUMA complement pages on all the slice's workers`): `ExpertPool::slice_cpus` exposes
+each slice's worker CPUs and the fault loop uses up to 8 per slice, keeping each thread pinned to its node.
+Faulting drops from 2.5-2.6 s to 1.1 s; the page sample still reports 100% on both nodes.
