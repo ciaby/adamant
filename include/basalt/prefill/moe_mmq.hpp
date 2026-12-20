@@ -74,7 +74,7 @@ struct Product {
     /// of a fixed grid of `max_rows/J` tiles per expert. Products with `ids` already use it when it is smaller.
     bool compact = false;
     /// Fused squared ReLU (cap * tanh(x / cap), clamped, squared) + q8_1 quantization in place of `dst`, for MXFP4
-    /// weights (w_rows a multiple of 128, `opt_rows`/`max_rows` at least 128): writes `block_q8_1_mmq` rows of
+    /// weights (w_rows a multiple of 128, tile fixed to J=128): writes `block_q8_1_mmq` rows of
     /// `q8_bytes(total_rows, w_rows)` inside `relu2_q8`, the bits of relu2 then quantize. Requires `bounds`/`w_ptrs`.
     void* relu2_q8 = nullptr;
     float relu2_cap = 0.0f;

@@ -335,8 +335,9 @@ void Context::run(const Product& p, void* stream) {
     }
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
-    // the grid always covers max_rows; opt_rows only picks the tile width
-    const int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
+    // the grid always covers max_rows; opt_rows only picks the tile width. The fused squared ReLU epilogue only
+    // exists for J=128, so its tile width is fixed there whatever the chunk's row count.
+    const int64_t opt = p.relu2_q8 ? 128 : p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
     if (p.relu2_q8 && (t != GGML_TYPE_MXFP4 || !p.w_ptrs || !p.bounds || p.w_rows % 128 != 0 ||
                        mul_mat_q_pick_J<GGML_TYPE_MXFP4>(opt, false) != 128)) {
         basalt::log::error("basalt", "prefill mmq: the squared ReLU epilogue needs MXFP4 weights with a row count "

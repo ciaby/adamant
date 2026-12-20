@@ -390,6 +390,17 @@ void fused_epilogue(Rig& rig, cudaStream_t s) {
         cnt[0] = 379;
         fused_case(rig, s, 512, 512, cnt, 600);
     }
+    {
+        // Small and partial-chunk row counts that select J<128 without the fixed epilogue tile.
+        std::vector<int32_t> cnt(GROUP, 3);
+        for (int e = 0; e < 4; ++e) cnt[e] = 4;
+        fused_case(rig, s, 512, GROUP, cnt, 10);
+    }
+    {
+        std::vector<int32_t> cnt(GROUP, 101);
+        cnt[0] = 119;
+        fused_case(rig, s, 512, GROUP, cnt, 325);
+    }
 }
 
 // --bench: one product of 16 experts at a gate/up pair's shape, timed both ways to address the weights
