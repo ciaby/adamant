@@ -81,3 +81,12 @@ That is the hardware limit for this pack on a 12 GB card (a 248 GB pack with 97%
 throughput is bounded by the link and the host memory, not by a kernel. Remaining levers if DeepSeek41 is pursued:
 overlapping the expert streaming with the prompt compute, the CPU pool's AVX2 kernels on the 77.5% decode share,
 the Engram pass (926 ms), and the chunk fit.
+
+**Pairing tried and reverted (measured).** Fusing the product across two chunks of a pass was implemented and built:
+chunk pairs share one `expert_products` call (`body_pair` in session_forward.cpp, pair scratch in PromptPath, the pass
+loop pairing MoE blocks). The pair buffers double ExpertBufs (`hf`, `hq`, `xq_g` and the sort scratch) and add
+`pair_xrows`/`pair_xa`/`pair_ids`/`pair_rw`, about 0.7-0.8 GiB at 2048 rows. That ate the pass spare: at pp65536 the
+pass fell from 13 chunks to 2 (pp16384's chunks halved from 3840 to 1920), so the run became staging bound: pp4096
+802 t/s, pp16384 444 t/s, pp65536 917 t/s against the 805/865/1246 t/s baseline. The buffers must fit beside the
+13-chunk pass (the pass spare at 2048 rows is ~0.9 GiB); pairing only pays if the pair's FP32 H does not double, for
+example by fusing the up product's relu2 + q8_1 epilogue so `hf` (335 MiB at 2048 rows) goes away.
