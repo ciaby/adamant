@@ -209,3 +209,13 @@ down 828 calls each / 42 ms, `bf16_f32_mmvf_*` 31.6 ms, `step_rows_kernel` 14.9 
 lookups from the CPU pool, whose batches read 37.45 GB in 687.6 ms (54.5 GB/s). Decode time is therefore dominated
 by the off-card expert tier's CPU/RAM bandwidth and the merge wait, not by a single GPU kernel; the CPU pool is
 already at the host memory bandwidth ceiling for this pack, so no further decode kernel change is justified here.
+
+## Remaining-item notes
+
+- **Item 5 (Q6_K head remainder)**: the head already has the two-stage Q6_K proxy (`q6k_vhead_parity`; 2.45-3.77x
+  vs native MMVQ at 2-8 columns) and exact rescoring; the remaining trace share is ~2.4% with tile-width variation
+  already 2.45-3.77x. Left as is rather than risk a near-tie change for little time.
+- **Item 11 (`sdsa_attend` sm_89)**: the Step-2 pp65536 profile's `attend_rows_kernel` totals 540 ms of the 48-49 s
+  pass (~1.1%, 1216 calls averaging 444 us), not the old 4% estimate; the BF16 MMA pipelined path is already
+  in use on sm_89. No change.
+- **Item 16 (serve per-request overhead)**: low priority; not addressed.
