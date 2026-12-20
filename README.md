@@ -19,6 +19,8 @@ and Anthropic APIs.
 
 **Help wanted:** have some spare compute to lend for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
+Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
+
 ## Requirements
 
 - Linux x86-64 with AVX2 (AVX-512 is used when present), or Windows 10 1903+ x64, with an NVIDIA Ada Lovelace
@@ -39,6 +41,13 @@ and Anthropic APIs.
 Either unpack a prebuilt archive (Linux and Windows, x64) from a
 [release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
 [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+Use a **v0.8.0 or newer** prebuilt archive for the commands below. Replace `X.Y.Z` and the platform with the
+folder name you unpacked. Run `uv sync` in the folder containing `pyproject.toml`, `uv.lock` and `serve/`.
+If uv cannot find `pyproject.toml`, check whether you are inside `bin/` or one level above the extracted folder.
+
+The v0.7.3 archive ships `requirements.txt`. Follow the [v0.7.3 instructions](https://github.com/jesdga95/basalt/blob/v0.7.3/README.md#quick-start)
+for that release or extract the newer archive into a fresh folder. Copying individual files from main mixes versions.
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64
