@@ -119,3 +119,36 @@ passes (incl. `mxfp8 prompt max_rel=5.662e-04`, fused relu2+q8 bench 184 -> 40 u
 188 MiB short of 4096 rows on 12 GB (borrowed-loan buffers now counted: 13-chunk pass of 2048 rows unchanged), so
 the Item 2 tile-width lever still needs another ~340 MiB with the pass, e.g. the remaining upstream prompt
 sharing/`eb_.xq_h` layout or a smaller `scores` scratch.
+
+## Qwen4 fixed per-window cost (review item 2)
+
+The Step-4 decode trace (267 windows, 4.5 s GPU) puts `hc_fused` at 590 ms/21,627 calls, the `dense_tc` family at
+588 ms, `gdn_commit_lazy` at 281 ms/10,420 calls, `bf16_f32_mmvf` at 270 ms, the routing trio at 220 ms, and the
+`dm_combine4` waits at 488 ms. A window replay (T=8) shows each layer is ~250 us serial: hc reads ~40 us, GDN qkv/z
+pair ~31 us, recurrence ~13 us, out projection ~16 us, router pair + route + dm_route ~16 us, routed gate/up +
+SwiGLU + down ~44 us, and a combine wait of ~80-120 us while the host pool computes the layer's CPU experts.
+
+- `gdn_commit_lazy` is not pure commit work: on the side stream it commits the next layer's accepted rows and then
+  prefetches that layer's weights into L2 until the combine's CPU wait ends (the trace shows it starting with the
+  combine and finishing with it; 2-3 us when `stop` is null). Folding it into the recurrence/norm kernels would
+  serialize that work after the wait and lose the weight prefetch, so it is left alone.
+- The two-rows-a-warp `gu2` kernel was extended to 2048-wide rows (KC=64) for the A3B pack and measured: kernel
+  parity passed bitwise (84 calls per shape, all six grid formats), but on the card `native_gu2_kernel` averaged
+  52.1 us against `native_gu_multi_kernel`'s 44.0 us (same 1092 calls, same 64-token trace) and the paired bench did
+  not improve; reverted.
+
+## Review item 15: AVX2 CPU i-quant pool
+
+The pool's AVX2 build hard-disabled the gathered 64-value IQ3_S/IQ3_XXS/IQ2_S decode (`gather_here()` returned
+false without VNNI), while `iq_avx2_test --bench` on the host (Xeon E5-2696 v4, AVX2 only) measured gathered rows
+at 3.25 vs 1.79 GB/s for IQ3_S at nt=1 and 2.70 vs 2.08 at nt=2. `gather_here()` now uses the same CPUID
+core-type gate as the VNNI build in both builds (commit `83daccd08`): Intel performance cores gather, other
+vendors/hybrid E-cores keep the half-at-a-time path. Every output bit is unchanged.
+
+Measurements: `iq_avx2_test` 1406 base/vnni/gathered comparisons 0 failures; `pool_native_test` 603 runs over 9
+formats 0 mismatches (also `--slices`). `pool_native_test --bench` one-layer 15 experts x 2 tokens: IQ3_S/IQ4_NL
+1105 -> 937 us (31.6 -> 37.3 GB/s), IQ3_S/Q2_0 1156 -> 976 us, 96 experts x 8 tokens IQ3_S/IQ4_NL 16446 -> 13934
+us; IQ2_S 931 -> 864 us. In the 64-token conv serve trace, non-outlier `dm_combine4_kernel` calls (1106) dropped
+from 82.9 to 71.8 us average (91.7 -> 79.3 ms total). `tools/greedy_identity.py` against the pre-change binary:
+`GREEDY IDENTICAL` (300 tokens, 3 requests). Paired `basalt-bench -t conv,struct,prose --seed 1` (clean A/B pair):
+198 -> 199 t/s conv, 436 -> 435 struct, 169 -> 171 prose; host noise still dominates whole-run swings.
