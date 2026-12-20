@@ -219,3 +219,16 @@ already at the host memory bandwidth ceiling for this pack, so no further decode
   pass (~1.1%, 1216 calls averaging 444 us), not the old 4% estimate; the BF16 MMA pipelined path is already
   in use on sm_89. No change.
 - **Item 16 (serve per-request overhead)**: low priority; not addressed.
+
+## Review items 8/9: Mistral prompt MMQ grid bound and chunk fit
+
+The prompt expert product passed `max_rows = max_pairs = rows * top_k` to MMQ, so its grid carried
+ceil(max_pairs/128) column tiles per expert instead of ceil(rows/128): with 2048-row chunks, 160 tiles per expert
+versus the at most 16 rows/experts need, i.e. 10x excess empty blocks (each returns after the bounds check). Each
+token routes to distinct experts, so an expert's row count is at most `rows`; `up.max_rows = rows` is a safe bound.
+Tile selection is unchanged (J=128 at both 2048 and 4096 rows) and every real tile is identical; `greedy_identity.py`
+against the pre-change binary on the three Mistral 5 fixtures (144 tokens, spec 0) prints `GREEDY IDENTICAL`.
+
+Mistral 5 prompt (`-p 4096,16384,65536`, 220 W, same host): engine 844/866/1247 -> **861/874/2300 t/s**; wall
+768/851/2253 t/s on the same run. The 4096-row chunk fit is unchanged (still 188-194 MiB short on 12 GB), so the
+remaining item 8/9 work is the FP32 H buffer / chunk fit.
