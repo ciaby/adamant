@@ -183,3 +183,11 @@ complement and Loader phases dominate and are slightly noisy on this shared host
 Change (`loader: fault the NUMA complement pages on all the slice's workers`): `ExpertPool::slice_cpus` exposes
 each slice's worker CPUs and the fault loop uses up to 8 per slice, keeping each thread pinned to its node.
 Faulting drops from 2.5-2.6 s to 1.1 s; the page sample still reports 100% on both nodes.
+
+## Review item 4: draft acceptance / spec budget
+
+A matched spec-budget sweep on the Qwen4 IQ3_S pack (DFlash2, seed 1, same host) gives tg conv/struct/prose:
+spec 8 173/412/172, spec 6 199/435/171, spec 4 205/372/173 t/s (the first spec-8 run was in a noisier host
+interval; earlier clean spec-8 runs read 198/435/170). Spec 4 costs struct 14% (its acceptance is ~95%, so it
+benefits from the wider window) while moving conv at most ~3%; spec 6 matches the clean spec-8 result. The default
+window of 8 is kept; no code change.
