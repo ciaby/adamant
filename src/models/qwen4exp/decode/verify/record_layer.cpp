@@ -310,6 +310,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
+            // the broadcast read's q8_1 rows feed the shared expert's projections when its gate is the router's row
+            if (read_q8 && !router_hc && !sh_read && !g.dense()) h.xq = v_.xq_;
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
@@ -344,7 +346,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (sh_fork) {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
-        if (sh_read) cudaStreamWaitEvent(v_.sh_hi2_, v_.ev_fork_, 0);
+        if (sh_read || (read_q8 && !router_hc && dm && !g.dense()))
+            cudaStreamWaitEvent(v_.sh_hi2_, v_.ev_fork_, 0);
     }
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
@@ -359,6 +362,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
+    // The broadcast read's q8_1 rows serve the shared expert when its gate comes from the router's pair launch;
+    // post's combine applies that gate (raw here, already sigmoid on sh_read's router).
+    const bool sh_rows = sh_read || (sh_pair && read_q8 && !router_hc && dm && !g.dense());
     if (routed) {
     } else if (router_multi) {
         try {
@@ -366,7 +372,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (sh_pair) {
                 bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
                                          (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
-                if (sh_fork) cudaEventRecord(v_.ev_rg_, cs);
+                if (sh_fork && !sh_rows) cudaEventRecord(v_.ev_rg_, cs);
             } else {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
@@ -472,13 +478,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-        nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
+        sh_comb_gate = dm && sh_rows;
+        sh_comb_gate_raw = sh_comb_gate && !sh_read;
+        nsw.q8_1 = (sh_rows && !sh_read) ? v_.xq_ : (sh_fork ? v_.sh_xq_ : v_.xq_);
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
-            if (sh_read)
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
-                                         v_.ev_sh2_);
+            if (sh_rows)
+                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream,
+                                         sh_fork ? v_.sh_hi2_ : nullptr, sh_fork ? v_.ev_sh2_ : nullptr);
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
