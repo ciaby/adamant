@@ -612,6 +612,14 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
     }
 }
 
+std::vector<int> ExpertPool::slice_cpus(int s) const {
+    std::vector<int> out;
+    if (s < 0 || s >= 2 || slice_of_.empty()) return out;
+    for (size_t i = 0; i < slice_of_.size() && i < worker_cpu_.size(); ++i)
+        if (slice_of_[i] == s && worker_cpu_[i] >= 0) out.push_back(worker_cpu_[i]);
+    return out;
+}
+
 int ExpertPool::slice_threads(int s) const {
     return active_slice_[(size_t) s].load(std::memory_order_relaxed) + (host_slice_ == s ? 1 : 0);
 }

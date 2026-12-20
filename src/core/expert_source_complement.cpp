@@ -549,35 +549,51 @@ void FileExpertSource::fault_complement_slices(const kernels::cpu::ExpertPool& p
             for (int s = 0; s < 2; ++s) blob_slice_ranges(f, s, 2, off, blob, ranges[(size_t) s]);
         }
     }
-    // One helper per slice, pinned to its slice's first core, faults a byte per page of its ranges before the pass
-    // fills them: a copy into a resident page never migrates it.  The byte is written, not read: a read fault on a
-    // fresh anonymous page maps the shared zero page and allocates nothing, so a read would place no page.
+    // Several helpers a slice, each pinned to a core of its slice's node, fault a byte per page of their share of
+    // the ranges before the pass fills them: a copy into a resident page never migrates it.  The byte is written,
+    // not read: a read fault on a fresh anonymous page maps the shared zero page and allocates nothing, so a read
+    // would place no page.
+    constexpr int kFaultThreads = 8;
     const uint64_t page = (uint64_t) basalt::platform::page_bytes();
     uint8_t* arena = (uint8_t*) complement_arena_;
-    uint64_t faulted[2] = {0, 0};
-    std::thread helpers[2];
+    std::atomic<uint64_t> faulted[2] = {};
+    std::thread helpers[2][kFaultThreads];
+    int nhelpers[2] = {0, 0};
     for (int s = 0; s < 2; ++s) {
-        helpers[(size_t) s] = std::thread([&, s] {
-            basalt::platform::mark_thread_owned();
-            complement_fault_pinned_[(size_t) s] = basalt::platform::pin_current_thread(pool.slice_first_cpu(s));
-            if (!complement_fault_pinned_[(size_t) s])
-                basalt::log::warn("basalt", "--numa-split: slice %d's faulting thread could not pin to cpu %d, its "
-                                            "pages land where the OS places them",
-                             s, pool.slice_first_cpu(s));
-            uint64_t n = 0;
-            for (const auto& r : ranges[(size_t) s])
-                for (uint64_t at = r.first / page * page; at < r.second; at += page) {
-                    arena[at] = 0;   // fault the page in on this thread's node; the fill overwrites the byte
-                    ++n;
+        std::vector<int> cpus = pool.slice_cpus(s);
+        const int first = pool.slice_first_cpu(s);
+        if (cpus.empty() && first >= 0) cpus.push_back(first);
+        const int nh = (int) std::min<size_t>(kFaultThreads, std::max<size_t>(1, cpus.size()));
+        nhelpers[s] = nh;
+        for (int ti = 0; ti < nh; ++ti) {
+            const int cpu = cpus.empty() ? -1 : cpus[(size_t) ti % cpus.size()];
+            helpers[s][ti] = std::thread([&, s, ti, nh, cpu] {
+                basalt::platform::mark_thread_owned();
+                const bool pinned = cpu >= 0 && basalt::platform::pin_current_thread(cpu);
+                if (ti == 0) {
+                    complement_fault_pinned_[(size_t) s] = pinned;
+                    if (!pinned)
+                        basalt::log::warn("basalt", "--numa-split: slice %d's faulting thread could not pin to cpu %d, its "
+                                                    "pages land where the OS places them",
+                                     s, cpu);
                 }
-            faulted[(size_t) s] = n;
-        });
+                uint64_t n = 0, seen = 0;
+                for (const auto& r : ranges[(size_t) s])
+                    for (uint64_t at = r.first / page * page; at < r.second; at += page) {
+                        if (seen++ % (uint64_t) nh != (uint64_t) ti) continue;
+                        arena[at] = 0;   // fault the page in on this thread's node; the fill overwrites the byte
+                        ++n;
+                    }
+                faulted[(size_t) s].fetch_add(n, std::memory_order_relaxed);
+            });
+        }
     }
-    for (int s = 0; s < 2; ++s) helpers[(size_t) s].join();
+    for (int s = 0; s < 2; ++s)
+        for (int ti = 0; ti < nhelpers[s]; ++ti) helpers[s][ti].join();
     complement_ranges_[0] = std::move(ranges[0]);
     complement_ranges_[1] = std::move(ranges[1]);
-    basalt::log::info("basalt", "--numa-split: faulted %llu and %llu complement pages for slices 0 and 1",
-                 (unsigned long long) faulted[0], (unsigned long long) faulted[1]);
+    basalt::log::info("basalt", "--numa-split: faulted %llu and %llu complement pages for slices 0 and 1 (%d and %d threads)",
+                 (unsigned long long) faulted[0].load(), (unsigned long long) faulted[1].load(), nhelpers[0], nhelpers[1]);
 }
 
 void FileExpertSource::sample_complement_slices(const kernels::cpu::ExpertPool& pool) {

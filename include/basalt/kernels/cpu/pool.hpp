@@ -152,6 +152,8 @@ public:
     const platform::NumASplitPlan& split_plan() const { return split_; }
     /// The logical processor of slice `s`'s first worker, -1 when the slice has no worker: a slice's first toucher.
     int slice_first_cpu(int s) const { return s >= 0 && s < 2 ? slice_first_cpu_[(size_t) s] : -1; }
+    /// The logical processors of slice `s`'s workers, in worker order (empty when the split does not run).
+    std::vector<int> slice_cpus(int s) const;
 
     /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
     /// The batch paths take turns: the protocol holds ONE batch at a time, so a pool shared by two tiers
