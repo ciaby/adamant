@@ -605,7 +605,6 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
 
 // Gathered grid rows pay on Intel performance cores and lose on efficient ones (core type 0x20 in CPUID leaf 0x1a) and on
 // other vendors' cores: a hybrid part reads the calling thread's core type again every 64 calls, as the OS may move it.
-// The base build never gathers.
 inline bool core_gathers_fast() {
     unsigned r[4] = {0, 0, 0, 0};
     platform::cpuid(0x1a, 0, r);
@@ -613,7 +612,6 @@ inline bool core_gathers_fast() {
 }
 
 inline bool gather_here() {
-#if BASALT_IQ_VNNI
     static const int kind = [] {   // 0: every core gathers fast, 1: no core does, 2: hybrid
         unsigned r[4] = {0, 0, 0, 0};
         platform::cpuid(0, 0, r);
@@ -631,9 +629,6 @@ inline bool gather_here() {
         left = 63;
     }
     return fast;
-#else
-    return false;
-#endif
 }
 
 inline int rows_mode() { return gather_here() ? 1 : 0; }
