@@ -247,7 +247,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool pinning, platf
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
-    if (!topo_.is_hybrid && n_ > 1) {
+    if (!pinning_ && !topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();

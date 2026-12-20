@@ -107,9 +107,9 @@ public:
     /// processor inside its thread body and marks itself owned, so the aux sweep never moves it; a refused pin logs one
     /// warn and the worker floats.  `split_by_groups` re-pins the workers to its groups over the spawn pin.
     ///
-    /// On a non-hybrid host with more than one worker the constructor first places every worker thread in its L3
-    /// group's CPUs (the OS places a floating worker within the group); a pinning worker narrows itself to its own
-    /// core over that.
+    /// With pinning off, on a non-hybrid host with more than one worker and more than one L3 group, the constructor
+    /// places every worker thread in its L3 group's CPUs (the OS places a floating worker within the group).  With
+    /// pinning on the workers keep their single-core pins and the L3 group placement is skipped.
     ///
     /// `numa_split` plans the workers into one slice per memory node here, before any worker starts, and the plan is
     /// never revised (see platform/numa.hpp): a running plan gives every slice its own claim head and its own park and
