@@ -274,3 +274,29 @@ Mistral 5 prompt (`-p 4096,16384,65536`, 220 W, run alone): engine **875/2963/28
 799/2804/2832 t/s. The chunk-width change feeds more rows to cuBLAS dense prompt projections, whose
 kernel choice depends on rows, so their last bits can change against 2048-row chunks; expert
 products are row-wise bit-exact.
+
+## Merge follow-ups: MXFP8 decode grids and tight-tier prompt staging
+
+Two issues found after the upstream merge:
+
+- **Gibberish Mistral 5 decode.** The fork's `mx_mmvq_kernel` indexes rows from `blockIdx.y` and column tiles from
+  `blockIdx.x`; the merge kept upstream's new 3072-output branches with `grid8 = dim3(n_out / 8, y_tiles)`, which is
+  transposed for this kernel. Decode projections with `T <= 4` (mlp/shared down 3072x12288 and 3072x4096) wrote rows
+  of another tile, giving repeated comma tokens. Both `grid8` launches are now `(y_tiles, n_out / 8)`. Server chat
+  returns the pre-merge answer ("Hello! How can I help you today?"); fresh-built `mmvq_mx_parity`,
+  `mmvf_multi_parity`, `native_expert_parity --gateless`, `mistral5_kernels_parity`, `mistral5_sdsa_parity`,
+  `bf16_gemv_parity` and `prefill_mmq_tiles_test` pass. `mmvq_mx_parity`'s upstream frozen hashes follow Blackwell
+  tensor-core accumulation order and are now checked only under `BASALT_CUDA_CC >= 120` (accuracy and T-column
+  bitwise checks still run on Ada).
+
+- **"no room for prompt buffers and staging" under a large context.** With `--max-context 262144` on the Mistral 5
+  pack the VRAM tier is 4.15 GiB (1334 slots); the scratch loan was 2.18 GB and free VRAM 2.48 GB while the staging
+  allocation is 3.27 GB (two layers x 489 off-card experts). A single allocation cannot use both regions, so `alloc_all`
+  failed and the read fell back to windows. `PromptPath::begin` now checks whether staging fits either the loan or
+  free VRAM; otherwise it restores the tier, switches to a non-scratch lend (the tier shrinks and returns pages to the
+  driver, buffers allocate from free VRAM) and retries. Prompt pass capacity also counts free VRAM above the floor
+  beside the remaining loan, so pp65536 now runs passes of 8 chunks of 4096 rows.
+
+With those fixes the user's config (9165-token prompt) reads through the prompt path without the warning (1852 tok/s)
+and gives coherent output. Mistral 5 prompt (`-p 4096,16384,65536`, 220 W, run alone): engine
+**892/2978/3058 t/s**, wall 814/2819/2991 t/s.
