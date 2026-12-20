@@ -136,6 +136,21 @@ SwiGLU + down ~44 us, and a combine wait of ~80-120 us while the host pool compu
   parity passed bitwise (84 calls per shape, all six grid formats), but on the card `native_gu2_kernel` averaged
   52.1 us against `native_gu_multi_kernel`'s 44.0 us (same 1092 calls, same 64-token trace) and the paired bench did
   not improve; reverted.
+- Shared-expert launches (`25897902f`): the FFN read now writes the mixed rows' q8_1 blocks when the shared expert's
+  gate comes from the router pair; the projections read them directly and the combine applies the raw gate (same
+  sigmoid expression and IEEE multiply as `sigmoid_scale_rows_kernel`). A 64-token serve trace drops
+  `native_quantize_q8_1_kernel` 1142 -> 22 calls, `sigmoid_scale_rows_kernel` 1120 -> 0, and
+  `native_mmvq_multi_kernel` 15.36 -> 13.21 ms; paired bench conv 198-199 vs 198-199 t/s, struct 434-435 vs
+  435-436, prose 170 vs 171-172 (noise). `dec_moe_parity --a3b` and `--iq3s-a3b` pass bitwise; greedy identity
+  against the pre-change binary: `GREEDY IDENTICAL` (300 tokens).
+
+## Review item 3: cuBLAS FP16 attribution
+
+The trace's 511 + 360 cuBLAS FP16 kernels (206 ms) are prompt-only: in the 64-token conv serve trace all 746 cuBLAS
+launches happen before the decode loop, none during verify windows. They are the Ada prompt path's dense
+projections (`prefill/gemm.cu`: Q6_K/Q8_0 dense weights dequantized to FP16 and multiplied by cuBLAS), not DFlash 2
+or an FP16 expert path (the pack's experts run MMQ). No decode change is needed; a prompt-speed change would be a
+separate native kernel for these dense prompt products.
 
 ## Review item 15: AVX2 CPU i-quant pool
 
@@ -152,3 +167,7 @@ us; IQ2_S 931 -> 864 us. In the 64-token conv serve trace, non-outlier `dm_combi
 from 82.9 to 71.8 us average (91.7 -> 79.3 ms total). `tools/greedy_identity.py` against the pre-change binary:
 `GREEDY IDENTICAL` (300 tokens, 3 requests). Paired `basalt-bench -t conv,struct,prose --seed 1` (clean A/B pair):
 198 -> 199 t/s conv, 436 -> 435 struct, 169 -> 171 prose; host noise still dominates whole-run swings.
+
+## Review item 14 dropped
+
+Qwen3.8-Flash-Next on Ada (review item 14) is dropped at the maintainer's request and will not be pursued.
