@@ -494,6 +494,40 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }
+    expert_profile_save_ = req.expert_profile_save;
+    profile_layers_ = s.profile_layers > 0 ? s.profile_layers : layers;
+    // --expert-profile-save's file from an earlier run of this model: the start places from what that run learned
+    // instead of the model's profile (the same format; another model's file is refused by its shape).  The pairs the
+    // start places from are the tie-break of a later save's ranking (profile_prior_).
+    if (!s.expert_profile.empty()) {
+        uint64_t bytes = 0;
+        std::string perr;
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        int64_t pslots = 0;
+        bool learned = false;
+        if (!expert_profile_save_.empty() && platform::file_size(expert_profile_save_, bytes) && bytes > 0) {
+            if (core::read_expert_profile(core::FileRange(expert_profile_save_), profile_layers_, g.n_expert, pairs,
+                                          pslots, perr)) {
+                learned = true;
+                s.expert_profile = expert_profile_save_;
+            } else {
+                basalt::log::warn("basalt mistral5", "%s not used (%s): the engine's profile instead",
+                                  expert_profile_save_.c_str(), perr.c_str());
+                pairs.clear();
+            }
+        }
+        if (!learned) {   // the engine's profile is the prior too
+            pairs.clear();
+            const bool read = platform::file_size(s.expert_profile, bytes) && bytes > 0 &&
+                core::read_expert_profile(core::FileRange(s.expert_profile), profile_layers_, g.n_expert, pairs,
+                                          pslots, perr);
+            if (!read) pairs.clear();   // a profile the tier refuses at its open is the tier's to refuse: not fatal here
+        }
+        profile_prior_ = std::move(pairs);
+        if (learned)
+            basalt::log::info("basalt mistral5", "placing from the profile an earlier run saved to %s (%zu ranked pairs)",
+                              expert_profile_save_.c_str(), profile_prior_.size());
+    }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -517,6 +551,38 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
+}
+
+// The placement this run learned, as a profile: the tier gives its slice's residency and look counts, the pairs are
+// ranked resident-first then by counts with the start's profile order as the tie-break, and the ranking is written in
+// the format of data/profiles (core::write_expert_profile).  The profile's drafter layer, when the tier drops it, is
+// ranked by the prior alone.
+void Mistral5Model::save_expert_profile(const char* why) {
+    if (expert_profile_save_.empty() || !tier_) return;
+    const Geometry& g = pack_.geo;
+    std::vector<uint8_t> resident((size_t) profile_layers_ * g.n_expert, 0);
+    std::vector<double> heat((size_t) profile_layers_ * g.n_expert, 0.0);
+    int lo = 0;
+    std::vector<uint8_t> res;
+    std::vector<uint16_t> looks;
+    tier_->learned(lo, res, looks);
+    const int n = (int) (res.size() / (size_t) g.n_expert);
+    for (int l = 0; l < n; ++l) {
+        const int gl = lo + l;
+        if (gl < 0 || gl >= profile_layers_) continue;   // a layer outside the profile's has nothing to rank
+        for (int e = 0; e < g.n_expert; ++e) {
+            const size_t i = (size_t) l * g.n_expert + e;
+            const size_t gi = (size_t) gl * g.n_expert + e;
+            resident[gi] = res[i] != 0 ? 1 : resident[gi];
+            if (!looks.empty()) heat[gi] = std::max(heat[gi], (double) looks[i]);
+        }
+    }
+    std::string e;
+    const auto ranked = core::rank_learned_profile(profile_layers_, g.n_expert, resident, heat, profile_prior_);
+    if (core::write_expert_profile(expert_profile_save_, profile_layers_, g.n_expert, ranked, e))
+        basalt::log::info("basalt mistral5", "expert profile saved to %s (%s)", expert_profile_save_.c_str(), why);
+    else
+        basalt::log::warn("basalt mistral5", "the expert profile was not saved: %s", e.c_str());
 }
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {

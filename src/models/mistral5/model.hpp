@@ -92,6 +92,9 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
+    /// The learned placement as a profile (--expert-profile-save): the tier's residency and look counts, ranked with
+    /// the start's profile order as the tie-break.  A no-op without the flag.
+    void save_expert_profile(const char* why) override;
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -187,6 +190,10 @@ private:
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
+    std::string expert_profile_save_;   ///< --expert-profile-save: where the learned placement goes (empty: none)
+    int profile_layers_ = 0;            ///< the profile's layers: the tier's, or the tier's plus the drafter's
+    /// The profile the start placed from (its pairs in order), the tie-break of a save's ranking; empty without one.
+    std::vector<std::pair<int32_t, int32_t>> profile_prior_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;

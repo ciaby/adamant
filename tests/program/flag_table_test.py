@@ -52,6 +52,8 @@ CASES = [
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
+    ("deepseek41", ["--expert-profile-save", "/tmp/x.prof"], None, 'expert_profile_save="/tmp/x.prof"'),   # stored in the common options
+    ("mistral5", ["--expert-profile-save-every", "5"], None, "expert_profile_save_min=5"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone

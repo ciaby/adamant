@@ -319,6 +319,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
     case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
+    case Flag::expert_profile_save: o.expert_profile_save = text; break;
+    case Flag::expert_profile_save_every: o.expert_profile_save_min = v.real; break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;
     case Flag::rope_freq_base: o.rope.freq_base = v.real; break;
