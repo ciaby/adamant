@@ -481,6 +481,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_workers = req.pool_workers;
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
+    s.pool_pinning = req.pool_pinning;
+    s.numa_split = req.numa_split;
     s.expert_profile = req.expert_profile;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
