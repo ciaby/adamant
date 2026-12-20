@@ -769,7 +769,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.xq = b.xq_g;
     up.bounds = b.bounds;
     up.total_rows = max_pairs;
-    up.max_rows = max_pairs;
+    up.max_rows = rows;   // each token picks distinct experts: at most one pair per expert per token
     up.dst = b.hf;
     up.ld_dst = F;
     up.w_ptrs = reinterpret_cast<const void* const*>(up_blobs);
