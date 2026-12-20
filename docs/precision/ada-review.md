@@ -41,3 +41,26 @@ clean comparison.
 Quality: no numerics change. `pool_native_test` passes (603 runs over 9 formats, and again with `--slices`:
 every output row bitwise equal to the serial reference, 0 mismatches). `tools/greedy_identity.py` against the
 pre-change binary on the three fixtures (300 tokens) prints `GREEDY IDENTICAL`.
+
+## Item 2: Mistral 5 prompt expert MMQ (mul_mat_q)
+
+The Step 2 profile's 35.1 s of `mul_mat_q` (71% of pp65536's 49.7 s GPU kernel time; 1624 calls = up + down over
+29 layers at 28 chunks, 21.6 ms a call) is not tile-width bound. At a 2048-row chunk the 20,480 pairs divide over
+512 experts (~40 rows each), so every expert takes one J=128 tile (I=128): 65,536 issued columns for 20,480 real
+rows, a 3.2x padding. The kernel still issues ~19 TFLOP/s, above the 16.8 TFLOP/s microbench: the cost is the
+MXFP4 tile load (each tile dequantizes its I x K weight blocks), not the MMA.
+
+A temporary `opt_rows` hook on `-p 4096,16384` (engine t/s) with smaller J: J=128 800 / 864; J=96 781 / 842 (-2.5%);
+J=64 743 / 802 (-7%); J=48 596 / 641 (-26%). A smaller J multiplies tiles (weight reloads) faster than it cuts MMA.
+
+Chunk width is the other axis: the build forms passes of 13 chunks of 2048 rows (26,624 rows), staging a layer's
+experts once per pass. A 4096-row chunk (80 rows an expert, half the tiles) misses the fit by 194 MiB at 64K after
+all 5.33 GiB of copies are lent (need 6066 MiB, 5872 available). Lowering the temporary margin to 48 MiB made 4096
+fit, but left no room for extra chunks in a pass (pass of 1): every chunk then staged all 512 experts again and the
+run took 66.4 s (902 t/s) against 47.6 s (1246 t/s) at 2048 rows in a 13-chunk pass. Staging per pass, not chunk
+width alone, sets the trade.
+
+The workable fix is fusing the expert product across 2-3 chunks of a pass (80-120 rows in one J=128 tile: 2-3x
+fewer tiles and weight loads). For 2 chunks it needs about 0.6 GB more scratch (hf/hq/xq_g/ex_rows plus a per-chunk
+xa and latent), competing with the ~0.9 GB pass spare, so the pass shrinks from 13 to about 5 chunks. Not done:
+the pass loop in mistral5's prompt path needs per-chunk routing/latent state and the buffer work first.
