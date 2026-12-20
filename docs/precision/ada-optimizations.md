@@ -2,7 +2,8 @@
 
 A running record of the Ada (sm_89) speed work: each change, its measurements, and its quality tradeoff.
 Every number is from one RTX 4070 SUPER 12 GB at an enforced 220 W limit, CUDA 13.4, single card, unless
-noted. Exchange rates are development A/B measurements, not headline benchmarks.
+noted. Exchange rates are development A/B measurements, not headline benchmarks. Follow-up work from the
+optimization review is in [ada-review](ada-review.md).
 
 ## Measurement protocol
 
