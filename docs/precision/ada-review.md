@@ -90,3 +90,10 @@ pass fell from 13 chunks to 2 (pp16384's chunks halved from 3840 to 1920), so th
 802 t/s, pp16384 444 t/s, pp65536 917 t/s against the 805/865/1246 t/s baseline. The buffers must fit beside the
 13-chunk pass (the pass spare at 2048 rows is ~0.9 GiB); pairing only pays if the pair's FP32 H does not double, for
 example by fusing the up product's relu2 + q8_1 epilogue so `hf` (335 MiB at 2048 rows) goes away.
+
+Decode (same pack/profile, `-t struct --spec 0`, max-context sized to the fixture): 17.8 tok/s over 6461 tokens.
+Tier stats: 42.9% VRAM, 15.5% bus copy, 41.6% CPU pool; the pool ran 6.27 TB of batches in 179 s (35 GB/s) - about
+1 GB of CPU-computed expert blobs a token at the 138.8 GiB RAM tier's ~9 MB an expert. Decode on 12 GB is bound by
+the CPU pool's 43 AVX2 workers and the PCIe copies, the prompt by the expert streaming; any Ada kernel work would
+only move the compute share (~10% of the time). A drafter (the pack ships one) and the pool's AVX2 kernels are the
+levers, not the prompt products.
