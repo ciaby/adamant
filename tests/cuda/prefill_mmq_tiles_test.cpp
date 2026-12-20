@@ -182,7 +182,7 @@ struct Rig {
 
     // The batch starts at x[skip]. The group starts at row first of this batch.
     uint64_t launch(const Weights& w, const std::vector<int32_t>& cnt, int opt, const char* shape, bool list, Stats& st,
-                    int first = 0, int64_t grid_rows = 0) {
+                    int first = 0, int64_t grid_rows = 0, bool null_ids = false, bool compact = false) {
         const int n = (int) cnt.size(), W = w.W;
         std::vector<int32_t> b((size_t) n + 1, first);
         int32_t most = 0;
@@ -198,10 +198,12 @@ struct Rig {
             ck(cudaMemsetAsync(dst.p, 0xFF, (size_t) rows_max * LD * 4, s), "dst");   // every float a NaN nothing computes
             mmq::Product p;
             p.w = ptr ? nullptr : w.flat.p; p.type = (int) w.t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
-            p.n = n; p.xq = xq.p; p.bounds = bounds.as<int32_t>(); p.ids = ident.as<int32_t>();
+            p.n = n; p.xq = xq.p; p.bounds = bounds.as<int32_t>();
+            p.ids = null_ids ? nullptr : ident.as<int32_t>();
             p.total_rows = rows_max - skip; p.max_rows = grid_rows > 0 ? grid_rows : most; p.dst = dst.as<float>();
             p.ld_dst = LD;
             p.opt_rows = opt;
+            p.compact = compact;
             if (ptr) p.w_ptrs = w.ptrs.as<const void*>();
             ctx.run(p, s);
             out[ptr].resize((size_t) rows_max * LD);
@@ -318,6 +320,11 @@ bool format(Rig& rig, ggml_type t, bool list) {
             const uint64_t full = rig.launch(w, cnt, 4, "compact off", list, st);
             const uint64_t compact = rig.launch(w, cnt, 4, "compact on", list, st, 0, rows);
             if (full != compact) throw std::runtime_error(std::string(ggml_type_name(t)) + " compact grid DIFFERS");
+            // The same grid without a destination id map (the product writes sorted row indices either way).
+            const uint64_t full_null = rig.launch(w, cnt, 4, "compact flag off", list, st, 0, 0, true, false);
+            const uint64_t compact_null = rig.launch(w, cnt, 4, "compact flag on", list, st, 0, rows, true, true);
+            if (full_null != full || compact_null != compact)
+                throw std::runtime_error(std::string(ggml_type_name(t)) + " compact grid without ids DIFFERS");
         }
     }
     std::printf("%s: %d launches, relative RMS at most %.2e (mean %.2e), worst row %.2e, worst value %.3f of its row's RMS, "

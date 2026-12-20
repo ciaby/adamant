@@ -773,6 +773,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.dst = b.hf;
     up.ld_dst = F;
     up.w_ptrs = reinterpret_cast<const void* const*>(up_blobs);
+    up.compact = true;   // up has no id map: the compact whole-tile grid needs the flag
     ctx->run(up, st);
     mmq::relu2_quantize(b.hf, b.hq, kTypeMxfp4, F, F, max_pairs, g.clamp, st);
     mmq::Product dn = up;

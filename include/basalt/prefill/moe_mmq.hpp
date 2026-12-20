@@ -70,6 +70,9 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
+    /// Whole-tile compact per-expert grid (requires `bounds` and `w_ptrs`): one tile per expert's real rows instead
+    /// of a fixed grid of `max_rows/J` tiles per expert. Products with `ids` already use it when it is smaller.
+    bool compact = false;
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
