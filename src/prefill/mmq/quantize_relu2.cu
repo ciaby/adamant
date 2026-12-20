@@ -2,21 +2,15 @@
 // IEEE-tanh fused squared ReLU + block_q8_1_mmq quantization (compiled without -use_fast_math so the activation matches
 // standalone relu2 bit-for-bit, while using __fdividef for the q8_1 scale to match quantize_mmq_q8_1 bit-for-bit).
 #include "quantize.cuh"
+#include "relu2_exact.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include <cstdint>
 #include <type_traits>
 
 namespace {
 
-static __device__ __forceinline__ signed char mmq_q8_clamp_exact(const float v) {
-    const float r = roundf(v);
-    return (signed char) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : isnan(r) ? 0.0f : r);
-}
-
-static __device__ __forceinline__ float relu2_exact(const float x, const float cap) {
-    const float v = fmaxf(cap * tanhf(x / cap), 0.0f);
-    return v * v;
-}
+using basalt::prefill::relu2_detail::q8_clamp_exact;
+using basalt::prefill::relu2_detail::relu2_exact;
 
 template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void relu2_quantize_mmq_q8_1(
@@ -60,10 +54,10 @@ static __global__ void relu2_quantize_mmq_q8_1(
                 d_inv = __fdividef(1.0f, d);
             }
         }
-        q.x = mmq_q8_clamp_exact(xi.x * d_inv);
-        q.y = mmq_q8_clamp_exact(xi.y * d_inv);
-        q.z = mmq_q8_clamp_exact(xi.z * d_inv);
-        q.w = mmq_q8_clamp_exact(xi.w * d_inv);
+        q.x = q8_clamp_exact(xi.x * d_inv);
+        q.y = q8_clamp_exact(xi.y * d_inv);
+        q.z = q8_clamp_exact(xi.z * d_inv);
+        q.w = q8_clamp_exact(xi.w * d_inv);
     }
 
     float sum = 0.0f;

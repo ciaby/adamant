@@ -173,9 +173,9 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += input_bytes(g, R, false);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
 #if BASALT_CUDA_CC >= 89 && BASALT_CUDA_CC < 120
-    sum += mmq::q8_bytes(P, g.n_latent) + (uint64_t) P * g.n_ff_exp * 4 + mmq::q8_bytes(P, g.n_ff_exp) + mx::act_bytes(R, g.n_ff);
+    sum += mmq::q8_bytes(P, g.n_latent) + mmq::q8_bytes(P, g.n_ff_exp) + mx::act_bytes(R, g.n_ff);
 #elif BASALT_CUDA_CC < 89
-    sum += mmq::q8_bytes(P, g.n_latent) + (uint64_t) P * g.n_ff_exp * 4 + mmq::q8_bytes(P, g.n_ff_exp) + (uint64_t) R * g.n_ff * 4;
+    sum += mmq::q8_bytes(P, g.n_latent) + mmq::q8_bytes(P, g.n_ff_exp) + (uint64_t) R * g.n_ff * 4;
 #endif
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
@@ -221,12 +221,10 @@ cudaError_t PromptPath::alloc_all() {
 #elif BASALT_CUDA_CC >= 89
     eb_.xq_h = a(mx::act_bytes(R, g.n_ff));
     eb_.xq_g = a(mmq::q8_bytes(P, LT));
-    eb_.hf = (float*) a((size_t) P * F * 4);
     eb_.hq = a(mmq::q8_bytes(P, F));
 #else
     hf_ = (float*) a((size_t) R * g.n_ff * 4);
     eb_.xq_g = a(mmq::q8_bytes(P, LT));
-    eb_.hf = (float*) a((size_t) P * F * 4);
     eb_.hq = a(mmq::q8_bytes(P, F));
 #endif
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
@@ -347,21 +345,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
-    // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
-    // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
-    int pass = 1;
-    if (most > 0 && rows > rows_) {
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            err = "cannot query free memory for prompt passes";
-            return false;
-        }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
-        free_b += tier->lent_bytes();
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) ((rows + rows_ - 1) / rows_)});
-    }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
     // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
@@ -376,6 +359,24 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
+    }
+    // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
+    // several reads the same numbers. Their streams take the room the shared buffers left in the loan.
+    int pass = 1;
+    if (most > 0 && rows > rows_) {
+        const uint64_t max_chunks = (uint64_t) ((rows + rows_ - 1) / rows_);
+        const uint64_t per = (uint64_t) rows_ * pass_row_bytes(g) + 512;   // and the allocations' 256-byte rounding
+        uint64_t room = bufs_.left;
+        if (protect) {
+            size_t free_b = 0, total_b = 0;
+            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                err = "cannot query free memory for prompt passes";
+                free_all();
+                return false;
+            }
+            room = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        }
+        pass = (int) std::min<uint64_t>((uint64_t) kMaxPass, std::min(max_chunks, 1 + room / per));
     }
     pass_streams_.assign(1, w_->streams);
     pass_io_.assign(1, w_->io);
@@ -770,18 +771,18 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.bounds = b.bounds;
     up.total_rows = max_pairs;
     up.max_rows = rows;   // each token picks distinct experts: at most one pair per expert per token
-    up.dst = b.hf;
-    up.ld_dst = F;
     up.w_ptrs = reinterpret_cast<const void* const*>(up_blobs);
     up.compact = true;   // up has no id map: the compact whole-tile grid needs the flag
+    up.relu2_q8 = b.hq;  // squared ReLU + q8_1 straight from the up product's epilogue
+    up.relu2_cap = g.clamp;
     ctx->run(up, st);
-    mmq::relu2_quantize(b.hf, b.hq, kTypeMxfp4, F, F, max_pairs, g.clamp, st);
     mmq::Product dn = up;
     dn.w_rows = LT;
     dn.w_cols = F;
     dn.expert_bytes = mmq::matrix_bytes(kTypeMxfp4, LT, F);
     dn.xq = b.hq;
     dn.ids = b.dst;   // MMQ reads a row's destination inside its expert's bounds
+    dn.relu2_q8 = nullptr;
     dn.dst = out;
     dn.ld_dst = LT;
     dn.w_ptrs = reinterpret_cast<const void* const*>(dn_blobs);

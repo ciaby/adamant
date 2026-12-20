@@ -6,6 +6,7 @@
 #pragma once
 
 #include "mmq_common.cuh"
+#include "relu2_exact.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -238,6 +239,56 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
     }
 }
 
+// The fused squared ReLU + q8_1 writeback for the MXFP4 prompt up product (J = 128, I = 128, 256 threads): each
+// warp holds 32-value groups of the 128-value block (warp/2), and its eight lanes with the same lane%4 hold the 32
+// values of one row j in the D4 layout. The codes and scales are the bits of relu2 then quantize_mmq_q8_1.
+static __device__ __forceinline__ void ggml_cuda_mmq_write_back_relu2_q8_d4(
+        const float * __restrict__ sum, const int * __restrict__ ids_dst, block_q8_1_mmq * __restrict__ q8_col,
+        const int j_max, const float cap) {
+    using basalt::prefill::relu2_detail::q8_clamp_exact;
+    using basalt::prefill::relu2_detail::relu2_exact;
+    typedef tile<16, 8, int> tile_C;
+    constexpr int J = 128, ntx = 2, ne = tile_C::ne;
+    const int laneq = threadIdx.x >> 2, lane4 = threadIdx.x & 3;
+    const int j_tile = (threadIdx.y % ntx) * tile_C::J;
+    const int kcol = threadIdx.y / ntx;
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+#pragma unroll
+        for (int je = 0; je < 2; ++je) {
+            const int base = (j0 / tile_C::J) * ne;
+            const float v0 = relu2_exact(sum[base + je], cap);
+            const float v1 = relu2_exact(sum[base + je + 2], cap);
+            const float v2 = relu2_exact(sum[base + ne + je], cap);
+            const float v3 = relu2_exact(sum[base + ne + je + 2], cap);
+            float amax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+            float d = 0.0f;
+            char4 q = make_char4(0, 0, 0, 0);
+            if (amax > 0.0f) {
+                const float d_inv = __fdividef(127.0f, amax);
+                d = __fdividef(1.0f, d_inv);
+                q.x = q8_clamp_exact(__fmul_rn(v0, d_inv));
+                q.y = q8_clamp_exact(__fmul_rn(v1, d_inv));
+                q.z = q8_clamp_exact(__fmul_rn(v2, d_inv));
+                q.w = q8_clamp_exact(__fmul_rn(v3, d_inv));
+            }
+            const int j = j0 + j_tile + 2 * lane4 + je;
+            if (j <= j_max) {
+                block_q8_1_mmq * blk = q8_col + ids_dst[j];
+                if (laneq == 0) blk->d4[kcol] = d;
+                int8_t * qs = blk->qs + kcol * 32;
+                qs[laneq] = q.x;
+                qs[8 + laneq] = q.y;
+                qs[16 + laneq] = q.z;
+                qs[24 + laneq] = q.w;
+            }
+        }
+    }
+}
+
 // The functions that load a tile, take dot products over it and write the result back, for one format.
 struct ggml_cuda_mmq_util_funcs {
     ggml_cuda_mmq_load_tiles_t load_tiles;
@@ -379,7 +430,8 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y, const int offset_y,
-        const int * __restrict__ ids_dst, float * __restrict__ dst, const int offset_dst, float * __restrict__ tmp_fixup,
+        const int * __restrict__ ids_dst, float * __restrict__ dst, block_q8_1_mmq * __restrict__ q8_col,
+        const float q8_cap, const int offset_dst, float * __restrict__ tmp_fixup,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const bool fixup) {
 
@@ -439,6 +491,15 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();
     }
 
+    if constexpr (type == GGML_TYPE_MXFP4 && J == 128 && !fallback) {
+        static_assert(ggml_cuda_mmq_get_nthreads(type, J, fallback) == 256 &&
+                      ggml_cuda_mmq_get_I(type, J, fallback) == QK8_1_MMQ,
+                      "the fused squared ReLU epilogue is for the MXFP4 J=128 128x128 tile");
+        if (q8_col != nullptr) {
+            ggml_cuda_mmq_write_back_relu2_q8_d4(sum, ids_dst, q8_col, tile_y_max_j, q8_cap);
+            return;
+        }
+    }
     write_back(sum, ids_dst, fixup ? tmp_fixup + blockIdx.x*(J*I) : dst + offset_dst, fixup ? I : stride_col_dst,
                fixup ? I : tile_x_max_i, fixup ? J : tile_y_max_j);
 }
@@ -464,7 +525,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx) {
+        const uint3 ntx, block_q8_1_mmq * __restrict__ q8_dst, const float q8_cap) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
@@ -550,8 +611,9 @@ static __global__ void mul_mat_q(
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
 
+        block_q8_1_mmq * q8_col = q8_dst ? q8_dst + (size_t) it * (size_t) ncols_y : nullptr;
         mul_mat_q_process_tile<type, J, fallback>
-            (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
+            (xp, offset_x, y, offset_y, ids_dst_shared, dst, q8_col, q8_cap, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, false);
         return;
@@ -673,8 +735,9 @@ static __global__ void mul_mat_q(
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
 
+        block_q8_1_mmq * q8_col = q8_dst ? q8_dst + (size_t) it * (size_t) ncols_y : nullptr;
         mul_mat_q_process_tile<type, J, fallback>
-            (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
+            (xp, offset_x, y, offset_y, ids_dst_shared, dst, q8_col, q8_cap, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup);
 
@@ -843,6 +906,8 @@ struct mmq_args {
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
     bool compact = false; // take the compact per-expert grid even without ids_dst
+    void * q8_dst = nullptr;   // optional squared ReLU + q8_1 D4 output in place of dst (MXFP4, J=128)
+    float q8_cap = 0.0f;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -897,7 +962,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+             ntx_fd, (block_q8_1_mmq*) args.q8_dst, args.q8_cap);
         return;
     }
 
@@ -906,7 +971,9 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const bool whole = tiles_efficiency_percent >= 90;
+    // The fused squared ReLU epilogue writes complete rows: every block owns whole tiles (no fixup buffer).
+    const bool epi = args.q8_dst != nullptr;
+    const bool whole = epi || tiles_efficiency_percent >= 90;
     dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
     if constexpr (has_x_ptrs) {
         if (whole && args.expert_bounds && args.nsamples_y == 1 && (args.ids_dst || args.compact)) {
@@ -936,7 +1003,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd);
+         ntx_fd, (block_q8_1_mmq*) args.q8_dst, args.q8_cap);
 
     if (!fixup_needed) {
         return;
@@ -961,8 +1028,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 }
 
-template <ggml_type type, bool fallback>
-void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+template <ggml_type type>
+static int mul_mat_q_pick_J(int64_t ncols_opt, bool fallback) {
     const int    id    = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
@@ -979,13 +1046,19 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
             continue;
         }
 
-        const int ntiles_x = (args.ncols_opt + config.J - 1) / config.J;
+        const int ntiles_x = (ncols_opt + config.J - 1) / config.J;
 
         if (ntiles_x < ntiles_J_best) {
             J_best = J;
             ntiles_J_best = ntiles_x;
         }
     }
+    return J_best;
+}
+
+template <ggml_type type, bool fallback>
+void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    const int J_best = mul_mat_q_pick_J<type>(args.ncols_opt, fallback);
 
     switch (J_best) {
         case   8:

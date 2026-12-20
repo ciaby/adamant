@@ -165,8 +165,8 @@ struct Rig {
     mmq::Context ctx;
     cudaStream_t s;
     Rig(int sms, cudaStream_t s)
-        : sms(sms), rows_max(std::max(2 * 128 + 2, 128 + 3 * sms)), x((size_t) rows_max * C), x_dev(x.size() * 4),
-          xq(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, GROUP) + 1) * 4),
+        : sms(sms), rows_max(std::max(6000, 128 + 3 * sms)), x((size_t) rows_max * C), x_dev(x.size() * 4),
+          xq(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, 512) + 1) * 4),
           ident((size_t) rows_max * 4), s(s) {
         std::mt19937 rng(4242);
         std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -333,6 +333,65 @@ bool format(Rig& rig, ggml_type t, bool list) {
     return st.ok;
 }
 
+// The MXFP4 up product's fused squared ReLU + q8_1 epilogue writes the bits of the FP32 product followed by
+// relu2_quantize, on the compact grid with no destination id map (the Mistral 5 prompt form).
+void fused_case(Rig& rig, cudaStream_t s, int W, int n, std::vector<int32_t> cnt, int max_rows) {
+    const ggml_type t = GGML_TYPE_MXFP4;
+    const int C = 768;
+    std::mt19937 rng(77 + W);
+    Weights w(t, W, n, rng, C, false);
+    mmq::load((int) t, W, true);
+    std::vector<int32_t> b((size_t) n + 1, 0);
+    for (int e = 0; e < n; ++e) b[(size_t) e + 1] = b[(size_t) e] + cnt[(size_t) e];
+    const int T = b[(size_t) n];
+    if (T > rig.rows_max) throw std::runtime_error("fused epilogue test rows exceed the rig");
+    ck(cudaMemcpyAsync(rig.bounds.p, b.data(), b.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
+    mmq::quantize(rig.x_dev.as<float>(), nullptr, rig.xq.p, (int) t, C, C, T, s);
+    const size_t qb = mmq::q8_bytes(T, W);
+    Dev dst((size_t) T * W * 4), hq_ref(qb), hq_f(qb);
+    ck(cudaMemsetAsync(dst.p, 0, (size_t) T * W * 4, s), "dst");
+    ck(cudaMemsetAsync(hq_ref.p, 0, qb, s), "hq ref");
+    ck(cudaMemsetAsync(hq_f.p, 0, qb, s), "hq fused");
+    mmq::Product p;
+    p.w = nullptr; p.type = (int) t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
+    p.n = n; p.xq = rig.xq.p; p.bounds = rig.bounds.as<int32_t>(); p.ids = rig.ident.as<int32_t>();
+    p.total_rows = T; p.max_rows = max_rows; p.dst = dst.as<float>(); p.ld_dst = W; p.w_ptrs = w.ptrs.as<const void*>();
+    rig.ctx.run(p, s);
+    const float cap = 16.f;
+    mmq::relu2_quantize(dst.as<float>(), hq_ref.p, (int) t, W, W, T, cap, s);
+    mmq::Product q = p;
+    q.ids = nullptr; q.dst = nullptr; q.ld_dst = 0; q.compact = true; q.relu2_q8 = hq_f.p; q.relu2_cap = cap;
+    rig.ctx.run(q, s);
+    ck(cudaStreamSynchronize(s), "fused epilogue launch");
+    std::vector<uint8_t> ref(qb), got(qb);
+    ck(cudaMemcpy(ref.data(), hq_ref.p, qb, cudaMemcpyDeviceToHost), "hq ref");
+    ck(cudaMemcpy(got.data(), hq_f.p, qb, cudaMemcpyDeviceToHost), "hq fused");
+    if (ref != got) throw std::runtime_error("mxfp4 fused relu2+q8 epilogue DIFFERS from relu2_quantize");
+    std::printf("mxfp4 fused relu2+q8 epilogue: %d rows x %d, bits equal to relu2_quantize\n", T, W);
+}
+
+// The MXFP4 up product's fused squared ReLU + q8_1 epilogue writes the bits of the FP32 product followed by
+// relu2_quantize, on the compact grid with no destination id map (the Mistral 5 prompt form).
+void fused_epilogue(Rig& rig, cudaStream_t s) {
+    {
+        std::vector<int32_t> cnt(GROUP, 4);
+        cnt[0] = 129, cnt[1] = 1, cnt[2] = 10;
+        fused_case(rig, s, 512, GROUP, cnt, 256);   // one expert spanning two tiles
+    }
+    {
+        // prompt geometry: 4096 output rows, 6000 pairs over 32 experts, max_rows = 600 (fewer than total_rows)
+        std::vector<int32_t> cnt(GROUP, 187);
+        cnt[0] = 203;
+        fused_case(rig, s, 4096, GROUP, cnt, 600);
+    }
+    {
+        // 512 experts (the Mistral 5 expert count)
+        std::vector<int32_t> cnt(512, 11);
+        cnt[0] = 379;
+        fused_case(rig, s, 512, 512, cnt, 600);
+    }
+}
+
 // --bench: one product of 16 experts at a gate/up pair's shape, timed both ways to address the weights
 void bench(cudaStream_t s) {
     constexpr int W = 1280, COLS = 2560, N = 16, ROWS = N * 256, RUNS = 5, REPS = 20;
@@ -402,6 +461,7 @@ int main(int argc, char** argv) {
         }
         {
             Rig rig(sms, s);
+            fused_epilogue(rig, s);
             for (ggml_type t : kFormats) ok = format(rig, t, list) && ok;
         }
         cudaStreamDestroy(s);

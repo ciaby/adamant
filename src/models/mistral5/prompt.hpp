@@ -44,8 +44,7 @@ struct ExpertBufs {
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
     void* xq_g = nullptr;   // MMQ q8_1 rows [max_pairs][n_latent] gathered by token (below 12.0)
-    float* hf = nullptr;    // H [max_pairs][n_ff_exp] in FP32 (below 12.0)
-    void* hq = nullptr;     // MMQ q8_1 rows [max_pairs][n_ff_exp] of H (below 12.0)
+    void* hq = nullptr;     // MMQ q8_1 rows [max_pairs][n_ff_exp] of H, written by the up product's epilogue
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
