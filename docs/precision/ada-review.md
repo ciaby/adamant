@@ -243,3 +243,34 @@ checks the compact grid with and without an id map against the dense grid on all
 `greedy_identity.py` against the pre-change binary prints `GREEDY IDENTICAL` (144 tokens, spec 0).
 
 Mistral 5 prompt (`-p 4096,16384,65536`, 220 W): engine 861/874/2300 -> **860/870/2490 t/s**; wall 767/848/2436 t/s.
+
+## Review items 8/9: fused up-product epilogue, FP32 H removed, pass capacity
+
+The sm_89/sm_86 prompt expert up product wrote FP32 H [max_pairs][4096] (320 MiB at 2048-row chunks,
+640 MiB at 4096) and then ran `relu2_quantize` over it. The MXFP4 MMQ writeback now has an optional
+epilogue that applies the squared ReLU to the register sums and writes the D4 `block_q8_1_mmq` rows
+(codes and scales) directly, the same bits as relu2 + quantize. The exact libdevice tanh sequence
+is spelled once in `src/prefill/mmq/relu2_exact.cuh` with rounded intrinsics and the exact ex2/rcp
+approximations, so the `--use_fast_math` MMQ instance and the non-fast `relu2_quantize` match; the
+fused epilogue is only instantiated for the MXFP4 J=128 tile (the prompt path always selects it).
+
+Parity: `prefill_mmq_tiles_test` compares the epilogue with FP32 product + `relu2_quantize` bit for
+bit at 256x512, 6000x4096 (prompt shape) and 6000x512 with 512 experts (all PASS; all 20 formats'
+tiles also PASS). With the HF allocation kept as a diagnostic (`hfdummy`) the new binary's greedy
+output is bit-identical to the pre-epilogue binary on 600-, 3700- and 9000-token prompts (the last
+with passes of 2x4608 vs single-chunk passes), confirming the epilogue and pass sizing preserve
+bits. Removing H changes the prompt's loan footprint, so the tier lends fewer strategies/slots and
+restores a different resident expert set; decode placement can then round differently (the existing
+tier behaviour, not prompt arithmetic). `--expert-cache N --diag-tier-frozen` pins placement enough
+for short-prompt comparisons.
+
+The prompt pass count was computed from free VRAM minus unshared buffer estimates, missing the room
+sharing frees inside the loan; after the hf removal it collapsed to 1 chunk/pass (6.5x more expert
+staging copies, 919 t/s at pp65536). It now sizes from `bufs_.left` after `alloc_all` (or free room
+above the floor in the protect case), giving passes of 4x3840 at pp16384 and 6x4096 at pp65536.
+Removing hf also lets the 12 GiB card fit 4096-row chunks at pp65536 (previously 2048).
+
+Mistral 5 prompt (`-p 4096,16384,65536`, 220 W, run alone): engine **875/2963/2890 t/s**; wall
+799/2804/2832 t/s. The chunk-width change feeds more rows to cuBLAS dense prompt projections, whose
+kernel choice depends on rows, so their last bits can change against 2048-row chunks; expert
+products are row-wise bit-exact.
