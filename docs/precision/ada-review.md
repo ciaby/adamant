@@ -191,3 +191,21 @@ spec 8 173/412/172, spec 6 199/435/171, spec 4 205/372/173 t/s (the first spec-8
 interval; earlier clean spec-8 runs read 198/435/170). Spec 4 costs struct 14% (its acceptance is ~95%, so it
 benefits from the wider window) while moving conv at most ~3%; spec 6 matches the clean spec-8 result. The default
 window of 8 is kept; no code change.
+
+## Review item 10: Mistral 5 per-request fixed cost
+
+The old ~1.9 s fixed-cost figure was from the 0.9.0 profile. In the current merged build's serve logs, pp4096
+(3737 tokens) reads in 5.187 s against 4.64 s at the 806 t/s engine rate (~0.55 s over), pp16384 (14856 tokens)
+reads in 17.69 s against 17.21 s at 863 t/s (~0.48 s over), and the middle-depth request's 32 generated tokens
+take 0.827 s at 38.7 tok/s. The per-request overhead is now ~0.5 s plus the short decode; it is not a 1.9 s
+fixed block to optimize separately.
+
+## Review item 12: Mistral 5 decode profile
+
+A 32-token struct request on the MXFP4 Mistral 5 pack (spec 4, max-context 8192) generated 66.1 tok/s (484 ms)
+after a 97-token prompt read (852 ms); the decode cache hit rate was 67.0%. Decode kernel totals: `moe_merge_kernel`
+812 calls / 518.7 ms (spin-waiting for the CPU/peer rows), `mx_mmvq_kernel` 4583 / 250.7 ms, staged gate/up and
+down 828 calls each / 42 ms, `bf16_f32_mmvf_*` 31.6 ms, `step_rows_kernel` 14.9 ms. The tier served 53.2% of
+lookups from the CPU pool, whose batches read 37.45 GB in 687.6 ms (54.5 GB/s). Decode time is therefore dominated
+by the off-card expert tier's CPU/RAM bandwidth and the merge wait, not by a single GPU kernel; the CPU pool is
+already at the host memory bandwidth ceiling for this pack, so no further decode kernel change is justified here.
