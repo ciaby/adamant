@@ -138,6 +138,7 @@ private:
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    bool no_scratch_ = false;           // lend the tier by releasing its slots: the arena's pages are free VRAM
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;

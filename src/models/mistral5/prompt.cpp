@@ -319,7 +319,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t short_b = need - avail;
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, 2);
+        const bool lent = round < 8 && tier->partial_lend() &&
+                          (no_scratch_ ? tier->lend(need) : tier->lend(need, true, savings() + kMargin, 2));
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -345,6 +346,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
+    // A scratch loan can only hold the staging if the staging is no larger than the loan or than the free VRAM beside
+    // it: a single allocation cannot use both. In that case let the tier release its slots to the driver and allocate
+    // the prompt's buffers from free VRAM instead (as a lend without scratch does).
+    if (!no_scratch_ && tier->lent_bytes() > 0) {
+        const uint64_t staging = 2ull * (uint64_t) most * slot + 4096;
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for the prompt staging";
+            return false;
+        }
+        if (staging > tier->lent_bytes() && staging > free_b) {
+            no_scratch_ = true;
+            if (!restore_tier(st, err)) return false;
+            return begin(st, rows, windows, err);
+        }
+    }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
     // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
@@ -361,21 +378,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
-    // several reads the same numbers. Their streams take the room the shared buffers left in the loan.
+    // several reads the same numbers. Their streams take the room the shared buffers left plus free VRAM above the floor.
     int pass = 1;
     if (most > 0 && rows > rows_) {
         const uint64_t max_chunks = (uint64_t) ((rows + rows_ - 1) / rows_);
         const uint64_t per = (uint64_t) rows_ * pass_row_bytes(g) + 512;   // and the allocations' 256-byte rounding
-        uint64_t room = bufs_.left;
-        if (protect) {
-            size_t free_b = 0, total_b = 0;
-            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-                err = "cannot query free memory for prompt passes";
-                free_all();
-                return false;
-            }
-            room = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for prompt passes";
+            free_all();
+            return false;
         }
+        const uint64_t room = bufs_.left + (free_b > tier->free_floor() ? free_b - tier->free_floor() : 0);
         pass = (int) std::min<uint64_t>((uint64_t) kMaxPass, std::min(max_chunks, 1 + room / per));
     }
     pass_streams_.assign(1, w_->streams);
