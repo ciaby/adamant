@@ -230,8 +230,12 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                 hash = (hash ^ word) * 1099511628211ULL;
             }
         }
+#if BASALT_CUDA_CC >= 120
         std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
         check(hash == frozen, what);
+#else
+        (void) hash;   // the frozen hashes are the Blackwell tensor cores' accumulation order
+#endif
     }
     bool same = true;
     for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
