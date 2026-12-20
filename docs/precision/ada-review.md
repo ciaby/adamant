@@ -97,3 +97,25 @@ Tier stats: 42.9% VRAM, 15.5% bus copy, 41.6% CPU pool; the pool ran 6.27 TB of 
 the CPU pool's 43 AVX2 workers and the PCIe copies, the prompt by the expert streaming; any Ada kernel work would
 only move the compute share (~10% of the time). A drafter (the pack ships one) and the pool's AVX2 kernels are the
 levers, not the prompt products.
+
+## Upstream merge (Basalt main 5da016234)
+
+Merged `origin/main` (203 upstream commits, 328 files) into the fork (`36fe3a98e`). 19 conflicts: 15 mechanical
+(delete/modify CI and the old dense_ops split file kept deleted; docs/flags regenerated with `tools/flags/gen.py`
+from the merged `data/flags.toml`; cmake test lists combined; `ops.cu` keeps the 32-lane cp16 producer with
+upstream's `ld` rename; `streams.cu` keeps the below-sm_90 fallback beside upstream's `step_kernel<3072>`;
+`kv_stream.cu` passes `n_q` to the merged `resolve_kernel`; `runtime.cpp` keeps the aux sweep beside upstream's
+`bad_alloc` guard; `mistral5.cmake` links `mmq` and `prefill_mxfp8`). Three needed the Ada re-attach:
+- `mistral5/prompt.hpp` + `prompt.cpp`: upstream's prompt has no below-12.0 path (0 `mmq`/`BASALT_CUDA_CC`); our
+  sm_89 MXFP8 prompt products (`native_mxfp8_prompt_mmvq`/`_relu2_`), the below-12.0 MMQ expert product (moe_mmq +
+  `relu2_quantize`), the q8_1 latent quantize inside `experts()`, the MMQ context setup and the below-12.0 buffer
+  sizes were re-applied onto upstream's `PromptBuffers`/loan layout and shared `act_` input buffer;
+  `kernels_parity.cpp` keeps our `test_mxfp8_prompt`/`test_relu2_quantize` beside upstream's new test headers;
+  `bench_mma_peak.cu` guards its block-scaled MMA asm to sm_100+.
+
+Results (220 W, single card): Mistral 5 `-p 4096,16384,65536`: 844 / 866 / 1247 t/s (was 806 / 865 / 1246);
+Qwen4 IQ3_S `-t conv,struct,prose --seed 1`: 197 / 436 / 168 t/s (was 196 / 422 / 168). `mistral5_kernels_parity`
+passes (incl. `mxfp8 prompt max_rel=5.662e-04`, fused relu2+q8 bench 184 -> 40 us). At 64K the chunk fit is still
+188 MiB short of 4096 rows on 12 GB (borrowed-loan buffers now counted: 13-chunk pass of 2048 rows unchanged), so
+the Item 2 tile-width lever still needs another ~340 MiB with the pass, e.g. the remaining upstream prompt
+sharing/`eb_.xq_h` layout or a smaller `scores` scratch.
