@@ -64,3 +64,20 @@ The workable fix is fusing the expert product across 2-3 chunks of a pass (80-12
 fewer tiles and weight loads). For 2 chunks it needs about 0.6 GB more scratch (hf/hq/xq_g/ex_rows plus a per-chunk
 xa and latent), competing with the ~0.9 GB pass spare, so the pass shrinks from 13 to about 5 chunks. Not done:
 the pass loop in mistral5's prompt path needs per-chunk routing/latent state and the buffer work first.
+
+## Item 3: DeepSeek41 on Ada, first profile
+
+The model runs on one 12 GB Ada card untouched by the optimization steps: `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS`
+with the saved profile (40 layers x 384 experts, `--kv fp8`, `--max-context 8192` for the bench fixtures). Load 43 s
+(144.3 GiB placed: 138.8 GiB RAM expert tier, 5.46 GiB dense on the card, 4.69 GiB VRAM copies = 13 of 384 experts
+a layer); `-p 4096` read 3878 tokens in 10.0 s (386 t/s engine).
+
+The engine's prefill profile line for that read: attention 740 ms, FFN 7469 ms (81%), Engram 926 ms, other 1073 ms;
+layers 1.. 8986 ms (9216 ms a pass). The FFN streams the experts that live in the RAM tier over the Gen3 x16 link
+(11.5 GB/s probed) and/or the 43-worker CPU pool; decode stats for the run: 1.1% VRAM hit, 21.7% bus copy, 77.5% CPU
+pool (34.8 GB of pool batches in 897 ms, 38.8 GB/s).
+
+That is the hardware limit for this pack on a 12 GB card (a 248 GB pack with 97% of its experts off-card): prompt
+throughput is bounded by the link and the host memory, not by a kernel. Remaining levers if DeepSeek41 is pursued:
+overlapping the expert streaming with the prompt compute, the CPU pool's AVX2 kernels on the 77.5% decode share,
+the Engram pass (926 ms), and the chunk fit.
