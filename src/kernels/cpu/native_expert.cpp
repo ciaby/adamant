@@ -116,6 +116,16 @@ bool iq_any_exact_256_supported(int type) noexcept {
     return iq256_supported(type) || iq1_256_supported(type);
 }
 
+// Exact i-quant row types that take their row kernel at one token: IQ3_S when the gathered decode runs.
+bool iq_exact_256_one_token(int type) noexcept {
+    return type == GGML_TYPE_IQ3_S && iq256_gathers_fast();
+}
+
+bool iq_exact_256_pair_one_token(int gu_type, int up_type) noexcept {
+    return (iq1_256_supported(gu_type) && iq1_256_supported(up_type)) ||
+           (iq_exact_256_one_token(gu_type) && iq_exact_256_one_token(up_type));
+}
+
 void iq_any_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                            float* const* out, int r0, int r1) {
     if (iq1_256_supported(type)) {
@@ -424,7 +434,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         }
         if (!avx512 && avx2 && f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0 &&
             iq_any_exact_256_supported(f.gu_type) && iq_any_exact_256_supported(f.up_type) &&
-            (nt >= 2 || (nt == 1 && iq1_256_supported(f.gu_type) && iq1_256_supported(f.up_type)))) {
+            (nt >= 2 || (nt == 1 && iq_exact_256_pair_one_token(f.gu_type, f.up_type)))) {
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -447,7 +457,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
+    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || (nt == 1 && iq_exact_256_one_token(f.gu_type))) &&
+        f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -580,7 +591,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+    if (!avx512 && cpu_avx2_ok() && !f.tail && (nt >= 2 || (nt == 1 && iq_exact_256_one_token(f.d_type))) &&
+        iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
         iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
