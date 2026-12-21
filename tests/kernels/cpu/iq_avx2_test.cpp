@@ -519,12 +519,12 @@ int main(int argc, char** argv) {
             const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu((ggml_type) type);
             std::vector<uint8_t> dblob((size_t) kBenchRows * df.d_row);
             fill(dblob, type, 1700 + (uint64_t) type, 0);
-            std::vector<std::vector<uint8_t>> acts(6, std::vector<uint8_t>(cpu::kNativeHBytes));
-            for (int t = 0; t < 6; ++t) cpu::quantize_q8_K_avx2(hq_src.data(), acts[(size_t) t].data(), kBenchCols);
-            for (int nt : {2, 4, 6}) {
-                const void* hp2[6];
+            std::vector<std::vector<uint8_t>> acts(MAXT, std::vector<uint8_t>(cpu::kNativeHBytes));
+            for (int t = 0; t < MAXT; ++t) cpu::quantize_q8_K_avx2(hq_src.data(), acts[(size_t) t].data(), kBenchCols);
+            for (int nt : {2, 4, 6, 8}) {
+                const void* hp2[MAXT];
                 std::vector<std::vector<float>> out2(nt, std::vector<float>(kBenchRows));
-                float* op2[6];
+                float* op2[MAXT];
                 for (int t = 0; t < nt; ++t) { hp2[t] = acts[(size_t) t].data(); op2[t] = out2[(size_t) t].data(); }
                 const int reps = 20;
                 t0 = now_ms();
