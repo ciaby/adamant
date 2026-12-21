@@ -402,6 +402,13 @@ int main(int argc, char** argv) {
     failures += test_native_dispatch(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, 512, 256, glus[1], 307);
     failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 512, 256, glus[0], 308);
     failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, 512, 256, glus[2], 309);
+    // The DeepSeek-V4.1-Flash pack's expert geometry at one token (n_embd 5120, n_ff 2304): IQ1_S gate/up
+    // over an IQ1_S down (its layers 0-4) and over an IQ2_XXS down (its layers 5-19), plain and under the
+    // pack's clamped SwiGLU.
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, 5120, 2304, glus[0], 310);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, 5120, 2304,
+                                     {10.f, 0.f, 0.f, false}, 311);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, 5120, 2304, glus[0], 312);
 
     std::printf("iq1_avx2_test: %d failures\n", failures);
     if (failures != 0) return 1;
