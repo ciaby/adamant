@@ -474,7 +474,7 @@ int main(int argc, char** argv) {
                             (double) n * sizeof(float) / qus / 1e3);
             }
         }
-        for (int nt : {1, 2, 4, 5, 6, 8}) {
+        for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
             const void* hp[MAXT];
             const cpu::ActQ* ap[MAXT];
             for (int t = 0; t < nt; ++t) { hp[t] = hq.data(); ap[t] = &a; }
