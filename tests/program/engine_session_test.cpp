@@ -75,7 +75,8 @@ int main(int argc, char** argv) {
         // Replay one request's draft log for the bench's per-width report.
         if (argc >= 4 && std::strcmp(argv[2], "windows") == 0) {
             for (int i = 4; i + 1 < argc; ++i)
-                if (std::strcmp(argv[i], "--draft-log") == 0) std::filesystem::copy_file(argv[3], argv[i + 1]);
+                if (std::strcmp(argv[i], "--draft-log") == 0)
+                    std::filesystem::copy_file(argv[3], argv[i + 1], std::filesystem::copy_options::overwrite_existing);
             return stand_in("continuous");
         }
         return stand_in(argv[2]);
