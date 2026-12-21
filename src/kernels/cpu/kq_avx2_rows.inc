@@ -151,6 +151,18 @@ struct Acc128Store<NT, true> {
     inline __m128 load(int t) const { return _mm_load_ps(buf[t]); }
 };
 
+// Calls f with token indices 0..NT-1 as compile-time constants so the compiler emits the body once per token.
+template<int I> struct TokenIndex { static constexpr int value = I; };
+template<int NT, int I, typename F>
+BASALT_FORCEINLINE void for_tokens_impl(F& f) {
+    f(TokenIndex<I>{});
+    if constexpr (I + 1 < NT) for_tokens_impl<NT, I + 1>(f);
+}
+template<int NT, typename F>
+BASALT_FORCEINLINE void for_tokens(F&& f) {
+    for_tokens_impl<NT, 0>(f);
+}
+
 #include "kq_avx2_kquants.inc"
 
 // ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K)

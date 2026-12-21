@@ -1,6 +1,7 @@
 // src/kernels/cpu/kq_avx2_vnni.cpp - kq_avx2_rows.inc built with AVX-VNNI (`vpdpwssd` / `vpdpbusd`).
 // Only called behind cpu_avxvnni_ok().
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
 

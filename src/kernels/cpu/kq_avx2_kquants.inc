@@ -108,7 +108,8 @@ void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
         const __m256i q2s7 =
             _mm256_shuffle_epi8(_mm256_srli_si256(lut1, 12), _mm256_and_si256(_mm256_srli_epi16(q2_1, 6), m3));
 
-        for (int t = 0; t < NT; ++t) {
+        for_tokens<NT>([&](auto ti) {
+            constexpr int t = decltype(ti)::value;
             const block_q8_K* y = (const block_q8_K*) ((const uint8_t*) act[t] + y_off);
             const uint8_t* yq = (const uint8_t*) y->qs;
 #if BASALT_KQ_AVX2_VNNI
@@ -140,7 +141,7 @@ void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
                 _mm256_add_epi32(_mm256_madd_epi16(ones, p2), _mm256_madd_epi16(ones, p3)));
 #endif
             acc.fmadd(t, _mm256_set1_ps(y->d * xd), _mm256_cvtepi32_ps(sumi));
-        }
+        });
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc.load(t));
     }

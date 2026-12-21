@@ -2,6 +2,7 @@
 // rows (kq_avx2_rows.inc), runtime dispatch to the AVX-VNNI build when cpu_avxvnni_ok(), and the router's BF16 dot.
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
 
