@@ -266,6 +266,38 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
             }
         }
     }
+
+    // The native gate/up path tiles rows in 64-row pieces. Check partial tiles and preserve rows outside the range.
+    constexpr float kSentinel = -7654.25f;
+    const int r0 = 1, r1 = n_ff - 3, d0 = 1, d1 = n_embd - 3;
+    for (int nt : {1, 3, 6}) {
+        std::vector<float> got_ff((size_t) nt * n_ff, kSentinel), got_out((size_t) nt * n_embd, kSentinel);
+        float* ffp[kNT];
+        float* outp[kNT];
+        for (int t = 0; t < nt; ++t) {
+            ffp[t] = got_ff.data() + (size_t) t * n_ff;
+            outp[t] = got_out.data() + (size_t) t * n_embd;
+        }
+        native_gu_rows(f, blob.data(), ap, nt, ffp, r0, r1);
+        native_down_rows(f, blob.data(), hp, nt, outp, d0, d1);
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < n_ff; ++r) {
+                const float want = r >= r0 && r < r1 ? ref_ff[(size_t) t * n_ff + r] : kSentinel;
+                if (std::memcmp(ffp[t] + r, &want, sizeof(float)) != 0) {
+                    std::printf("FAIL native_gu_rows range %s/%s nt=%d t=%d r=%d\n", ggml_type_name(gu_type),
+                                ggml_type_name(up_type), nt, t, r);
+                    ++failures;
+                }
+            }
+            for (int r = 0; r < n_embd; ++r) {
+                const float want = r >= d0 && r < d1 ? ref_out[(size_t) t * n_embd + r] : kSentinel;
+                if (std::memcmp(outp[t] + r, &want, sizeof(float)) != 0) {
+                    std::printf("FAIL native_down_rows range %s nt=%d t=%d r=%d\n", ggml_type_name(d_type), nt, t, r);
+                    ++failures;
+                }
+            }
+        }
+    }
     return failures;
 }
 
