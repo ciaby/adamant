@@ -182,8 +182,9 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, const cpu::Sw
 }
 
 int check_extremes(Mode mode) {
-    // Sweeps all 16 MXFP4 nibble codes (including -6 and +6) against extreme Q8_0 activations (-127/+127)
-    // to guard the biased +12 vpdpbusd non-saturation boundary against ggml's single-token dot, bit for bit.
+    // Sweeps all 16 MXFP4 nibble codes (including -6 and +6) against extreme Q8_0 activations (-127/+127, the
+    // quantizer's range) to guard the biased +12 vpdpbusd non-saturation boundary against ggml's single-token
+    // dot, bit for bit.  -128 is checked separately in check_minus_128: ggml's sign trick truncates it.
     constexpr int n = 256, rows = 9, T = 8;
     const bool wide = mode == Mode::Avx512;
     const size_t stride = ggml_row_size(GGML_TYPE_MXFP4, n), up = stride * (size_t) rows;
@@ -245,6 +246,58 @@ int check_extremes(Mode mode) {
             if (std::memcmp(op[t], ref_dn[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
     }
     std::printf("  %-9s extremes n=%d rows=%d: %s\n", mode_name(mode), n, rows, bad ? "FAIL" : "ok");
+    return bad;
+}
+
+// Every activation byte -128 at scale 1: the row kernel's unsigned +12 bias and seed keep the dot exact over
+// the whole int8 range, while ggml's x86 sign trick truncates -128, so this checks against the double
+// reference rather than the ggml dots.  The Q8_0 activation quantizer cannot produce -128 (its range is
+// -127..127), so this pins robustness, not a production path.
+int check_minus_128(Mode mode) {
+    constexpr int n = 256, rows = 9;
+    const size_t stride = ggml_row_size(GGML_TYPE_MXFP4, n);
+    std::vector<uint8_t> weights((size_t) rows * stride);
+    for (int r = 0; r < rows; ++r) {
+        uint8_t* rp = weights.data() + (size_t) r * stride;
+        for (int b = 0; b < n / 32; ++b) {
+            uint8_t* blk = rp + (size_t) b * 17;
+            blk[0] = (uint8_t) (125 + ((r + b) & 3));
+            for (int k = 0; k < 16; ++k) {
+                const uint8_t lo = (uint8_t) ((r + b + k) & 0xF);
+                const uint8_t hi = (uint8_t) ((15 - ((r + b + k) & 0xF)) & 0xF);
+                blk[1 + k] = (uint8_t) (lo | (hi << 4));
+            }
+        }
+    }
+    const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, n);
+    std::vector<uint8_t> act(q8_row);
+    const uint16_t one_h = 0x3c00u;   // fp16 1.0
+    for (int b = 0; b < n / 32; ++b) {
+        uint8_t* blk = act.data() + (size_t) b * 34;
+        std::memcpy(blk, &one_h, 2);
+        std::memset(blk + 2, 0x80, 32);
+    }
+    const void* ap[1] = {act.data()};
+    std::vector<float> got(rows);
+    float* op[1] = {got.data()};
+    run_mode(mode, false, weights.data(), stride, 0, n, ap, 1, op, 0, rows);
+
+    const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    const auto* dx = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    std::vector<float> w(n), x(n);
+    dx->to_float(act.data(), x.data(), n);
+    double max_abs = 0;
+    int bad = 0;
+    for (int r = 0; r < rows; ++r) {
+        dw->to_float(weights.data() + (size_t) r * stride, w.data(), n);
+        double want = 0;
+        for (int i = 0; i < n; ++i) want += (double) w[i] * (double) x[i];
+        const double err = std::abs((double) got[r] - want);
+        max_abs = std::max(max_abs, err);
+        if (err > 1e-2 + 1e-4 * std::abs(want)) ++bad;
+    }
+    std::printf("  %-9s all-(-128) acts n=%d rows=%d: max_abs=%.2e %s\n", mode_name(mode), n, rows, max_abs,
+                bad ? "FAIL" : "ok");
     return bad;
 }
 
@@ -431,6 +484,7 @@ int main(int argc, char** argv) {
             bad += check(160, 17, false, true, m);
         }
         bad += check_extremes(m);
+        bad += check_minus_128(m);
     }
     if constexpr (!basalt::platform::kArm64) {
         if (cpu::mxfp4_256_fits(0, 64) || cpu::mxfp4_256_fits(64, 0) || cpu::mxfp4_256_fits(-64, 64) ||

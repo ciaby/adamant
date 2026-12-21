@@ -173,9 +173,11 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
     return bad;
 }
 
-// Zero inputs and quantizer-produced activation extremes (-127..+127) against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).
+// Zero inputs, quantizer-produced activation extremes (-127..+127) and a hand-packed all-(-128) token — the
+// byte the Q8_0 quantizer's range stops short of — against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).  The
+// -128 token pins the row kernels' agreement with the ggml dots on a byte no activation buffer carries.
 int check_extremes(Mode mode) {
-    constexpr int n = 128, rows = 9, T = 8;
+    constexpr int n = 128, rows = 9, T = 9;
     const bool wide = mode == Mode::Avx512;
     const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
     const auto* q = traits(GGML_TYPE_Q8_0);
@@ -193,6 +195,15 @@ int check_extremes(Mode mode) {
     std::vector<std::vector<uint8_t>> packed(T, std::vector<uint8_t>(act_row, 0));
     std::vector<float> x(n);
     for (int t = 0; t < T; ++t) {
+        if (t == T - 1) {   // hand-packed all-(-128) at scale 1: the quantizer's range stops at -127
+            const uint16_t one_h = 0x3c00u;   // fp16 1.0
+            for (int b = 0; b < n / 32; ++b) {
+                uint8_t* blk = packed[t].data() + (size_t) b * 34;
+                std::memcpy(blk, &one_h, 2);
+                std::memset(blk + 2, 0x80, 32);
+            }
+            continue;
+        }
         for (int i = 0; i < n; ++i) {
             if (t == 0) x[i] = 0.f;
             else if (t == 1) x[i] = 1.f;
