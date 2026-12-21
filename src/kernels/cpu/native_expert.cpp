@@ -451,7 +451,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
+    // With a tail the Q8_0 halves keep scale 1 (native_scales_supported forces gu == up == Q8_0), so the
+    // tail is inert for them and the row kernel's raw dots are the fallback's output unchanged.
+    if ((f.tail == 0 || f.gu_type == GGML_TYPE_Q8_0) && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -531,8 +533,9 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
-    // K-quant and Q5_0/Q5_1/Q8_0 row kernels; the latter also help at one token.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
+    // K-quant and Q5_0/Q5_1/Q8_0 row kernels; the latter also help at one token.  With a tail the Q8_0
+    // role keeps scale 1, so its raw dots are the fallback's output unchanged.
+    if ((f.tail == 0 || f.d_type == GGML_TYPE_Q8_0) && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

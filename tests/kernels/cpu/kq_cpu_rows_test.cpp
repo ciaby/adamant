@@ -420,6 +420,163 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
     return failures;
 }
 
+// Ulp distance between two floats under the IEEE ordering; equal values (including +-0) give 0.
+int64_t ulp_gap(float a, float b) {
+    int32_t ia, ib;
+    std::memcpy(&ia, &a, sizeof(ia));
+    std::memcpy(&ib, &b, sizeof(ib));
+    const int64_t ka = ia < 0 ? -(int64_t) (ia & 0x7FFFFFFF) : ia;
+    const int64_t kb = ib < 0 ? -(int64_t) (ib & 0x7FFFFFFF) : ib;
+    const int64_t d = ka - kb;
+    return d < 0 ? -d : d;
+}
+
+// First element of a kernel row that differs from its reference beyond tolerance: bit-exact, or within
+// 4 ulp for GELU (see test_native_dispatch_tail).  Returns n when the row matches.
+size_t first_bad(const float* got, const float* ref, size_t n, bool gelu) {
+    for (size_t i = 0; i < n; ++i) {
+        const bool ok =
+            gelu ? ulp_gap(got[i], ref[i]) <= 4 : std::memcmp(&got[i], &ref[i], sizeof(float)) == 0;
+        if (!ok) return i;
+    }
+    return n;
+}
+
+// Mixed NVFP4/Q8_0 experts carry the 16 B scale tail {s_gate, s_up, s_down, 0}: the NVFP4 role scales its
+// dots, the Q8_0 role keeps scale 1 (bit-identical to no tail).  Compared against the per-token ggml dots
+// with non-1 tail scales.  GELU is the one SwiGLU form whose tanh argument is FMA-contractible: the row
+// kernels are built with -mfma, the ggml fallback path this reference mirrors is not, so at boundary
+// inputs the two round differently and GELU rows are compared within 4 ulp instead of bit-exactly.
+int test_native_dispatch_tail(ggml_type gu_type, ggml_type d_type, int n_embd, int n_ff,
+                              const SwiGlu& glu, uint32_t seed) {
+    NativeFmt f{};
+    std::string err;
+    if (!native_fmt((int) gu_type, (int) d_type, n_embd, n_ff, f, err, glu.limit)) {
+        std::printf("FAIL native_fmt %s/%s tail: %s\n", ggml_type_name(gu_type), ggml_type_name(d_type), err.c_str());
+        return 1;
+    }
+    f.gate_softcap = glu.gate_softcap;
+    f.up_softcap = glu.up_softcap;
+    f.gelu = glu.gelu;
+    if (f.tail != kNvfp4Tail || f.up_type != f.gu_type) {
+        std::printf("FAIL native_fmt %s/%s tail=%zu up=%s\n", ggml_type_name(gu_type), ggml_type_name(d_type), f.tail,
+                    ggml_type_name((ggml_type) f.up_type));
+        return 1;
+    }
+
+    const auto wg = quantize_rows(gu_type, n_ff, n_embd, seed);
+    const auto wu = quantize_rows(gu_type, n_ff, n_embd, seed + 1);
+    const auto wd = quantize_rows(d_type, n_embd, n_ff, seed + 2);
+    std::vector<uint8_t> blob(f.bytes, 0);
+    std::memcpy(blob.data(), wg.data(), wg.size());
+    std::memcpy(blob.data() + f.up_off, wu.data(), wu.size());
+    std::memcpy(blob.data() + f.down_off, wd.data(), wd.size());
+    const float tail[4] = {1.7f, 0.6f, 2.3f, 0.f};
+    std::memcpy(blob.data() + f.bytes - f.tail, tail, sizeof(tail));
+
+    const auto* tg = ggml_get_type_traits_cpu(gu_type);
+    const auto* tu = ggml_get_type_traits_cpu((ggml_type) f.up_type);
+    const auto* td = ggml_get_type_traits_cpu(d_type);
+    // the engine reads the tail scales for the NVFP4 roles only; mirror that
+    float sg = 1.f, su = 1.f, sd = 1.f;
+    const uint8_t* tp = blob.data() + f.bytes - f.tail;
+    if (gu_type == GGML_TYPE_NVFP4) {
+        std::memcpy(&sg, tp, 4);
+        std::memcpy(&su, tp + 4, 4);
+    }
+    if (d_type == GGML_TYPE_NVFP4) std::memcpy(&sd, tp + 8, 4);
+
+    constexpr int kNT = 8;
+    const auto acts = quantize_acts((ggml_type) f.gu_act, kNT, n_embd, seed + 10);
+    const auto hqs = quantize_acts((ggml_type) f.d_act, kNT, n_ff, seed + 20);
+    const void* ap[kNT];
+    const void* hp[kNT];
+    for (int t = 0; t < kNT; ++t) {
+        ap[t] = acts[(size_t) t].data();
+        hp[t] = hqs[(size_t) t].data();
+    }
+
+    std::vector<float> ref_ff((size_t) kNT * n_ff), ref_out((size_t) kNT * n_embd);
+    for (int t = 0; t < kNT; ++t) {
+        for (int r = 0; r < n_ff; ++r) {
+            float g = 0.f, u = 0.f;
+            tg->vec_dot(n_embd, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, ap[t], 0, 1);
+            tu->vec_dot(n_embd, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, ap[t], 0, 1);
+            ref_ff[(size_t) t * n_ff + r] = swiglu(glu, g * sg, u * su);
+        }
+        for (int r = 0; r < n_embd; ++r) {
+            float s = 0.f;
+            td->vec_dot(n_ff, &s, 0, blob.data() + f.down_off + (size_t) r * f.d_row, 0, hp[t], 0, 1);
+            ref_out[(size_t) t * n_embd + r] = s * sd;
+        }
+    }
+
+    int failures = 0;
+    for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        std::vector<float> got_ff((size_t) nt * n_ff), got_out((size_t) nt * n_embd);
+        float* ffp[kNT];
+        float* outp[kNT];
+        for (int t = 0; t < nt; ++t) {
+            ffp[t] = got_ff.data() + (size_t) t * n_ff;
+            outp[t] = got_out.data() + (size_t) t * n_embd;
+        }
+        native_gu_rows(f, blob.data(), ap, nt, ffp, 0, n_ff);
+        native_down_rows(f, blob.data(), hp, nt, outp, 0, n_embd);
+        for (int t = 0; t < nt; ++t) {
+            const size_t bad = first_bad(ffp[t], ref_ff.data() + (size_t) t * n_ff, (size_t) n_ff, glu.gelu);
+            if (bad < (size_t) n_ff) {
+                std::printf("FAIL native_gu_rows %s/%s tail nt=%d t=%d r=%zu got=%.9g ref=%.9g\n",
+                            ggml_type_name(gu_type), ggml_type_name(d_type), nt, t, bad, ffp[t][bad],
+                            ref_ff[(size_t) t * n_ff + bad]);
+                ++failures;
+            }
+            if (std::memcmp(outp[t], ref_out.data() + (size_t) t * n_embd, (size_t) n_embd * sizeof(float)) != 0) {
+                std::printf("FAIL native_down_rows %s/%s tail nt=%d t=%d\n", ggml_type_name(gu_type),
+                            ggml_type_name(d_type), nt, t);
+                ++failures;
+            }
+        }
+    }
+
+    // Partial 64-row gate/up tiles and out-of-range sentinels, as in test_native_dispatch.
+    constexpr float kSentinel = -9876.5f;
+    const int r0 = 1, r1 = n_ff - 3, d0 = 1, d1 = n_embd - 3;
+    for (int nt : {1, 3, 8}) {
+        std::vector<float> got_ff((size_t) nt * n_ff, kSentinel), got_out((size_t) nt * n_embd, kSentinel);
+        float* ffp[kNT];
+        float* outp[kNT];
+        for (int t = 0; t < nt; ++t) {
+            ffp[t] = got_ff.data() + (size_t) t * n_ff;
+            outp[t] = got_out.data() + (size_t) t * n_embd;
+        }
+        native_gu_rows(f, blob.data(), ap, nt, ffp, r0, r1);
+        native_down_rows(f, blob.data(), hp, nt, outp, d0, d1);
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < n_ff; ++r) {
+                const bool in = r >= r0 && r < r1;
+                const float want = in ? ref_ff[(size_t) t * n_ff + r] : kSentinel;
+                // Untouched rows stay bit-exact; in-range rows follow the GELU ulp envelope.
+                const bool ok = !in || (glu.gelu ? ulp_gap(ffp[t][r], want) <= 4
+                                                 : std::memcmp(ffp[t] + r, &want, sizeof(float)) == 0);
+                if (!ok) {
+                    std::printf("FAIL native_gu_rows %s/%s tail range nt=%d t=%d r=%d\n", ggml_type_name(gu_type),
+                                ggml_type_name(d_type), nt, t, r);
+                    ++failures;
+                }
+            }
+            for (int r = 0; r < n_embd; ++r) {
+                const float want = r >= d0 && r < d1 ? ref_out[(size_t) t * n_embd + r] : kSentinel;
+                if (std::memcmp(outp[t] + r, &want, sizeof(float)) != 0) {
+                    std::printf("FAIL native_down_rows %s/%s tail range nt=%d t=%d r=%d\n", ggml_type_name(gu_type),
+                                ggml_type_name(d_type), nt, t, r);
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 void run_bench() {
     const bool vnni = cpu_avxvnni_ok();
     const int rows = 1024;
@@ -489,6 +646,50 @@ void run_bench() {
             }
         }
     }
+
+    // The Q8_0 half of a mixed NVFP4/Q8_0 expert (a scale tail is present) takes the row kernel: the same
+    // comparison at the two registered mixed geometries, against the per-token ggml dots it replaces.  The
+    // SwiGLU epilogue of the gate/up role costs the same on either path, so one matrix per role is the unit.
+    std::printf("\n=== Mixed-tail Q8_0 role: per-token ggml dots vs kq256_rows ===\n");
+    std::printf("%-16s %4s %10s %10s %8s\n", "Role", "nt", "ggml_us", "kq256_us", "speedup");
+    const auto* tc8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const struct {
+        const char* name;
+        int rows;
+        int cols;
+    } shapes[] = {{"down 2560x640", 2560, 640}, {"gu 1152x2304", 1152, 2304}};
+    for (const auto& sh : shapes) {
+        const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, sh.cols);
+        const auto w = quantize_rows(GGML_TYPE_Q8_0, sh.rows, sh.cols, 3000 + sh.rows);
+        const auto acts = quantize_acts(tc8->vec_dot_type, 8, sh.cols, 4000 + sh.cols);
+        const void* ap[8];
+        for (int t = 0; t < 8; ++t) ap[t] = acts[(size_t) t].data();
+        std::vector<float> out((size_t) 8 * sh.rows);
+        float* op[8];
+        for (int t = 0; t < 8; ++t) op[t] = out.data() + (size_t) t * sh.rows;
+        for (int nt : {1, 2, 8}) {
+            const int reps = nt <= 2 ? 8 : 4;
+            std::vector<double> g_us, k_us;
+            for (int trial = 0; trial < 5; ++trial) {
+                auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < reps; ++it) {
+                    for (int r = 0; r < sh.rows; ++r) {
+                        const uint8_t* wr = w.data() + (size_t) r * rb;
+                        for (int t = 0; t < nt; ++t) tc8->vec_dot(sh.cols, op[t] + r, 0, wr, 0, ap[t], 0, 1);
+                    }
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                for (int it = 0; it < reps; ++it)
+                    kq256_rows((int) GGML_TYPE_Q8_0, w.data(), rb, sh.cols, ap, nt, op, 0, sh.rows);
+                auto t2 = std::chrono::steady_clock::now();
+                g_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
+                k_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+            }
+            std::sort(g_us.begin(), g_us.end());
+            std::sort(k_us.begin(), k_us.end());
+            std::printf("%-16s %4d %10.1f %10.1f %7.2fx\n", sh.name, nt, g_us[2], k_us[2], g_us[2] / k_us[2]);
+        }
+    }
 }
 
 }  // namespace
@@ -543,6 +744,12 @@ int main(int argc, char** argv) {
         failures += test_native_dispatch(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 256, glus[gi], 430 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, 512, 256, glus[gi], 440 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, 512, 256, glus[gi], 450 + (uint32_t) gi);
+    }
+
+    // Mixed NVFP4/Q8_0 experts with a scale tail, at the registered production geometries.
+    for (int gi = 0; gi < 4; ++gi) {
+        failures += test_native_dispatch_tail(GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, 2560, 640, glus[gi], 460 + (uint32_t) gi);
+        failures += test_native_dispatch_tail(GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, 2304, 1152, glus[gi], 470 + (uint32_t) gi);
     }
 
     std::printf("kq_cpu_rows_test: %d failures\n", failures);
