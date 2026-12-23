@@ -95,11 +95,14 @@ def expand_shards(first: pathlib.Path) -> list[pathlib.Path]:
     return paths
 
 
-def check_split(files) -> None:
-    """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently."""
+def check_split(files, extra_shards: int = 0, extra_tensors: int = 0) -> None:
+    """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently.
+    `extra_shards` / `extra_tensors`: a separate Engram GGUF follows these shards. The model's shards may count it
+    (split.count / split.tensors.count cover the whole set) or leave it out (the newest ISTA-DASLab layout)."""
     n = len(files)
     meta0 = files[0].metadata
-    if n == 1:
+    total_shards = n + extra_shards
+    if n == 1 and extra_shards == 0:
         if int(meta0.get("split.count", 1)) > 1:
             raise ConvertError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
                                "-00001-of-0000N.gguf to find the others by")
@@ -107,31 +110,62 @@ def check_split(files) -> None:
     if "general.architecture" not in meta0:
         raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                            "carries the metadata")
-    total = meta0.get("split.tensors.count")
-    for i, g in enumerate(files):
-        md = g.metadata
-        if md.get("split.count") != n or md.get("split.no") != i or \
-                (total is not None and md.get("split.tensors.count") != total):
-            raise ConvertError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
-                               "(split.count / split.no / split.tensors.count)")
-    if total is not None and sum(len(g.tensors) for g in files) != total:
-        raise ConvertError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
-                           f"split.tensors.count is {total}")
+    main_tensors = sum(len(g.tensors) for g in files)
+    allowed_counts = {n, total_shards} if extra_shards else {n}
+    allowed_totals = {main_tensors, main_tensors + extra_tensors} if extra_tensors else {main_tensors}
+    if not (n == 1 and extra_shards and "split.count" not in meta0):
+        declared = meta0.get("split.count")
+        for i, g in enumerate(files):
+            md = g.metadata
+            if md.get("split.count") != declared or declared not in allowed_counts or md.get("split.no") != i:
+                raise ConvertError(f"{g.path.name} does not declare itself shard {i + 1} of {total_shards} of this "
+                                   "model (split.count / split.no / split.tensors.count)")
+    totals = {g.metadata.get("split.tensors.count") for g in files if "split.tensors.count" in g.metadata}
+    if totals and (len(totals) != 1 or next(iter(totals)) not in allowed_totals):
+        now = next(iter(totals)) if len(totals) == 1 else sorted(totals)
+        raise ConvertError(f"the {n} shards hold {main_tensors} tensors, but split.tensors.count is {now}")
 
 
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, engram=None):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
-            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
+            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says.
+            `engram`: a separate GGUF holding the model's own-section Engram tensor (llama.cpp's standalone Engram
+            shard); its split keys, when present, must follow the model's shards."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
-        self.sizes = [p.stat().st_size for p in self.paths]
-        check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
         arch = for_architecture(arch_name)
+        extra_shards = extra_tensors = 0
+        if engram is not None:
+            ep = pathlib.Path(engram)
+            if not ep.is_file():
+                raise ConvertError(f"missing input: {ep}")
+            eg = GGUFFile(ep)
+            if not eg.tensors:
+                raise ConvertError(f"{ep.name}: holds no tensors")
+            foreign = [t.name for t in eg.tensors if t.name not in arch.own_sections]
+            if foreign:
+                raise ConvertError(f"{ep.name}: holds {foreign[0]}, which has no section of its own in "
+                                   f"{arch.name} packs")
+            extra_shards, extra_tensors = 1, len(eg.tensors)
+            self.paths.append(ep)
+            self.files.append(eg)
+        check_split(self.files if engram is None else self.files[:-1], extra_shards, extra_tensors)
+        if engram is not None:
+            md = self.files[-1].metadata
+            if any(k in md for k in ("split.no", "split.count", "split.tensors.count")):
+                n = len(self.paths) - 1
+                total = sum(len(g.tensors) for g in self.files)
+                if md.get("split.no") != n or md.get("split.count") != n + 1 or \
+                        md.get("split.tensors.count") != total:
+                    raise ConvertError(f"{self.paths[-1].name}: does not declare itself shard {n + 1} of {n + 1} "
+                                       f"of this model ({total} tensors; split.count / split.no / "
+                                       "split.tensors.count)")
+        self.sizes = [p.stat().st_size for p in self.paths]
         allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \
             ({name for name, registered in REGISTRY.items() if registered is arch}) | \
             ({arch_name} if isinstance(arch_name, str) and arch_name else set())

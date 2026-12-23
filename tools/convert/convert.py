@@ -2,6 +2,7 @@
 
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
+    python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --engram ENGRAM.gguf --mmproj MMPROJ.gguf --out MODEL.basalt
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
@@ -29,6 +30,8 @@ Inputs
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
                      tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
+  --engram FILE      deepseek41: the Engram table from its own GGUF (llama.cpp's separate Engram shard); the model's
+                     shards do not hold the table then
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
@@ -288,6 +291,7 @@ def convert(a) -> None:
     hf_dir = Path(a.hf_dir) if getattr(a, "hf_dir", None) else None
     if arch.needs_hf_dir != (hf_dir is not None):
         die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
+    engram = Path(a.engram) if getattr(a, "engram", None) else None
     dspark = Path(a.dspark) if getattr(a, "dspark", None) else None
     draft_dir = dspark is not None and dspark.is_dir()
     if dspark is not None:
@@ -309,7 +313,7 @@ def convert(a) -> None:
                 "--mtp-source, --mtp-dense, --draft-vocab, --mmproj, --dspark or --no-vision")
         base_meta = json.loads(base.read("meta"))
     mmproj = Path(a.mmproj) if a.mmproj else None
-    side = [Path(x) for x in (a.draft_vocab, a.mtp_dense) if x]
+    side = [Path(x) for x in (getattr(a, "engram", None), a.draft_vocab, a.mtp_dense) if x]
     if vision and base is None:
         side.append(mmproj if mmproj else Path("<--mmproj>"))
     for p in side:
@@ -324,7 +328,7 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
+                              size_of=lambda name, t: arch.own_section_bytes(name, t), engram=engram)
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         expert_conversions = S.normalize_expert_types(model)
         kv, tensors = source_tensors(model, arch.own_sections)
@@ -626,6 +630,8 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+    ap.add_argument("--engram", metavar="FILE", help="deepseek41: the Engram table from its own GGUF (llama.cpp's "
+                    "separate Engram shard) when the model's shards do not hold it")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
@@ -798,7 +804,7 @@ def main():
         add_dense_i8(a)
         return
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2 or a.engram:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp or --roll-back, and nothing else")
         if a.drafter:
             from dflash2_attach import add_dflash2
@@ -820,7 +826,7 @@ def main():
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
-        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
+        if a.out or a.sections_from or a.dspark or a.dflash2 or a.engram or (a.drafter and not glimmer):
             ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
         try:
             if glimmer:
@@ -833,11 +839,11 @@ def main():
             die(str(e))
         sys.exit(0 if ok else 1)
     if a.verify:
-        if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
-            ap.error("--verify takes --gguf and nothing else")
+        if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2 or a.mmproj or a.nvfp4:
+            ap.error("--verify takes --gguf (and --engram for a separate Engram table) and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, engram=a.engram)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -846,14 +852,14 @@ def main():
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
     if a.requant_dense_q6k:
-        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
+        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2 or a.engram:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
         return
     if a.exl3:
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
                 or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
-                or a.nvfp4 or a.hf_dir:
+                or a.nvfp4 or a.hf_dir or a.engram:
             ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, "
                      "--name, --workers and --force")
         if not Path(a.exl3).is_dir():
@@ -865,13 +871,13 @@ def main():
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
                 or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
-                or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from:
+                or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from or a.engram:
             ap.error("a DeepSeek-V4.1 --checkpoint takes only --out, --name, --stream-shards, --workers and --force")
         import checkpoint_deepseek41 as D
         D.build(a, Job, source_record)
         return
     if a.sections_from and a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
+        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2 or a.engram:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
                      "--workers and --force")
         if not Path(a.checkpoint).is_dir():
@@ -886,7 +892,7 @@ def main():
     if a.checkpoint:
         qwen4 = Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
-                or a.stream_shards or a.dry_run:
+                or a.stream_shards or a.dry_run or a.engram:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
                      "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
@@ -954,12 +960,14 @@ def main():
         ap.error("--dense-q8-0 needs --sections-from with --checkpoint or --exl3")
     if a.stream_shards:
         ap.error("--stream-shards needs a DeepSeek-V4.1 --checkpoint")
+    if a.engram and not a.gguf:
+        ap.error("--engram goes with --gguf")
     if not a.gguf:
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
     if a.nvfp4:
-        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
+        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark or a.engram:
             ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
         if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
             ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")
@@ -969,6 +977,8 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch in ("inkling2_loop", "inkling2"):
+        if a.engram:
+            ap.error("--engram goes with a deepseek41 GGUF")
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")
         import inkling2_gguf as IG

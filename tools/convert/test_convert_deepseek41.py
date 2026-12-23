@@ -297,11 +297,13 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_or_bf16_dspark_is_refused(self):
+    def test_foreign_or_unreadable_dspark_is_refused(self):
         with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.gguf)))
+        # BF16 dense weights are readable now (native_mmvq type 30); F16 is not.
+        convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
         with self.assertRaises(SystemExit):
-            convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
+            convert.convert(self.args(dspark=str(self.drafter(fc="F16"))))
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -361,6 +363,116 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "bad-00001-of-00001.gguf")
         with self.assertRaises(SystemExit):
             convert.convert(self.args(gguf=[str(p)]))
+
+    def write_split_with_engram(self, stem, main_split_count, main_tensor_total, table_type="IQ4_NL"):
+        """Two main shards without the Engram table, plus the table in its own GGUF; 1214's five-shard layout leaves
+        the Engram out of the main shards' split counts, while the 1017 six-shard layout includes it."""
+        rng = np.random.default_rng(17)
+        P = "deepseek41."
+        main_files = []
+        table = rng.bytes(ROWS * ENGRAM_ROW_BYTES[table_type])
+
+        def common(g):
+            g.add("general.architecture", "deepseek41")
+            g.add("general.name", "Tiny-DS")
+            g.add(P + "block_count", N_LAYERS, "u32")
+            g.add(P + "embedding_length", 256, "u32")
+            g.add(P + "expert_count", N_EXPERT, "u32")
+            g.add(P + "expert_used_count", 2, "u32")
+            g.add(P + "embedding_length_per_layer_input", 256, "u32")
+            g.add(P + "ple.layer_multipliers", [7, 11], "array:u64")
+            g.add(P + "ple.head_offsets", [0, 2], "array:u64")
+            g.add(P + "ple.head_vocab_sizes", [2, 3], "array:u64")
+            g.add(P + "engram.vocab_size", 16, "u32")
+            g.add(P + "engram.token_map", [0, 1, 2, 3], "array:u32")
+            g.add("tokenizer.ggml.tokens", TOKENS)
+            g.add("tokenizer.chat_template", CHAT_TEMPLATE)
+
+        for i in range(2):
+            g = GGUFWriter()
+            if i == 0:
+                common(g)
+            g.add("split.no", i, "u32")
+            g.add("split.count", main_split_count, "u32")
+            g.add("split.tensors.count", main_tensor_total, "u32")
+            if i == 0:
+                g.add_raw("token_embd.weight", [256, 3], "Q6_K", rng.bytes(BLOCK["Q6_K"] * 3))
+            for l in ([0] if i == 0 else [1]):
+                g.add_f32(f"blk.{l}.ffn_gate_inp.weight", rng.standard_normal((8, N_EXPERT)))
+                g.add_f32(f"blk.{l}.attn_norm.weight", rng.standard_normal(8))
+                g.add_raw(f"blk.{l}.attn_q_a.weight", [256, 2], "Q6_K", rng.bytes(BLOCK["Q6_K"] * 2))
+                for role, ty in (("gate", GU[l]), ("up", GU[l]), ("down", DOWN[l])):
+                    g.add_raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty,
+                              rng.bytes(BLOCK[ty] * 2 * N_EXPERT))
+            main_files.append(g.write(self.t / f"{stem}-{i + 1:05d}-of-00002.gguf"))
+        ge = GGUFWriter()
+        ge.add("general.name", "Tiny-DS Engram tables")
+        ge.add("general.description", "Shard 3 of 3 of every build")
+        ge.add("split.no", 2, "u32")
+        ge.add("split.count", 3, "u32")
+        ge.add("split.tensors.count", main_tensor_total + (0 if main_tensor_total > 13 else 1), "u32")
+        ge.add_raw("per_layer_token_embd.weight", [256, ROWS], table_type, table)
+        engram = ge.write(self.t / f"{stem}-Engram-{table_type}.gguf")
+        return main_files[0], engram, table
+
+    def test_separate_engram_gguf_converts_and_verifies(self):
+        import verify_pack
+
+        def tokenizer_files(first, out_dir):
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "tokenizer.json").write_bytes(b"{}")
+            (d / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(TOKENS)}))
+            (d / "merges.txt").write_text("")
+            (d / "token_type.json").write_text("{}")
+            (d / "chat_template.jinja").write_text(CHAT_TEMPLATE)
+            return sorted(d.iterdir())
+
+        orig, convert.export_tokenizer = convert.export_tokenizer, tokenizer_files
+        try:
+            for label, split_count, tensor_total in (("1214-five-shard-style", 2, 13), ("1017-six-shard-style", 3, 14)):
+                with self.subTest(layout=label):
+                    first, engram, table = self.write_split_with_engram(label, split_count, tensor_total)
+                    out = self.t / f"{label}.basalt"
+                    convert.convert(self.args(gguf=[str(first)], engram=str(engram), out=str(out)))
+                    m = ModelFile(str(out))
+                    self.assertEqual(m.read("engram"), table)
+                    meta = json.loads(m.read("meta"))
+                    t = meta["tensors"]["per_layer_token_embd.weight"]
+                    self.assertEqual((t["section"], t["type"], t["shape"]), ("engram", "IQ4_NL", [256, ROWS]))
+                    self.assertIn(engram.name, [s["path"] for s in meta["sources"]])
+                    self.assertTrue(verify_pack.verify(str(out), str(first), engram=str(engram), workers=1))
+                    # Verifying without the separate table is refused (the table is not in the model shards).
+                    try:
+                        without = verify_pack.verify(str(out), str(first), workers=1)
+                    except Exception:
+                        without = False
+                    self.assertFalse(without)
+        finally:
+            convert.export_tokenizer = orig
+
+    def test_separate_engram_must_be_an_owned_single_table_shard(self):
+        import verify_pack
+        first, engram, _ = self.write_split_with_engram("refuse", 2, 13)
+        # a GGUF with a tensor that has no section of its own
+        g = GGUFWriter()
+        g.add_raw("token_embd.weight", [256, 3], "Q6_K", bytes(BLOCK["Q6_K"] * 3))
+        bad = g.write(self.t / "not-engram.gguf")
+        with self.assertRaises(SystemExit):
+            convert.convert(self.args(gguf=[str(first)], engram=str(bad)))
+        # the model's shards already hold the table, or the table's split keys do not follow them
+        with self.assertRaises(SystemExit):
+            convert.convert(self.args(gguf=[str(self.write_model(self.t / "full-00001-of-00001.gguf"))],
+                                      engram=str(engram)))
+        g = GGUFWriter()
+        g.add("split.no", 0, "u32")
+        g.add("split.count", 99, "u32")
+        g.add("split.tensors.count", 1, "u32")
+        g.add_raw("per_layer_token_embd.weight", [256, ROWS], "IQ4_NL", bytes(ROWS * 144))
+        wrong = g.write(self.t / "wrong-split-engram.gguf")
+        # engram file alone is also wrong: expected split.no 2 / split.count 3 / 14 tensors
+        with self.assertRaises(SystemExit):
+            convert.convert(self.args(gguf=[str(first)], engram=str(wrong)))
 
 
 if __name__ == "__main__":

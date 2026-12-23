@@ -20,6 +20,21 @@ for the drafter. The directory needs only `config.json`, `model.safetensors.inde
 `tokenizer_config.json` and the shards containing `mtp.*` (44 to 46 of 48). Omit `--dspark` for plain decode or
 `--mmproj` for text only. A standalone drafter GGUF also works with [`--dspark`](../model-file/deepseek.md#deepseek-pack).
 
+ISTA-DASLab's 1214 GSQ-RCO sets keep the Engram table in its own GGUF beside the five model shards. Pass it with
+`--engram`; the release's DSpark GGUF (`dspark-...-MXFP4.gguf`, BF16 projections) and projector work the same way:
+
+```sh
+python3 tools/convert/convert.py \
+    --gguf DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf \
+    --engram DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+    --dspark dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf \
+    --mmproj mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
+    --out DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M.basalt
+```
+
+`--verify` takes the same `--engram` file. A set whose Engram is already named as shard 6 of 6 converts from shard 1
+without it.
+
 1017 packs on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt), built from Unsloth's GGUFs:
 `DeepSeek-V4.1-Flash-1017-UD-IQ1_M` (about 260 GB) and `-UD-IQ2_XXS` (about 285 GB, closer to BF16, slower when experts spill to disk). Its layout and the DSpark section: [model file](../model-file/deepseek.md#deepseek-pack).
 

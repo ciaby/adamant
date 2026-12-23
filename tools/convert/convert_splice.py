@@ -19,8 +19,13 @@ from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_app
 from convert_job import Job, die, source_record  # noqa: E402
 
 
+# ggml types native_mmvq_supported (src/kernels/cuda/native_mmvq.cu) reads; the drafter's fc.weight must be one of them.
+MMVQ_TYPES = frozenset({"Q4_0", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS",
+                        "Q2_0", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M", "BF16", "MXFP8"})
+
+
 def check_dspark(path: Path) -> None:
-    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
+    """Stops on what the engine's drafter cannot read: another architecture, or an fc.weight type no decode kernel reads."""
     from gguf_reader import GGUFFile
     if not path.is_file():
         die(f"missing input: {path}")
@@ -31,8 +36,8 @@ def check_dspark(path: Path) -> None:
     if g.metadata.get("general.architecture") != "dflash":
         die(f"{path} is not a DSpark (dflash) drafter GGUF")
     for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
-            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
+        if t.name == "fc.weight" and t.type_name not in MMVQ_TYPES:
+            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take a Q8_0 or BF16 drafter")
 
 
 def add_dense_i8(a) -> None:
