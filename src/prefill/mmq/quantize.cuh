@@ -16,8 +16,7 @@ static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk 
 // in the scale layout the weights of `type_x` multiply against.
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, ggml_type type_x,
-        int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+        int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1, cudaStream_t stream);
 
 // Fused squared ReLU (cap * tanh(x / cap), clamped at zero, squared) + block_q8_1_mmq quantization of x rows
 // [rows][ne00], rows `ld` floats apart (both multiples of 4), output layout for weights of type_x.

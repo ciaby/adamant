@@ -1,12 +1,16 @@
-// src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state, prompt
-// reads and the facts the shared server reports.
+// src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state
+// and the facts the shared server reports.
+#include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
-#include "session.hpp"
 #include "slot_read.hpp"
+#include "basalt/program/image_loan.hpp"
+#include "pool_floor_room.hpp"
+#include "regrow_refill.hpp"
+#include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -22,6 +26,44 @@ basalt::core::SessionState& Engine::stage_state(size_t k, int b) {
 
 basalt::core::SessionState& Engine::slot_state(int b) { return stage_state(0, b); }
 
+#if BASALT_CUDA_CC >= 120
+basalt::core::SessionState& Engine::tp_slot_state(int b) {
+    if (tp.bslot_ss.empty()) return tp.ss;
+    return *tp.bslot_ss[(size_t) b];
+}
+
+void Engine::make_tp_view(basalt::core::SessionState& v, int b) {
+    const basalt::core::SessionState& t = tp_slot_state(b);
+    v = tp.ss;
+    v.gdn_state = t.gdn_state;
+    v.qsa_states = t.qsa_states;
+    v.ple_hist = t.ple_hist;
+    v.ple.hist = t.ple_hist;
+    v.ple_prev[0] = t.ple_prev[0];
+    v.ple_prev[1] = t.ple_prev[1];
+    v.ple_token = t.ple_token;
+    v.ple.token = &v.ple_token;
+    v.ple.prev = v.ple_prev;
+}
+
+bool Engine::tp_regions(int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e) {
+    basalt::core::SessionState& u = tp_slot_state(b);
+    basalt::core::ConversationStateSizes z;
+    if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
+    out.clear();
+    out.push_back({u.gdn_state, z.gdn});
+    if (u.ple_hist) out.push_back({u.ple_hist, z.ple});
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        out.push_back({st.idx_tail, z.tail});
+        out.push_back({st.idx_dead, z.dead});
+        out.push_back({st.idx_block_pos, z.block_pos});
+    }
+    return true;
+}
+
+
+#endif
 // a view of the solo session carrying slot b's state: what the prompt path works on for a prompt read into that slot
 void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     // A start without slots has one conversation, and its state on each card is that card's own session (what
@@ -56,13 +98,33 @@ bool Engine::zero_slot(int b, std::string& e) {
             return false;
         }
     }
-    // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        basalt::core::SessionState& u = tp_slot_state(b);
+        const basalt::core::OnDevice on1(tp.dev);
+        if (&u == &tp.ss || tp.bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, (void*) tp.stream);
+        else basalt::core::slot_state_zero(u, g, (void*) tp.stream);
+        if (cudaStreamSynchronize(tp.stream) != cudaSuccess) {
+            e = std::string("zeroing slot ") + std::to_string(b) + "'s TP rank 1 state: " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+
+#endif    // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
         solo_bound_->ple_prev[0] = -1;
         solo_bound_->ple_prev[1] = -1;
         solo_bound_->ple_token = -1;
+#if BASALT_CUDA_CC >= 120
+        if (tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) {
+            tp_solo_bound_->ple_prev[0] = -1;
+            tp_solo_bound_->ple_prev[1] = -1;
+            tp_solo_bound_->ple_token = -1;
+        }
+#endif
     }
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -218,6 +280,59 @@ std::string Engine::kv_line(int b) {
     return kv_line_text(cells, b, xcache.slots(), xcache.full_slots(), later);
 }
 
+int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
+    if (kv_floor <= 0) return -1;
+    std::vector<basalt::core::KvCardNeed> cards;
+    cards.reserve(stages.size() + 2);
+    const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    const uint64_t ring_need = df_on && !dflash2.has_rings(b) ? (dflash2.ring_set_bytes() + gran - 1) / gran * gran : 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        const basalt::core::SessionState& u = stage_state((size_t) k, b);
+        const basalt::core::SessionState& u_freed = stage_state((size_t) k, freed_b);
+        const int64_t had = basalt::core::session_kv_cells(u);
+        const int64_t need_cells = cells_needed(u, positions);
+        const uint64_t kv_need = need_cells > had ? basalt::core::session_kv_grow_bytes(u, need_cells) : 0;
+        const uint64_t kv_freed = basalt::core::session_kv_unmap_bytes(u_freed, 0);
+        const int64_t read_new = std::max<int64_t>(0, need_cells - had);
+        const int64_t base_floor = cache_floor_slots_side(sd);
+        const int64_t split_floor = k == 0 && o.batch > 1 ? split_floor_slots() : 0;
+        const int peers_now = k == 0 && o.batch > 1 ? peers_with_cells(sd, u) : 0;
+        const int freed_peer = &u_freed != &u && basalt::core::session_kv_cells(u_freed) > 0 ? 1 : 0;
+        const int peers_after = std::max(0, peers_now - freed_peer);
+        const int64_t floor_now = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers_now);
+        const int64_t floor_after = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers_after);
+        const uint64_t spare_now = (uint64_t) kv_spare_bytes(sd, floor_now);
+        const uint64_t spare_after = (uint64_t) kv_spare_bytes(sd, floor_after);
+        const uint64_t extra_floor = spare_after > spare_now ? spare_after - spare_now : 0;
+        if (k == 0 && ring_need > 0) {
+            if (sd.cache->segmented()) {
+                // Drafter rings allocate via graph_room_side: driver VRAM only (never KV floor pages) and no cache
+                // eviction while resident peers remain.
+                const int64_t base_vram = read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20);
+                const int64_t cache_spare = (int64_t) gran * basalt::program::kv_cache_spare_granules(
+                    sd.cache->mapped_bytes(), (int64_t) gran, std::min<int64_t>(base_floor, sd.cache->full_slots()),
+                    [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
+                const int res_now = resident_peers_side(sd, u);
+                const int res_after = res_now > 0 ? std::max(0, res_now - freed_peer) : 0;
+                const uint64_t ring_now = (uint64_t) std::max<int64_t>(0, base_vram + (res_now == 0 ? cache_spare : 0));
+                const uint64_t ring_after_cache = (uint64_t) std::max<int64_t>(0, base_vram + (res_after == 0 ? cache_spare : 0));
+                uint64_t freed_vram = kv_freed;
+                if (!kv_pools.empty() && kv_pools[0]->reservoir.active() && kv_pools[0]->reservoir.floor_bytes() > 0) {
+                    const uint64_t owned_b = kv_pools[0]->reservoir.owned_bytes(), floor_b = kv_pools[0]->reservoir.floor_bytes();
+                    freed_vram = std::min(kv_freed, owned_b > floor_b ? owned_b - floor_b : 0);
+                }
+                cards.push_back({ring_need, ring_now,
+                                 (ring_after_cache > ring_now ? ring_after_cache - ring_now : 0) + freed_vram});
+            }
+            if (kv_need > 0) cards.push_back({kv_need + ring_need, spare_now, extra_floor + kv_freed});
+        } else {
+            cards.push_back({kv_need, spare_now, extra_floor + kv_freed});
+        }
+    }
+    return basalt::core::kv_pool_fits_after(cards.data(), cards.size());
+}
+
 // ---- the running state and the cells
 //
 // A layer split's later stages hold their layers' part of a slot's conversation on their own cards: their GDN rows,
@@ -250,6 +365,12 @@ size_t Engine::running_bytes(int b) {
         if (!stage_regions(k, b, r, err)) return 0;
         n += basalt::core::RunningState::sum(r);
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        if (!tp_regions(b, r, err)) return 0;
+        n += basalt::core::RunningState::sum(r);
+    }
+#endif
     return n;
 }
 
@@ -262,6 +383,15 @@ bool Engine::cards_idle(const char* what, std::string& e) {
             return false;
         }
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        const basalt::core::OnDevice on1(tp.dev);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            e = std::string(what) + " (TP rank 1): " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+#endif
     return true;
 }
 
@@ -297,6 +427,13 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
             s.further.push_back(std::move(later));
         }
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        if (!tp_regions(b, s.peer_regions, e)) return false;
+        s.peer_stream = tp.stream;
+        s.peer_device = tp.dev;
+    }
+#endif
     return true;
 }
 
@@ -304,6 +441,9 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) std::memcpy(tp_slot_state(b).ple_prev, head, 2 * sizeof(int32_t));
+#endif
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
         int32_t n = 0;
         std::memcpy(&n, head + 2 * sizeof(int32_t), sizeof n);
@@ -329,6 +469,22 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
             }
         }
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        const basalt::core::SessionState& t = tp_slot_state(b);
+        basalt::core::ConversationStateSizes z;
+        if (!basalt::core::conversation_session_sizes(g, t, z, e)) return false;
+        const basalt::core::OnDevice on1(tp.dev);
+        for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
+            const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
+            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
+                                tp.stream) != cudaSuccess) {
+                e = std::string("running state (TP rank 1): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
+#endif
     return cards_idle("running state", e);
 }
 
@@ -340,8 +496,16 @@ size_t Engine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments,
         for (int64_t j = 0; j < u.qsa_alloc; ++j)
             n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments, segments);
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        const basalt::core::SessionState& u = tp_slot_state(b);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j)
+            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments, segments);
+    }
+#endif
     // The draft snapshot is saved afresh without the warm pool: count its bytes, never credit warm segments.
-    if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), g, positions, false);
+    const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
+    if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), mg, positions, false);
     return n;
 }
 
@@ -353,18 +517,33 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
     if (reused_bytes) *reused_bytes = 0;
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += size_t(stage_state(k, b).qsa_alloc);
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
+#endif
     // Validate geometry before moving storage. The draft window is always saved afresh.
     bool keep = reuse && reuse->kv.size() == layers + (draft_cells() ? 1 : 0) &&
                 reuse->unchanged_tokens > 0 && reuse->unchanged_tokens <= reuse->captured_tokens &&
                 reuse->unchanged_tokens <= positions;
     size_t i = 0;
-    if (keep) for (size_t k = 0; k <= stages.size(); ++k) {
-        const auto& u = stage_state(k, b);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
-            std::string why;
-            if (!basalt::core::conversation_kv_validate(reuse->kv[i], u.qsa_states[u.qsa_ord0 + j], g,
-                                                       reuse->captured_tokens, true, why)) keep = false;
+    if (keep) {
+        for (size_t k = 0; k <= stages.size(); ++k) {
+            const auto& u = stage_state(k, b);
+            for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+                std::string why;
+                if (!basalt::core::conversation_kv_validate(reuse->kv[i], u.qsa_states[u.qsa_ord0 + j], g,
+                                                           reuse->captured_tokens, true, why)) keep = false;
+            }
         }
+#if BASALT_CUDA_CC >= 120
+        if (tp.active) {
+            const auto& u = tp_slot_state(b);
+            for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+                std::string why;
+                if (!basalt::core::conversation_kv_validate(reuse->kv[i], u.qsa_states[u.qsa_ord0 + j], g,
+                                                           reuse->captured_tokens, true, why)) keep = false;
+            }
+        }
+#endif
     }
     kv.clear();
     if (keep) kv = std::move(reuse->kv);
@@ -378,10 +557,21 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
                                                    keep ? reuse->unchanged_tokens : 0, reused_bytes, pool, keep)) return false;
         }
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        basalt::core::SessionState& u = tp_slot_state(b);
+        const basalt::core::OnDevice on1(tp.dev);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+            if (!basalt::core::conversation_kv_save(kv[i++], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e,
+                                                   keep ? reuse->unchanged_tokens : 0, reused_bytes, pool, keep)) return false;
+        }
+    }
+#endif
     if (draft_cells()) {
+        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
         kv.emplace_back();
         if (batch_spec ? !mtp.save_store(b, positions, kv.back(), e)
-                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_save(kv.back(), mtp.kv_state(), g, positions, false, e))
+                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_save(kv.back(), mtp.kv_state(), mg, positions, false, e))
             return false;
     }
     return true;
@@ -391,6 +581,9 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
     solo_leave(e);
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
+#endif
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
@@ -404,14 +597,24 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
             if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        basalt::core::SessionState& u = tp_slot_state(b);
+        const basalt::core::OnDevice on1(tp.dev);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
+            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+    }
+#endif
     if (draft_cells()) {   // the draft layer's cells come in through the main sequence, then into the slot's store
-        if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), g, positions, false, e) ||
+        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
+        if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), mg, positions, false, e) ||
             cudaDeviceSynchronize() != cudaSuccess)
             return false;
         mtp.restored_main(positions, kv.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -443,6 +646,17 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
             if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
                 return false;
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        const basalt::core::SessionState& s = tp_slot_state(from);
+        const basalt::core::SessionState& t = tp_slot_state(to);
+        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
+        const basalt::core::OnDevice on1(tp.dev);
+        for (int64_t j = 0; j < t.qsa_alloc; ++j)
+            if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
+                return false;
+    }
+#endif
     if (!cards_idle("copying cells", e)) return false;
     if (df_on) dflash2.forget_before(to, positions);
     return true;
@@ -462,9 +676,10 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
         if (!basalt::core::conversation_kv_source(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
     }
     if (draft_cells()) {
+        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
         kv.emplace_back();
         if (batch_spec ? !mtp.store_source(b, positions, kv.back(), e)
-                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), g, positions, false, e))
+                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), mg, positions, false, e))
             return false;
         kv.back().shared = kv.back().shared || !batch_spec;   // the main sequence's working state, which any session drafts in
     }
@@ -508,6 +723,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -517,14 +733,31 @@ void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     basalt::core::SessionState& u = slot_state(b);
     u.ple_prev[0] = n >= 2 ? tokens[n - 2] : -1;
     u.ple_prev[1] = n >= 1 ? tokens[n - 1] : -1;
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        basalt::core::SessionState& u1 = tp_slot_state(b);
+        u1.ple_prev[0] = u.ple_prev[0];
+        u1.ple_prev[1] = u.ple_prev[1];
+    }
+#endif
 }
 
 // ---- the prompt
 
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
+int Engine::mtp_store_for_slot(int b) const {
+    return prompt_store(batch_spec, b, mtp.main_store());
+}
+
+// Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
+// engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
     solo_leave(e);
+#if BASALT_CUDA_CC >= 120
+    // tensor mode: both ranks' open commits land before the read binds the slot on either card
+    if (tp.active && (!commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)))) return 1;
+#endif
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
@@ -535,6 +768,22 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    // The residency invariant, log-only and one host pass per chunk (a split read re-enters slot_read per chunk):
+    // every entry is home (a slot below its card's live count) or kNotResident, each side's rows checked against
+    // its own card's live count (host_res is one table; a side holds rows [lb, le) x n_expert).
+    size_t bad = 0, first_bad = 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        const int64_t live = sd.cache->slots();
+        for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
+            if (host_res[i] != basalt::core::kNotResident && host_res[i] >= live) {
+                if (bad == 0) first_bad = i;
+                ++bad;
+            }
+    }
+    if (bad > 0)
+        basalt::log::warn("basalt serve", "residency: %zu entries at or past their side's live count, first is entry %zu (%d)",
+                          bad, first_bad, (int) host_res[first_bad]);
     const bool has_mixed_images = r.images != nullptr && r.n_images > 0;
     if (has_mixed_images && mrope_host.empty()) {
         e = "qwen4exp: started without --vision";
@@ -617,6 +866,12 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) {
+        make_tp_view(tp_rviews[(size_t) b], b);
+        tp.sp.set_session(tp_rviews[(size_t) b]);
+    }
+#endif
     // a layer split's later stages read into the slot's own state on their cards too, not their solo session
     for (size_t k = 0; k < stages.size(); ++k) {
         make_view(sviews[k][(size_t) b], b, k + 1);
@@ -649,6 +904,12 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
+    if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
+        !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
+        sp.should_stop = nullptr;
+        read_no_split_ = false;
+        return 1;
+    }
     const auto read_window = [&] {
         // The last batched part is done: hand its loan back before these forced verifier windows. The
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
@@ -665,6 +926,15 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];
         slot.ple_token = view.ple_token;
+#if BASALT_CUDA_CC >= 120
+        if (tp.active) {
+            basalt::core::SessionState& tp_slot = tp_slot_state(b);
+            const basalt::core::SessionState& tp_view = tp_rviews[(size_t) b];
+            tp_slot.ple_prev[0] = tp_view.ple_prev[0];
+            tp_slot.ple_prev[1] = tp_view.ple_prev[1];
+            tp_slot.ple_token = tp_view.ple_token;
+        }
+#endif
         return ok;
     };
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
@@ -690,7 +960,9 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     basalt::model::ModelSession* ms = &self;
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
-    const int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    if (W > basalt::kernels::kSegMaxT && !solo())
+        W = solo_enter(self.slot(), a) ? ver.solo_max_t() : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
@@ -706,15 +978,19 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         d.pos = q;
         d.next_token = &pick;
         int keep = T;
+        drive.d.prompt = true;   // the pool's tuning counts decode windows only
         basalt::model::Result res = self.decode_window(d);
         if (res.ok()) res = self.decode_kept(&ms, &keep, 1);
+        drive.d.prompt = false;
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
             // the draft layer's PLE rows follow the slot's own state when the window ran in a batch
-            if (!self.solo_now()) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
-            if (!self.solo_now()) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
+            const bool own = !self.solo_now();
+            if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
+            const bool ok = mtp.prefill_store(mtp_store_for_slot(self.slot()), ver.final_R_all(), nxt.data(), T, q, e,
+                                              batch_spec ? 0 : mtp.first_needed());
+            if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
         q += T;
@@ -741,7 +1017,32 @@ bool Engine::read_pause(std::string& e) {
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     PromptRead rd(*this, nullptr, nullptr, 0);
     const bool ok = rd.finish(hist, e, release_own);
+    // A failed serving read already ends the engine through the error path; this check is the loan-return path's
+    // own: a failed loan return with a device error still latched after every card's sync ends the engine too
+    // (the first chunk's checkpoint exits the same way, run.cpp) - the context is poisoned and the server
+    // restarts it on the next request.  A clean sync leaves the ordinary failure to its caller.
+    // cudaDeviceSynchronize covers the current device only: each stage card is synchronised under its own
+    // device, and CUDA0 - a -1 part's card, not a stage - is made current and synchronised too (the thread may
+    // sit on a stage's device, kv_drain's note), so no card a read's parts can run on is missed.
+    if (!ok) {
+        cudaError_t dev = cudaDeviceSynchronize();
+        const basalt::core::OnDevice on_home(home_dev());
+        if (dev == cudaSuccess) dev = cudaDeviceSynchronize();
+        for (auto& st : stages) {
+            if (dev != cudaSuccess) break;
+            const basalt::core::OnDevice on(st->dev);
+            dev = cudaDeviceSynchronize();
+        }
+        if (dev != cudaSuccess) {
+            basalt::log::error("basalt serve", "the loan return failed (%s) and the sync surfaces a device error: %s",
+                               e.c_str(), cudaGetErrorString(dev));
+            std::exit(1);
+        }
+    }
     sp.set_session(ss);
+#if BASALT_CUDA_CC >= 120
+    if (tp.active) tp.sp.set_session(tp.ss);
+#endif
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);
     return ok;

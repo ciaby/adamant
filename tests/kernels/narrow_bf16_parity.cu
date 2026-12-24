@@ -5,8 +5,10 @@
 // the integer decode (earlier).  Each card compares the routes it can run -- 12.0+ checks the direct cvt against the f16
 // route and the integer decode, 8.9 the f16 route against the integer decode, earlier cards the integer decode against
 // the host.  E2M1's cvts exist on 12.0 alone, so its section runs there only.  Exit 77 without a GPU.
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -54,6 +56,16 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
         alt[4 * i + k] = d;
     }
 #endif
+}
+
+
+__global__ void kv4_decode(unsigned* got) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 v = bk::kv4_decode8(e2m1_word(i), i >> 8);
+    got[4 * i + 0] = v.x;
+    got[4 * i + 1] = v.y;
+    got[4 * i + 2] = v.z;
+    got[4 * i + 3] = v.w;
 }
 
 float e4m3f(unsigned b) {
@@ -138,10 +150,31 @@ int main() {
         std::printf("e2m1x8: skipped, the E2M1 cvts are compute capability 12.0's (this is %d.%d)\n", major, minor);
     }
 
-    std::printf("%s (cc %d.%d, %s): %d failures\n", fails ? "FAIL" : "OK", major, minor,
+    kv4_decode<<<kN / 256, 256>>>(got);
+    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::printf("FAIL: kv4_decode kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    for (unsigned i = 0; i < kN; ++i) {
+        const float sc = e4m3f(i >> 8);
+        const unsigned w = e2m1_word(i);
+        for (int k = 0; k < 4; ++k)
+            for (int half = 0; half < 2; ++half) {
+                const unsigned gh = (g[4 * i + k] >> (16 * half)) & 0xffffu;
+                const float want = e2m1f(w >> (8 * k + 4 * half)) * sc;
+                const bool ok = want != want ? ((gh & 0x7c00u) == 0x7c00u && (gh & 0x03ffu) != 0)
+                                             : gh == __half_as_ushort(__float2half_rn(want));
+                if (!ok && fails++ < 8)
+                    std::printf("FAIL kv4_decode8 input 0x%x k %d half %d: got 0x%04x, host 0x%04x\n", i, k, half, gh,
+                                (unsigned) __half_as_ushort(__float2half_rn(want)));
+            }
+    }
+
+    std::printf("%s (cc %d.%d, %s; kv4_decode %s): %d failures\n", fails ? "FAIL" : "OK", major, minor,
                 BASALT_CVT_BF16X2_NARROW && cc >= 120 ? "the direct cvt against the f16 and integer routes"
                 : cc >= 89                            ? "the f16 route against the integer route"
                                                       : "the integer route against the host",
+                BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",
                 fails);
     return fails ? 1 : 0;
 }

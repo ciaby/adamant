@@ -58,6 +58,7 @@ struct Context {
     bool& split_same;
     bool& multi_gpu;
     const bool& pipe_want;
+    const bool& pipe_batch_want;
     const bool& no_spec;
     std::string& err;
     double& main_link_gbps;
@@ -78,6 +79,9 @@ struct Context {
     basalt::vision::CudaEncoder& vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
+#if BASALT_CUDA_CC >= 120
+    engine_local::TpPeer& tp;
+#endif
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>& profile_all;
     const int64_t& kv_floor;

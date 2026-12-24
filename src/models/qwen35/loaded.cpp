@@ -204,6 +204,12 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         err = "qwen35: verification windows past 16 rows require embedding width 5120";
         return false;
     }
+#if BASALT_CUDA_CC < 90
+    if (req.spec > 16) {
+        err = "qwen35: verification windows past 16 rows require compute capability 9.0";
+        return false;
+    }
+#endif
     int64_t longest = 0;
     if (!run_rope(gg, g, req.rope, req.max_context, longest, err)) return false;
     if (longest > 0 && req.max_context > longest) {

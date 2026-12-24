@@ -21,6 +21,7 @@
 namespace basalt::kernels {
 
 constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
@@ -182,8 +183,8 @@ constexpr int kDmDiagWords = 16;
 std::string dec_moe_peer_diag(const uint32_t* diag);
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
 /// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
-/// kernel for a model with Q2_0 gate/up layers; mix: the mixer build (a launch above its own count would never be
-/// fully resident, so dec_moe_peer_launch clamps to it).
+/// kernel for a model with Q2_0 gate/up layers; mix: the mixer build (a launch above its
+/// own count would never be fully resident, so dec_moe_peer_launch clamps to it).
 int dec_moe_peer_blocks(bool q2 = false, bool mix = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels

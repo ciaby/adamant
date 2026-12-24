@@ -171,6 +171,7 @@ public:
     void save_profile(const char* why);
     basalt::program::serve::LookupCounts lookup_counts();
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
+    std::vector<uint32_t> tally_now_, tally_prev_;   ///< expert_map: the zero-doorbell windows' routed counts, now and at the last map
     int serve();
     int init();
     int init_slots();
@@ -301,11 +302,13 @@ private:
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
+#if BASALT_CUDA_CC >= 120
+    std::vector<basalt::core::SessionState> tp_rviews{};
+#endif
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
-    // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
-    // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
+    // the next, so each stage saves its own part when it reaches a checkpoint position, and the last stage puts them together.
     std::mutex part_mu{};
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
@@ -379,6 +382,9 @@ private:
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
         int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
+        int64_t dirty_from = 0;        ///< earliest cell in [0, cells) needing host fill and upload for `range`
+        int64_t uploaded_to = 0;       ///< cells [0, uploaded_to) of `range` are already valid on device (up to dirty_from)
+        bool needs_sync = false;       ///< true after acquiring or rewinding `range`: sync once before overwriting device rows
     };
     static constexpr int kVisMaxImages = basalt::core::kRunningMaxImages;   ///< pictures a slot's running state names
     static constexpr size_t kHeadBytes = basalt::core::kRunningHeadBytes;
@@ -394,6 +400,8 @@ private:
     /// The slot's pictures as given. `rows`: a read of picture rows is ahead, so the slot takes a range of the table; else
     /// it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell past them).
     bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
+    /// Fill and upload [min(dirty_from, uploaded_to), need_end) of slot b's M-RoPE range.
+    bool vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
     /// Moves every device's table pointer by `off` rows: the body of vis_select/vis_unselect, and the way the drafter's
@@ -401,11 +409,17 @@ private:
     void vis_table_shift(int32_t off);
     int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
+#if BASALT_CUDA_CC >= 120
+    void state_tp_vision_room() const;
+#endif
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
+#if BASALT_CUDA_CC >= 120
+    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
+#endif
     std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
@@ -418,6 +432,7 @@ private:
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
+    static constexpr int64_t kReadCells = 32768;   // a fit backing this many new cells is a prompt read's, not a window's growth
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
     std::optional<int64_t> repro_kv_budget_;
@@ -526,6 +541,11 @@ private:
     bool xq_advance(bool wait);
     bool xq_drain();
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
+#if BASALT_CUDA_CC >= 120
+    basalt::core::SessionState& tp_slot_state(int b);
+    void make_tp_view(basalt::core::SessionState& v, int b);
+    bool tp_regions(int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
+#endif
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, const char* why, std::string& e);
@@ -534,6 +554,7 @@ private:
     int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
+    int64_t split_floor_slots();
     basalt::program::KvCeiling kv_ceiling_fit();
     int64_t kv_ceiling();
     void kv_ceiling_note();
@@ -565,6 +586,13 @@ private:
     /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
     /// cache's budget first, at the bytes the allocation takes on the device.
     bool df_rings(int b, std::string& e);
+#if BASALT_CUDA_CC >= 120
+    /// Land any open pipelined stage-1 work and wait for commits on all verifier chains.
+    /// Tensor mode, before a window (`prompt` false: the windows' and the drafter's links) or a prompt read (the prompt
+    /// link): a link whose all-reduce timed out in an earlier one (that one failed its requests) is reset; when the
+    /// cards do not finish their work after it, the engine ends.
+    void tp_recover(bool prompt);
+#endif
     /// The batch windows' graphs captured at the start, so no round captures (Session::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
     /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.
@@ -604,6 +632,7 @@ private:
     /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
     bool side_all_resident(const KvSide& sd);
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
+    int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
@@ -620,14 +649,31 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    int mtp_store_for_slot(int b) const;
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
+    bool wide_lookup() const {
+        return df_on && o.suffix_draft > 0 && o.gpus.mode == basalt::program::GpuMode::One && o.kv_disk.empty() && !o.kv_resident;
+    }
+    bool solo_allowed() const {
+        return !solo_off_ && !solo() && stages.empty() && (turns || (slots_running_ <= 1 && !read_others_));
+    }
     bool solo_enter(int b, int64_t pos);
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
+#if BASALT_CUDA_CC >= 120
+    basalt::core::SessionState* tp_solo_bound_ = nullptr;
+#endif
     int solo_b_ = -1;
+    int solo_rule_slot_ = -1;   // owner of the sequence history, including while unbound
+    void reset_solo_rule(int slot) {
+        solo_rule_.reset_sequence();
+        solo_rule_now_ = {};
+        solo_dpos_ = -1;
+        solo_rule_slot_ = slot;
+    }
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
@@ -653,7 +699,13 @@ private:
     basalt::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;
     int32_t solo_drawn_anchor_ = -1;
-    int solo_drawn_n_ = 0;
+    int solo_drawn_n_ = 0, solo_drawn_slot_ = -1;
+    /// Clear a solo draft proposal after a window leaves the solo path or a draft fails.
+    void clear_solo_proposal() {
+        solo_n_ = solo_drawn_n_ = 0;
+        solo_drawn_slot_ = solo_drawn_anchor_ = -1;
+        solo_drawn_pos_ = -1;
+    }
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
@@ -671,12 +723,15 @@ private:
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
+
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     std::string kv_line(int b);
+    int64_t kv_spare_bytes(const KvSide& sd, int64_t floor_slots = -1);
+    int slot_kv_fits_after(int b, int64_t positions, int freed_b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.engine.media_file import ReadMedia  # noqa: E402
 from serve.engine.vision import EngineVision, Vision  # noqa: E402
 
 
@@ -25,6 +26,8 @@ class WorkDir(unittest.TestCase):
         v.cache: dict[str, tuple[Path, int, int, str]] = {}
         v.cache_bytes = 0
         v.pinned: dict[str, int] = {}
+        v.videos = {}
+        v.seen = ReadMedia()
         return v
 
     def test_a_removed_folder_is_made_again_and_its_stale_cache_drops(self):
@@ -48,10 +51,10 @@ class WorkDir(unittest.TestCase):
             v._enc = fake_enc
             pins: list[str] = []
             with mock.patch("serve.engine.vision._vision_dir", fresh_dir):
-                blob, n = v._encode_one(b"data", pins)
+                media = v._encode_one(b"data", pins)
             self.assertTrue(v.dir.is_dir())
-            self.assertEqual(n, 7)
-            self.assertEqual(blob, b"e" * 12)
+            self.assertEqual(media.rows, 7)
+            self.assertEqual(media.blob, b"e" * 12)
             self.assertEqual(pins, [key])
             self.assertEqual(set(v.cache), {key})        # the stale entry is gone, the fresh one took its place
             self.assertEqual(v.cache_bytes, 12)

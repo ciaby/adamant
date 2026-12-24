@@ -132,45 +132,12 @@ __device__ __forceinline__ void hc_q8_1_store_native(float xi, HcQ81* __restrict
     if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-// A read without a router that writes xq, up slices of whole q8_1 blocks: the epilogue's warps write them (each warp
-// stores 32 consecutive values of one token: T * nc is a multiple of 32 and THREADS of 32)
-__device__ __forceinline__ bool up_q8_inline(const HcFusedArgs& a, int c0, int nc) {
-    return a.xq != nullptr && a.w_router == nullptr && nc == 32 && c0 % 32 == 0;
+// With no router, give each up slice a whole Q8_1 block for its warp to store.
+__host__ __device__ __forceinline__ bool up_q8_inline(const HcFusedArgs& a) {
+    return a.xq != nullptr && a.w_router == nullptr;
 }
 
-// A read without a router that writes xq: per q8_1 block of a token row, the columns of the up slices done so far
-// (the slice that completes a block quantizes it for every token and zeroes its count)
-// consecutive reads (and the tiles of one wide window, which run side by side) take different counter sets: a read's
-// CTAs claim work before the previous kernel is done
 constexpr int NSLOT = kHcMaxWindow / MAXT;
-__device__ unsigned g_hc_q8cnt[NSLOT][N / 32];
-
-// The up slice's mixed columns are written: count them per q8_1 block, and the slice that completes a block writes its
-// q8_1 rows (on the stored values: the same bits as native_quantize_q8_1).
-template <int T>
-__device__ void hc_up_q8(const HcFusedArgs& a, int c0, int nc, int tid, unsigned* __restrict__ cnt) {
-    __shared__ int s_done[4];
-    const int j0 = c0 / 32, nj = (c0 + nc - 1) / 32 - j0 + 1;   // nc <= 32 * 3 + 1
-    __threadfence();
-    __syncthreads();
-    if (tid < nj) {
-        const int j = j0 + tid, lo = max(c0, 32 * j), hi = min(c0 + nc, 32 * j + 32);
-        const unsigned n = (unsigned) (hi - lo);
-        const bool done = atomicAdd(&cnt[j], n) + n == 32u;
-        if (done) {
-            cnt[j] = 0;
-            __threadfence();
-        }
-        s_done[tid] = done;
-    }
-    __syncthreads();
-    for (int w = tid >> 5; w < nj * T; w += WARPS) {
-        const int jj = w / T, k = w - jj * T;
-        if (!s_done[jj]) continue;
-        const int q = k * (N / 32) + j0 + jj;
-        hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), static_cast<HcQ81*>(a.xq), q, tid & 31);
-    }
-}
 
 // each counter in its own 256-byte block: the CTAs polling one do not queue behind the atomics on another
 struct alignas(256) HcCtr {
@@ -180,7 +147,6 @@ struct HcSync {
     HcCtr q, up, exit, epoch;
 };
 __device__ HcSync g_hc_sync[NSLOT];
-static_assert(sizeof(g_hc_q8cnt) / sizeof(g_hc_q8cnt[0]) == NSLOT, "a q8_1 count set per counter set");
 
 // A tensor map as a kernel argument. The descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits, and a by-value argument with that alignment is not representable on every host compiler, so the argument
@@ -1029,7 +995,7 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     }
     __syncthreads();
     stamp<DBG>(dbg, b, 4, tid);
-    const bool q8i = up_q8_inline(a, c0, nc);   // a warp's 32 values are one q8_1 block of one token
+    const bool q8i = up_q8_inline(a);
     for (int i = tid; i < T * nc; i += THREADS) {
         const int k = i / nc, col = i - k * nc;
         float s = 0.0f;
@@ -1320,7 +1286,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             }
             stamp<DBG>(dbg, b, 3, tid);
         } else if (item < it.rt) {
-            const UpSlice sl = up_slice(item - it.up, it.nu);
+            const int u = item - it.up;
+            const UpSlice sl = it.nu == CN_MIN_NU ? UpSlice{32 * u, 32} : up_slice(u, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
             float* const s_udw = reinterpret_cast<float*>(reinterpret_cast<char*>(sc8) + UPSC_B);   // the slots' row scales
@@ -1334,8 +1301,6 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             stamp<DBG>(dbg, b, 2, tid);
             hc_up_main_mma8<T, DBG, I8>(a, sl, tid, smem, dbg, b, L.cnp, L.cns, tag, item == it.up,
                                         I8 ? s_udw : nullptr);
-            if (a.xq != nullptr && a.w_router == nullptr && !up_q8_inline(a, sl.c0, sl.nc))
-                hc_up_q8<T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
             if (a.w_router != nullptr) {   // nothing waits on it without a router
                 __syncthreads();
                 if (tid == 0) {
@@ -2436,7 +2401,15 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     L.cnp = d.cn + (size_t) L.slot * CN_SLOT;
     L.cns = L.cnp + CN_PART;
     L.lg64 = d.lg + (size_t) L.slot * MAXT * NE;
-    L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
+#if BASALT_CUDA_CC >= 900   // the tensor maps are the wide path's TMA copies' (sm_90's); elsewhere cp.async carries them
+    CUtensorMap maps[6];
+    if (!cn_maps(L.a, maps)) {
+        basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
+        std::exit(1);
+    }
+    std::memcpy(L.tm, maps, sizeof L.tm);
+#endif
+    L.nu = up_q8_inline(a) ? CN_MIN_NU : 0;   // whole q8_1 blocks
     launch_pdl(kKernels[a.i8_down != nullptr ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();

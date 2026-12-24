@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include <atomic>
 
 namespace basalt::kernels {
 
@@ -116,13 +117,12 @@ __global__ void dm_mix_publish_kernel(const uint4* __restrict__ xq, int n16, con
     for (int i = threadIdx.x; i < x16; i += blockDim.x) x_m[i] = x[i];
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        *(volatile uint32_t*) seq_m = word;
+        doorbell_store_release(seq_m, word);
     }
 }
 
 __global__ void dm_mix_wait_kernel(const volatile uint32_t* done_m, uint32_t ring) {
-    while (*done_m < ring) spin_pause();
+    while (doorbell_load_relaxed(const_cast<const uint32_t*>(done_m)) < ring) spin_pause();
     __threadfence_system();
 }
 
@@ -138,7 +138,7 @@ void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, 
 
 __global__ void dm_mix_combine_kernel(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count) {
     if (threadIdx.x == 0)
-        while (*done_m < ring) spin_pause();
+        while (doorbell_load_relaxed(const_cast<const uint32_t*>(done_m)) < ring) spin_pause();
     __syncthreads();
     __threadfence_system();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) out[i] += __ldcv(part_m + i);
@@ -231,8 +231,9 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {
-    if (d == nullptr || d[0] == 0u) return "";
-    const uint32_t r = d[0];
+    if (!d) return "";
+    const uint32_t r = std::atomic_ref<const uint32_t>(d[0]).load(std::memory_order_acquire);
+    if (!r) return "";
     const char* why = r == 1u ? "a wait past the limit" : r == 2u ? "a group of more entries than tokens"
                     : r == 3u ? "released by the host" : "unknown";
     const char* where = d[5] == 1u ? "waiting for a group's gate/up items" : d[5] == 2u ? "at a grid barrier" : "planning";

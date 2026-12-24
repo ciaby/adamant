@@ -142,6 +142,71 @@ int main() {
                   "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
 
         CHECK_STR(pick("0", v, "peer").error, "gpu-mode peer: gpu names one card (gpu \"0\"); a mode needs two or more");
+        CHECK_STR(pick("0,2", v, "peer").error, "gpu 2: 2 GPUs are visible (0-1)");
+        CHECK_STR(pick("0,0", v).error, "gpu 0,0: GPU 0 is listed twice");
+        // shares: normalized, in the order of gpu
+        c = pick("0,1", v, "peer", "3,1");
+        CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.75 && c.shares[1] == 0.25);
+        for (const char* ratio : {"6,2", "0.3,0.1", "3e0,1E+0", "+3,1", "3e-300,1e-300"})
+            CHECK(pick("0,1", v, "peer", ratio).shares == c.shares);
+        // 64 prompt layers put the first cut exactly at 45.5. Rounding the inputs separately lost one layer.
+        for (const char* ratio : {"91,37", "9.1,3.7", "910e-2,37e-1"}) {
+            const auto shares = pick("0,1", v, "peer", ratio).shares;
+            CHECK(shares.size() == 2 && shares[0] * 64 == 45.5 && shares[1] * 64 == 18.5);
+        }
+        CHECK(pick("0,1", v, "split", "1e308,1e308").shares == pick("0,1", v, "split", "1,1").shares);
+        c = pick("1,0", v, "split", " 1 , 1 ");
+        CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.5);
+        c = pick("all", v, "tensor", "2.5,7.5");
+        CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.25);
+        CHECK_STR(gpu_plan_json(v, pick("1,0", v, "peer", "3,1")),
+                  "{\"devices\":\"1,0\",\"cards\":[{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"fast\"},"
+                  "{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"small\"}],\"mode\":\"peer\",\"shares\":[0.75,0.25],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
+        CHECK_STR(gpu_plan_json(v, pick("0,1", v, "split")),
+                  "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"small\"},"
+                  "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"fast\"}],\"mode\":\"split\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
+        CHECK_STR(gpu_plan_json(v, pick("0,1", v, "tensor", "1,1")),
+                  "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"small\"},"
+                  "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"fast\"}],\"mode\":\"tensor\",\"shares\":[0.5,0.5],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
+        CHECK_STR(gpu_plan_json(v, pick("0", v)),
+                  "{\"devices\":\"0\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"small\"}],\"mode\":\"\","
+                  "\"shares\":[],\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen4exp", "", 0, 8, 8192, "Qwen3.8-Flash-Next", "--route-tail-skip"),
+                  "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+                  "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen35", "", 0, 0, 0, "Qwen3.8-27B", "", "",
+                                "{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]}"),
+                  "{\"arch\":\"qwen35\",\"model\":\"Qwen3.8-27B\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+                  "\"lossy\":\"\",\"kv\":{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]},"
+                  "\"spec\":0,\"max_context\":0,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
+        // every error text of the setting rules
+        CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("all", v).error, "gpu all names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0,1", v, "auto").error, "gpu-mode \"auto\": expected peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0", v, "peer").error, "gpu-mode peer: gpu names one card (gpu \"0\"); a mode needs two or more");
+        CHECK_STR(pick("", v, "split").error, "gpu-mode split: gpu names one card (gpu \"0\"); a mode needs two or more");
+        CHECK_STR(pick("1", v, "tensor").error, "gpu-mode tensor: gpu names one card (gpu \"1\"); a mode needs two or more");
+        CHECK_STR(pick("0", v, "peer", "1").error, "gpu-mode peer: gpu names one card (gpu \"0\"); a mode needs two or more");
+        CHECK_STR(pick("0", v, "", "1").error, "gpu-share: gpu names one card (gpu \"0\"); shares need two or more");
+        CHECK_STR(pick("", v, "", "3,1").error, "gpu-share: gpu names one card (gpu \"0\"); shares need two or more");
+        CHECK_STR(pick("0,1", v, "peer", "3").error, "gpu-share \"3\": expected one positive number per card of gpu (2 cards), like 3,1");
+        CHECK_STR(pick("0,1", v, "peer", "3,1,1").error, "gpu-share \"3,1,1\": expected one positive number per card of gpu (2 cards), like 3,1");
+        for (const char* bad : {"0,1", "-1,2", "a,b", "3,", ",1", "nan,1", "inf,1", "1 2", "1e,2", "1e999,2",
+                                "1e-999,1", "1e-308,1e308", "0x1,2", "++1,2"}) {
+            char b[160];
+            std::snprintf(b, sizeof b, "gpu-share \"%s\": expected one positive number per card of gpu (2 cards), like 3,1", bad);
+            CHECK_STR(pick("0,1", v, "split", bad).error, b);
+        }
+        CHECK_STR(pick("all", v, "peer", "1,1,1").error, "gpu-share \"1,1,1\": expected one positive number per card of gpu (2 cards), like 3,1");
+        CHECK(pick("0,1", v, "peer", "3,1").cards.size() == 2);
+        CHECK(pick("0,1", v, "peer", "3,1").error.empty());
+        CHECK(pick("0,2", v, "peer", "3").cards.empty());   // the card number is checked first
     }
 
     // An Ampere card works as the main card and as a peer.

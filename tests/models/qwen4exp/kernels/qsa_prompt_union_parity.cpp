@@ -606,6 +606,8 @@ int main(int argc, char** argv) {
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;
         // the NVFP4 form of the same cases: only where the union kernel has one (qsa_prompt_union_nvfp4_ready)
         if (k::qsa_prompt_union_nvfp4_ready()) {
+            // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs.
+            if (!check("nvfp4 short", 128, 128, true, Expect::Any, 16, true)) ++fails;
             for (int i = 0; i < 4; ++i) {
                 const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
                 if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;

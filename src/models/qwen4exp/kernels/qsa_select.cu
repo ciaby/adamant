@@ -4,7 +4,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/progress.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -17,7 +19,17 @@
 #include <type_traits>
 #include "basalt/log.hpp"
 
+// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
+// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
+// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+// a decode window.
+
+
 namespace basalt::kernels {
+
+
+
+
 namespace {
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
@@ -31,6 +43,12 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+}  // namespace
+
+
+
+
+namespace {
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                         const float* __restrict__ dead,
                                                                         const float* __restrict__ q_idx,
@@ -300,11 +318,12 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 
 // ---- the block scores in BF16 MMA, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
 // src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile): a CTA holds a tile of 32 queries' indexer
-// heads as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages (BF16 in shared memory,
+// heads as A fragments (rows (query, head), BF16) and walks a stripe of 32-block key stages (BF16 in shared memory,
 // double-buffered through registers); relu per head, the heads summed by two shuffles. Blocks < n_bid only; the tail
 // block is block_scores_tail_kernel's.
 constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
-constexpr int BF_NB = 64;                    // blocks per key stage
+constexpr int BF_NB = 32;                    // blocks per key stage
+static_assert(BF_NB == 32, "one 8-key fragment per indexer head after the exchange");
 constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
@@ -396,19 +415,24 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
             }
         }
-        // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
+        // Four lanes spaced four apart cover one query. Each keeps one of four 8-key fragments.
+        // At each exchange the two partners keep opposite halves and send the other half.
+        // Add heads 0+1 and 2+3 before combining the pairs, as in the full reductions.
+        const bool high = (gid & 2) != 0, odd = (gid & 1) != 0;
 #pragma unroll
-        for (int n = 0; n < BF_NB / 8; ++n) {
+        for (int j = 0; j < 4; ++j) {
+            float v[2];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float v = fmaxf(acc[n][j], 0.f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int half = j / 2;
-                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
-                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
+            for (int pair = 0; pair < 2; ++pair) {
+                const float x = fmaxf(acc[pair * 2][j], 0.f);
+                const float y = fmaxf(acc[pair * 2 + 1][j], 0.f);
+                v[pair] = (odd ? y : x) + __shfl_xor_sync(0xffffffffu, odd ? x : y, 4);
             }
+            const float sum = (high ? v[1] : v[0]) + __shfl_xor_sync(0xffffffffu, high ? v[0] : v[1], 8);
+            const int half = j / 2;
+            const int64_t b = b0 + (gid & 3) * 8 + lid * 2 + (j & 1);
+            if (qrow[half] < nq && b < nbid[half] && b < max_blocks)
+                out[qrow[half] * max_blocks + b] = sum;
         }
         if (more) store(1 - buf);
         __syncthreads();
@@ -416,6 +440,12 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     }
 }
 
+}  // namespace
+
+
+
+
+namespace {
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
@@ -679,88 +709,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         run_sel += __shfl_sync(0xffffffffu, ps, 31);
     }
 }
+}  // namespace
 
 
-// Most queries a decode window scores in one call.
-constexpr int MQ = 8;
 
-// Block scores over rows of different sequences: row qi reads its slot's pooled / dead. The queries and the per-row
-// counts are staged once; per (block, row) the arithmetic and its order are block_scores_kernel's.
-constexpr int MQS = 16;   // queries of one CTA row
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaSegTable tab,
-                                                                            const float* __restrict__ q_idx,
-                                                                            const int32_t* __restrict__ steps, int nq,
-                                                                            int64_t max_blocks, float* __restrict__ out,
-                                                                            int skip_identity) {
-    __shared__ __align__(16) float qs[MQS * IDX_HEADS * IDX_DIM];
-    __shared__ int64_t s_nkv[MQS], s_nbid[MQS];
-    __shared__ const float* s_pooled[MQS];
-    __shared__ int s_ps[MQS];
-    __shared__ const float* s_dead[MQS];
-    pdl_launch_dependents();
-    pdl_wait();
-    {   // this CTA row's queries: rows [y MQS, y MQS + MQS) of the call (a launch of gridDim.y rows scores gridDim.y MQS)
-        const int q0 = (int) blockIdx.y * MQS;
-        if (q0 >= nq) return;
-        tab.rows += q0;
-        q_idx += (size_t) q0 * IDX_HEADS * IDX_DIM;
-        steps += (size_t) q0 * kStepCount;
-        out += (size_t) q0 * max_blocks;
-        nq = nq - q0 < MQS ? nq - q0 : MQS;
-    }
-    if (skip_identity) {
-        bool all = true;
-        for (int q = 0; q < nq; ++q) all = all && steps[q * kStepCount + kStepNKv] <= steps[q * kStepCount + kStepWidth];
-        if (all) return;
-    }
-    if (threadIdx.x < nq) {
-        const int slot = tab.rows[threadIdx.x].slot;
-        if (slot >= 0) {
-            const QsaSegSlot& sl = tab.slots[slot];
-            s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
-            s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
-            s_pooled[threadIdx.x] = sl.pooled;
-            s_ps[threadIdx.x] = sl.pooled_stride;
-            s_dead[threadIdx.x] = sl.dead;
-        } else {   // a padded row of the table: it scores nothing
-            s_nkv[threadIdx.x] = 0;
-            s_nbid[threadIdx.x] = 0;
-            s_pooled[threadIdx.x] = nullptr;
-            s_ps[threadIdx.x] = 0;
-            s_dead[threadIdx.x] = nullptr;
-        }
-    }
-    __syncthreads();
-    int64_t top = 0;
-    for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
-    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
-    for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
-    __syncthreads();
-    const int lane = threadIdx.x & 31;
-    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
-    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        for (int qi = 0; qi < nq; ++qi) {
-            const int64_t n_bid = s_nbid[qi];
-            if (b > n_bid || s_pooled[qi] == nullptr) continue;   // a padded row of the table scores nothing
-            const float4 k4 = *reinterpret_cast<const float4*>((b == n_bid ? s_dead[qi] : s_pooled[qi] + b * s_ps[qi]) + lane * 4);
-            const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
-            float score = 0.0f;
-#pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-                score += d > 0.0f ? d : 0.0f;
-            }
-            if (lane == 0) {
-                if (b == n_bid && s_nkv[qi] % R != 0) score += 1e9f;
-                out[qi * max_blocks + b] = score;
-            }
-        }
-    }
-}
 
+
+namespace {
 // The xor butterfly's sums (pairing O = 16, 8, 4, 2, 1) of the C values a lane holds, transposed: while C > 1 the lane
 // with bit O set keeps the upper half and sends the lower one, so an exchange moves only what the partner keeps; at C = 1
 // it is the plain butterfly. Every partial sum is the butterfly's bit for bit (an add commutes). Of C0 starting values,
@@ -792,6 +747,177 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+
+// Block scores over rows of different sequences: contiguous rows belonging to one slot (up to MQS queries per
+// sub-segment) share one streaming pass over that slot's pooled keys and reduce through XorTree, bit for bit
+// block_scores_kernel's scores per (block, query). A 1D grid apportions CTAs across sub-segments by block count.
+constexpr int SEG_WARPS = 4;      // 128 threads/CTA: 2 CTAs/SM leaves up to 255 regs/thread for NQ = 8
+constexpr int SEG_DEPTH = 4;      // cp.async key rows in flight per lane
+constexpr int MQS = 8;            // max queries per slot sub-segment
+constexpr int kSegPlanMax = 256;  // matches kQsaSegMaxRows
+static_assert(kSegPlanMax >= kQsaSegMaxRows, "seg planner must hold a full batch window");
+
+struct SegRowMeta {
+    int32_t slot, nb, id, nkv;
+};
+
+template <int NQ>
+__device__ __forceinline__ void score_seg_run(const QsaSegSlot& sl, const float* __restrict__ q_idx,
+                                              const SegRowMeta* __restrict__ rows, int rq0, int rlen,
+                                              int64_t max_blocks, float* __restrict__ out, int local_bx, int local_gx,
+                                              float4* __restrict__ ring) {
+    constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
+    constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
+    int64_t top = -1, low = INT64_MAX;
+    for (int qi = 0; qi < rlen; ++qi) {
+        const int64_t nb = rows[rq0 + qi].nb;
+        if (nb > top) top = nb;
+        if (nb >= 0 && nb < low) low = nb;
+    }
+    const int64_t lim = top < max_blocks - 1 ? top : max_blocks - 1;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t wstride = (int64_t) local_gx * SEG_WARPS;
+    int64_t b = (int64_t) local_bx * SEG_WARPS + warp;
+    if (b > lim) return;
+    float4 qr[NQ][IDX_HEADS];
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi) {
+        const int qc = rq0 + (qi < rlen ? qi : rlen - 1);
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h)
+            qr[qi][h] = *reinterpret_cast<const float4*>(q_idx + ((size_t) qc * IDX_HEADS + h) * IDX_DIM + lane * 4);
+    }
+    const int mine = lane / (4 * STEP);
+    const bool writer = lane % (4 * STEP) == 0 && mine < rlen;
+    const int64_t my_nbid = writer ? rows[rq0 + mine].nb : -1;
+    const bool my_tail = writer && rows[rq0 + mine].nkv % R != 0;
+    const float* __restrict__ pooled = sl.pooled;
+    const float* __restrict__ dead = sl.dead;
+    const int64_t ps = sl.pooled_stride;
+    float* __restrict__ out_r = out + (size_t) rq0 * max_blocks;
+    const auto score_as = [&](const float4 key, auto tail) {
+        float x[V];
+#pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {
+            float4 k4 = key;
+            if constexpr (decltype(tail)::value) {
+                if (qi < rlen && b == rows[rq0 + qi].nb)
+                    k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+            }
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = qr[qi][h];
+                x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            }
+        }
+        XorTree<V, 16>::run(x, lane);
+        const float r = x[0] > 0.0f ? x[0] : 0.0f;
+        const float g1 = __shfl_down_sync(0xffffffffu, r, STEP), g2 = __shfl_down_sync(0xffffffffu, r, 2 * STEP),
+                    g3 = __shfl_down_sync(0xffffffffu, r, 3 * STEP);
+        float sc = ((r + g1) + g2) + g3;
+        if (writer && b <= my_nbid) {
+            if (b == my_nbid && my_tail) sc += 1e9f;
+            out_r[(size_t) mine * max_blocks + b] = sc;
+        }
+    };
+    const auto issue = [&](float4* dst, int64_t k) {
+        if (k < top && k < max_blocks) cp_async16(dst, pooled + k * ps + lane * 4);
+        cp_async_commit();
+    };
+    float4* my = ring + threadIdx.x;
+#pragma unroll
+    for (int i = 0; i < SEG_DEPTH; ++i) issue(my + i * SEG_WARPS * 32, b + i * wstride);
+    for (int slot = 0; b <= lim; b += wstride, slot = slot + 1 == SEG_DEPTH ? 0 : slot + 1) {
+        cp_async_wait<SEG_DEPTH - 1>();
+        const float4 cur = b == top ? *reinterpret_cast<const float4*>(dead + lane * 4) : my[slot * SEG_WARPS * 32];
+        issue(my + slot * SEG_WARPS * 32, b + SEG_DEPTH * wstride);
+        if (b < low || b == top) score_as(cur, std::false_type{});
+        else score_as(cur, std::true_type{});
+    }
+    cp_async_wait<0>();
+}
+
+__global__ void __launch_bounds__(SEG_WARPS * 32, 2) block_scores_seg_kernel(QsaSegTable tab,
+                                                                             const float* __restrict__ q_idx,
+                                                                             const int32_t* __restrict__ steps, int nq,
+                                                                             int64_t max_blocks,
+                                                                             float* __restrict__ out,
+                                                                             int skip_identity) {
+    pdl_launch_dependents();
+    pdl_wait();
+    if (nq <= 0 || max_blocks <= 0) return;
+    __shared__ __align__(16) float4 s_ring[SEG_DEPTH * SEG_WARPS * 32];
+    __shared__ SegRowMeta s_meta[kSegPlanMax];
+    __shared__ int32_t s_slot[kSegPlanMax];
+    __shared__ int32_t s_rq0[kSegPlanMax];
+    __shared__ int32_t s_rlen[kSegPlanMax];
+    __shared__ int64_t s_prefix[kSegPlanMax + 1];
+    __shared__ int s_end[kSegPlanMax];
+    __shared__ int s_count;
+    int active = 0;
+    for (int i = threadIdx.x; i < nq; i += blockDim.x) {
+        const int slot = tab.rows[i].slot;
+        const int32_t* st = steps + (size_t) i * kStepCount;
+        const int32_t nb = slot < 0 ? -1 : st[kStepNBid];
+        const int32_t nkv = slot < 0 ? 0 : st[kStepNKv];
+        const int32_t id = skip_identity && (slot < 0 || nkv <= st[kStepWidth]);
+        active |= slot >= 0 && nb >= 0 && !id;
+        s_meta[i] = {slot, nb, id, nkv};
+    }
+    if (!__syncthreads_or(active)) return;
+    if (threadIdx.x == 0) {
+        s_prefix[0] = 0;
+        int m = 0, start = 0;
+        int64_t top = -1, total = 0;
+        bool all_id = true;
+        for (int i = 0; i < nq; ++i) {
+            const SegRowMeta cur = s_meta[i];
+            if (cur.nb > top) top = cur.nb;
+            all_id = all_id && cur.id != 0;
+            if (i + 1 < nq && i + 1 - start < MQS && s_meta[i + 1].slot == cur.slot) continue;
+            const int64_t reach = top + 1 < max_blocks ? top + 1 : max_blocks;
+            if (cur.slot >= 0 && !all_id && reach > 0) {
+                s_slot[m] = cur.slot;
+                s_rq0[m] = start;
+                s_rlen[m] = i + 1 - start;
+                total += reach;
+                s_prefix[++m] = total;
+            }
+            start = i + 1;
+            top = -1;
+            all_id = true;
+        }
+        s_count = m;
+    }
+    __syncthreads();
+    const int M = s_count;
+    if (M == 0) return;
+    int first = (int) blockIdx.x, local_bx = 0, local_gx = 1;
+    if (M <= (int) gridDim.x) {
+        const int rem = (int) gridDim.x - M;
+        const int64_t tot = s_prefix[M];
+        for (int k = threadIdx.x; k < M; k += blockDim.x)
+            s_end[k] = (k == M - 1) ? (int) gridDim.x : (k + 1) + (int) (((int64_t) rem * s_prefix[k + 1]) / tot);
+        __syncthreads();
+        const int bx = (int) blockIdx.x;
+        int lo = 0, hi = M - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (s_end[mid] <= bx) lo = mid + 1;
+            else hi = mid;
+        }
+        const int start_cta = lo == 0 ? 0 : s_end[lo - 1];
+        first = lo;
+        local_bx = bx - start_cta;
+        local_gx = s_end[lo] - start_cta;
+    }
+    for (int m = first; m < M; m += (int) gridDim.x) {
+        const QsaSegSlot& sl = tab.slots[s_slot[m]];
+        const int rq0 = s_rq0[m], rlen = s_rlen[m];
+        if (rlen <= 4) score_seg_run<4>(sl, q_idx, s_meta, rq0, rlen, max_blocks, out, local_bx, local_gx, s_ring);
+        else score_seg_run<8>(sl, q_idx, s_meta, rq0, rlen, max_blocks, out, local_bx, local_gx, s_ring);
+    }
+}
 
 // Block scores with the queries in registers (a lane holds its four dims of every head and query), a warp per key
 // block: the dot products of all NQ queries go through one transposed butterfly (XorTree) with no branch between the
@@ -902,14 +1028,19 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
     }
 }
 
+}  // namespace
+
+
+
+
+
+namespace {
 // ---- the decode top-k on a thread-block cluster (needs thread-block clusters).  One CTA per query (block_topk_reg_kernel, or
-// block_topk_kernel above 33,792 blocks: a --max-context over ~135K) makes four radix passes and two scans over up to
-// 65,538 blocks on ONE SM while the rest of the GPU idles - a decode window has 1-5 queries.  Here a cluster of CL_N
-// CTAs shares a query: CTA r takes the blocks [r * per, (r + 1) * per), builds the digit
-// histogram of their keys, and the CTAs total the histograms by a reduce-scatter in distributed shared memory (below), so all
-// of them take the same digit. The emit pass needs each CTA's cells above / at the threshold: sent the same way, then
-// each CTA offsets its own by the ranks before it.
-// The one-CTA kernels' digit search is serial too: one thread over 256 bins per pass.
+// block_topk_wide_kernel above 33,792 blocks: a --max-context over ~135K) leaves most SMs idle when nq is small relative to
+// the GPU's SM count (solo and multi-slot decode windows).  Here a cluster of CL_N in {2, 4, 8} CTAs shares a query: CTA r
+// takes the blocks [r * per, (r + 1) * per), builds the digit histogram of their keys, and the CTAs total the histograms by a
+// reduce-scatter in distributed shared memory (below), so all of them take the same digit. The emit pass needs each CTA's
+// cells above / at the threshold: sent the same way, then each CTA offsets its own by the ranks before it.
 //
 // IDENTICAL IDS, by construction rather than by luck: the threshold thr (the width-th largest key, cells counted with
 // their weights) and `above` (cells with a larger key) are pure functions of the multiset of (key, weight) - integer
@@ -923,9 +1054,22 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
 // remote store. After that CTAs talk only through st.async stores that add their bytes to the receiver's mbarrier, one
 // mbarrier per exchange and each used once, so no cluster barrier or fence is needed. A CTA may exit once it has waited
 // for every exchange it receives; the stores it sent are complete by then at their receivers.
-constexpr int CL_N = 8;        // CTAs per query (the portable cluster size)
 constexpr int CL_T = 1024;     // threads per CTA
-constexpr int CL_MAXQ = 16;    // larger calls (prefill sub-batches) fill the GPU with one CTA per query already
+template <int CL_N>
+__host__ __device__ constexpr int cluster_mask_words() {
+    static_assert(CL_N == 2 || CL_N == 4 || CL_N == 8);
+    return CL_N == 8 ? 1 : (CL_N == 4 ? 2 : 4);
+}
+template <int CL_N>
+constexpr int64_t cluster_max_per_cta() {
+    // CL_N=8 packs 16-bit bin counts (<= 65,535 blocks/CTA, ~2.09M cells); CL_N=4,2 use 32-bit bin counts and
+    // cluster_mask_words<CL_N>() x 64-bit emit masks so all three reach >= 524,280 blocks (~2.09M cells).
+    return CL_N == 8 ? 0xffffll : (int64_t) cluster_mask_words<CL_N>() * 64ll * CL_T;
+}
+template <int CL_N>
+constexpr int64_t cluster_max_blocks() {
+    return (int64_t) CL_N * cluster_max_per_cta<CL_N>();
+}
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define SEL_CLUSTER 1
 #else
@@ -1004,19 +1148,26 @@ __device__ __forceinline__ void st_async2(uint32_t dst, unsigned long long v, ui
 }
 #endif
 
-// The top-k of block_topk_kernel on a thread-block cluster, the radix passes exchanged as a reduce-scatter. Each pass: a CTA sends bins
-// [32 o, 32 o + 32) of its histogram to CTA o as 16-bit block counts. CTA o expands to cells, corrects the partial
-// tail block, and sends its slice total to every CTA. All see which slice holds the threshold digit, whose owner finds
-// the digit and sends it (with the cells above it) to every CTA. The stores land on the receiver's mbarrier, so there is
-// no cluster barrier or release fence per pass. The host checks that each CTA's block count fits in 16 bits. The keys
-// are read from the scores on every pass: nothing is staged, so the kernel's shared memory does not grow with the
-// capacity and a long --max-context runs the same kernel as a short one.
+// The top-k of block_topk_kernel on a thread-block cluster of CL_N in {2, 4, 8} CTAs per query, the radix passes
+// exchanged as a reduce-scatter. Each pass: a CTA sends its SLICE = 256 / CL_N bins for CTA o to CTA o (packed 16-bit
+// for CL_N = 8, 32-bit for CL_N = 4, 2). CTA o expands to cells, corrects the partial tail block, and sends its slice
+// total to every CTA. All see which slice holds the threshold digit, whose owner finds the digit and sends it (with the
+// cells above it) to every CTA. The stores land on the receiver's mbarrier, so there is no cluster barrier or release
+// fence per pass. The keys are read from the scores on every pass: nothing is staged, so the kernel's shared memory
+// does not grow with the capacity and a long --max-context runs the same kernel as a short one.
 // grid (CL_N, nq), cluster (CL_N, 1, 1), CL_T threads
+template <int CL_N>
 __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
 #if SEL_CLUSTER
-    __shared__ __align__(16) uint32_t hin[4][CL_N][16];   // per pass and sender: its counts for this CTA's 32 bins, 16 bits each
+    static_assert(CL_N == 2 || CL_N == 4 || CL_N == 8);
+    constexpr bool U16 = (CL_N == 8);          // keep CL_N=8 on the 1-store/lane 16-bit path
+    constexpr int SLICE = 256 / CL_N;          // bins owned per CTA: 32 (CL_N=8), 64 (CL_N=4), 128 (CL_N=2)
+    constexpr int BPL = SLICE / 32;            // bins per lane in warp 0: 1, 2, 4
+    constexpr int HIN_W = U16 ? SLICE / 2 : SLICE;
+    constexpr int MASK_W = cluster_mask_words<CL_N>();
+    __shared__ __align__(16) uint32_t hin[4][CL_N][HIN_W];   // per pass and sender: counts for this CTA's SLICE bins
     __shared__ int stot[4][CL_N];                        // per pass: each CTA's slice total
     __shared__ __align__(8) int sdig[4][2];              // per pass: the threshold digit, the cells above it in this level
     __shared__ __align__(8) unsigned long long mbar[13];  // per pass: slices, totals, digit; then the cell counts
@@ -1031,7 +1182,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
         for (int i = 0; i < 13; ++i) mbar_init(smem_u32(&mbar[i]), 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
         for (int i = 0; i < 4; ++i) {
-            mbar_expect(smem_u32(&mbar[3 * i]), CL_N * 64);
+            mbar_expect(smem_u32(&mbar[3 * i]), CL_N * HIN_W * 4);
             mbar_expect(smem_u32(&mbar[3 * i + 1]), CL_N * 4);
             mbar_expect(smem_u32(&mbar[3 * i + 2]), 8);
         }
@@ -1058,7 +1209,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const int tail_i = (wtail > 0 && n_bid >= lo && n_bid < hi) ? (int) (n_bid - lo) : -1;
     const float* sc = scores + qi * max_blocks;
     const uint32_t tail_key = wtail > 0 ? order_key(sc[n_bid]) : 0;
-    for (int i = t; i < 2 * 256; i += CL_T) (&hloc[0][0])[i] = 0;
+    if (t < 256) hloc[0][t] = 0;
     __syncthreads();
     uint32_t prefix = 0;
     int above = 0;                                      // cells strictly above the digits fixed so far
@@ -1083,12 +1234,12 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
         }
         __syncthreads();
         if (pass == 0) cl_wait();                       // phase 0 done: every CTA's shared memory is there
-        for (int i = t; i < 256; i += CL_T) hloc[(pass + 1) & 1][i] = 0;
+        if (pass < 3 && t < 256) hloc[(pass + 1) & 1][t] = 0;
         if (warp == 0) {
-            // reduce-scatter: this CTA's 32 bins [32 o, 32 o + 32) go to CTA o as 16-bit counts, 4 int4 stores each
-            {
+            // reduce-scatter: this CTA's SLICE bins [SLICE * o, SLICE * (o + 1)) go to CTA o
+            if constexpr (U16) {
                 const int dst = lane >> 2, c = lane & 3;
-                const int* h = hl + dst * 32 + c * 8;
+                const int* h = hl + dst * SLICE + c * 8;
                 int4 v;
                 v.x = (int) ((uint32_t) h[0] | ((uint32_t) h[1] << 16));
                 v.y = (int) ((uint32_t) h[2] | ((uint32_t) h[3] << 16));
@@ -1096,24 +1247,47 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 v.w = (int) ((uint32_t) h[6] | ((uint32_t) h[7] << 16));
                 st_async4(cl_map32(smem_u32(reinterpret_cast<int4*>(&hin[pass][rank][0]) + c), (unsigned) dst), v,
                           cl_map32(smem_u32(&mbar[3 * pass]), (unsigned) dst));
+            } else {
+                constexpr int I4_PER_DST = SLICE / 4;   // 64 int4s total across 32 lanes (2 iterations)
+#pragma unroll
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 32 + lane;
+                    const int dst = idx / I4_PER_DST;
+                    const int c = idx % I4_PER_DST;
+                    const int4 v = reinterpret_cast<const int4*>(hl + dst * SLICE)[c];
+                    st_async4(cl_map32(smem_u32(reinterpret_cast<int4*>(&hin[pass][rank][0]) + c), (unsigned) dst), v,
+                              cl_map32(smem_u32(&mbar[3 * pass]), (unsigned) dst));
+                }
             }
             mbar_wait(smem_u32(&mbar[3 * pass]));
-            // this CTA owns bins 32 rank .. 32 rank + 31: lane j totals bin 32 rank + j over the senders
-            int tj = 0;
+            // this CTA owns bins [SLICE * rank, SLICE * (rank + 1)): each lane totals BPL consecutive bins
+            int bin_c[BPL];
+            int loc = 0;
 #pragma unroll
-            for (int r = 0; r < CL_N; ++r) tj += (int) ((hin[pass][r][lane >> 1] >> ((lane & 1) * 16)) & 0xffffu);
-            tj *= R;
-            // The histogram counted the tail as a full block. Its receiving bin knows the actual weight.
-            if (wtail > 0 && (tail_key & hmask) == prefix && ((tail_key >> shift) & 255u) == rank * 32u + lane)
-                tj += wtail - R;
-            int stotal = tj;
+            for (int j = 0; j < BPL; ++j) {
+                const int lb = lane * BPL + j;
+                int tj = 0;
+#pragma unroll
+                for (int r = 0; r < CL_N; ++r) {
+                    if constexpr (U16) tj += (int) ((hin[pass][r][lb >> 1] >> ((lb & 1) * 16)) & 0xffffu);
+                    else tj += (int) hin[pass][r][lb];
+                }
+                tj *= R;
+                // The histogram counted the tail as a full block. Its receiving bin knows the actual weight.
+                if (wtail > 0 && (tail_key & hmask) == prefix &&
+                    ((tail_key >> shift) & 255u) == rank * (unsigned) SLICE + (unsigned) lb)
+                    tj += wtail - R;
+                bin_c[j] = tj;
+                loc += tj;
+            }
+            int stotal = loc;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffu, stotal, o);
             if (lane < CL_N)
                 st_async1(cl_map32(smem_u32(&stot[pass][rank]), (unsigned) lane), stotal,
                           cl_map32(smem_u32(&mbar[3 * pass + 1]), (unsigned) lane));
             mbar_wait(smem_u32(&mbar[3 * pass + 1]));
-            // the slice holding the need-th cell from the top (slice 7 is the top bins)
+            // the slice holding the need-th cell from the top (slice CL_N - 1 is the top bins)
             const int need = (int) width - above;
             const int sv = lane < CL_N ? stot[pass][CL_N - 1 - lane] : 0;
             int incl = sv;
@@ -1131,17 +1305,34 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             if ((int) rank == owner) {
                 // within the slice: bin j of the slice, from the top
                 const int needc = need - excl_s;
-                int x = tj;
+                int sfx = loc;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int y = __shfl_down_sync(0xffffffffu, x, o);
-                    if (lane + o < 32) x += y;
+                    const int y = __shfl_down_sync(0xffffffffu, sfx, o);
+                    if (lane + o < 32) sfx += y;
                 }
-                const int ex = x - tj;
-                const unsigned h2 = __ballot_sync(0xffffffffu, ex < needc && x >= needc);
-                const int w2 = h2 ? __ffs(h2) - 1 : 0;
-                const int dig = 32 * owner + w2;
-                const int add = excl_s + __shfl_sync(0xffffffffu, ex, w2);
+                int cum = sfx - loc;
+                int d_loc = -1, d_above = 0;
+#pragma unroll
+                for (int j = BPL - 1; j >= 0; --j) {
+                    if (cum < needc && cum + bin_c[j] >= needc) {
+                        d_loc = lane * BPL + j;
+                        d_above = cum;
+                    }
+                    cum += bin_c[j];
+                }
+                const unsigned h2 = __ballot_sync(0xffffffffu, d_loc >= 0);
+                int w2 = 0, add_loc = 0;
+                if (h2) {
+                    const int src = __ffs(h2) - 1;
+                    w2 = __shfl_sync(0xffffffffu, d_loc, src);
+                    add_loc = __shfl_sync(0xffffffffu, d_above, src);
+                } else {
+                    w2 = 0;
+                    add_loc = __shfl_sync(0xffffffffu, sfx - bin_c[0], 0);
+                }
+                const int dig = SLICE * owner + w2;
+                const int add = excl_s + add_loc;
                 if (lane < CL_N)
                     st_async2(cl_map32(smem_u32(&sdig[pass][0]), (unsigned) lane),
                               (unsigned long long) (uint32_t) dig | ((unsigned long long) (uint32_t) add << 32),
@@ -1159,16 +1350,43 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;           // cells at thr that fit, lowest index first
-    // each thread a contiguous run of the CTA's keys (at most 64: the host's 16-bit bound), read once: a bit per key
-    // above the threshold and a bit per key at it
+    // each thread a contiguous run of the CTA's keys (at most MASK_W * 64: bounded by the host), read once:
+    // a bit per key above the threshold and a bit per key at it
     const int seg = (n + CL_T - 1) / CL_T;
     const int s0 = t * seg < n ? t * seg : n, s1 = s0 + seg < n ? s0 + seg : n;
     uint32_t gt = 0, eq = 0;
-    unsigned long long m_gt = 0, m_eq = 0;
+    unsigned long long m_gt0 = 0, m_eq0 = 0;
+    unsigned long long m_gt1 = 0, m_eq1 = 0;
+    unsigned long long m_gt2 = 0, m_eq2 = 0;
+    unsigned long long m_gt3 = 0, m_eq3 = 0;
     for (int i = s0; i < s1; ++i) {
         const uint32_t k = order_key(sc[lo + i]), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
-        if (k > thr) { gt += w; m_gt |= 1ull << (i - s0); }
-        else if (k == thr) { eq += w; m_eq |= 1ull << (i - s0); }
+        const int d = i - s0;
+        if (k > thr) {
+            gt += w;
+            if constexpr (MASK_W == 1) { m_gt0 |= 1ull << d; }
+            else if constexpr (MASK_W == 2) {
+                if (d < 64) m_gt0 |= 1ull << d; else m_gt1 |= 1ull << (d - 64);
+            } else {
+                const int bw = d >> 6, bit = d & 63;
+                if (bw == 0) m_gt0 |= 1ull << bit;
+                else if (bw == 1) m_gt1 |= 1ull << bit;
+                else if (bw == 2) m_gt2 |= 1ull << bit;
+                else m_gt3 |= 1ull << bit;
+            }
+        } else if (k == thr) {
+            eq += w;
+            if constexpr (MASK_W == 1) { m_eq0 |= 1ull << d; }
+            else if constexpr (MASK_W == 2) {
+                if (d < 64) m_eq0 |= 1ull << d; else m_eq1 |= 1ull << (d - 64);
+            } else {
+                const int bw = d >> 6, bit = d & 63;
+                if (bw == 0) m_eq0 |= 1ull << bit;
+                else if (bw == 1) m_eq1 |= 1ull << bit;
+                else if (bw == 2) m_eq2 |= 1ull << bit;
+                else m_eq3 |= 1ull << bit;
+            }
+        }
     }
     unsigned long long cta;
     const unsigned long long before =
@@ -1184,20 +1402,50 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     int64_t wpos = gt_off + (int64_t) (before & 0xffffffffu) + (eq_before < eq_budget ? eq_before : eq_budget);
     int64_t eq_left = eq_budget - eq_before;
     if (eq_left < 0) eq_left = 0;
-    for (unsigned long long m = m_gt | m_eq; m != 0; m &= m - 1) {
-        const int j = __ffsll((long long) m) - 1, i = s0 + j;
-        const int w = i == tail_i ? wtail : R;
-        const int64_t b = lo + i;
-        if ((m_gt >> j) & 1ull) {
-            for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
-        } else {
-            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
+    auto emit_word = [&](int base_d, unsigned long long mg, unsigned long long me) {
+        for (unsigned long long m = eq_left > 0 ? (mg | me) : mg; m != 0; m &= m - 1) {
+            const int bit = __ffsll((long long) m) - 1;
+            const int i = s0 + base_d + bit;
+            const int w = i == tail_i ? wtail : R;
+            const int64_t b = lo + i;
+            if ((mg >> bit) & 1ull) {
+                for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
+            } else {
+                for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
+            }
         }
+    };
+    emit_word(0, m_gt0, m_eq0);
+    if constexpr (MASK_W >= 2) emit_word(64, m_gt1, m_eq1);
+    if constexpr (MASK_W >= 4) {
+        emit_word(128, m_gt2, m_eq2);
+        emit_word(192, m_gt3, m_eq3);
     }
 #else
     (void) scores; (void) steps; (void) max_blocks; (void) cap; (void) ids;
     __trap();
 #endif
+}
+}  // namespace
+
+
+
+
+
+
+namespace {
+int score_grid_ctas() {
+    static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int gx = grid_of[dev].load(std::memory_order_acquire);
+    if (gx == 0) {
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        gx = 2 * (sms > 0 ? sms : 64);
+        grid_of[dev].store(gx, std::memory_order_release);
+    }
+    return gx;
 }
 }  // namespace
 
@@ -1213,19 +1461,10 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         basalt::log::error("basalt", "qsa_block_scores: unsupported indexer geometry or pooled row stride");
         std::exit(1);
     }
-    // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
-    if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
-        static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
-        int gx = grid_of[dev].load(std::memory_order_acquire);
-        if (gx == 0) {
-            int sms = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            gx = 2 * (sms > 0 ? sms : 64);
-            grid_of[dev].store(gx, std::memory_order_release);
-        }
-        const dim3 g((unsigned) gx);
+    // Captured decode has no host count of live blocks. Keep the grid bounded at every solo width and
+    // read the extent from steps on device. A grid sized for max_blocks would launch work for unused KV.
+    if (active_blocks <= 0 && nq <= kVerifySegMaxT) {
+        const dim3 g((unsigned) score_grid_ctas());
         const auto go = [&](auto kernel, dim3 grid) {
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
@@ -1257,12 +1496,22 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         qsa_block_scores_seg_wide(t, q_idx, steps, nq, max_blocks, s, scores, stream);
         return;
     }
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * MQS || t.n_rows < nq) {
-        basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * 16 || t.n_rows < nq ||
+        (reinterpret_cast<uintptr_t>(q_idx) & 15u) != 0) {
+        basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry, row count or alignment");
         std::exit(1);
     }
-    launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
-               (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+    if (max_blocks <= 0) return;
+    const unsigned gx = (unsigned) score_grid_ctas();
+    for (int64_t off = 0; off < nq; off += kSegPlanMax) {
+        QsaSegTable sub = t;
+        sub.rows = t.rows + off;
+        sub.n_rows = t.n_rows - (int) off;
+        const int chunk = (int) (nq - off < kSegPlanMax ? nq - off : kSegPlanMax);
+        launch_pdl(block_scores_seg_kernel, dim3(gx), dim3(SEG_WARPS * 32), 0, (cudaStream_t) stream, sub,
+                   q_idx + (size_t) off * IDX_HEADS * IDX_DIM, steps + (size_t) off * kStepCount, chunk, max_blocks,
+                   scores + (size_t) off * max_blocks, skip_identity ? 1 : 0);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -1362,7 +1611,13 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
         pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) {
+        const auto& p = core::progress();
+        basalt::log::error("basalt", "qsa_block_scores_bf16: %s at %s (%lld), chunk %lld, queries %lld, blocks %lld/%lld",
+                           cudaGetErrorString(e), p.where.load(), (long long) p.detail.load(), (long long) p.chunk.load(),
+                           (long long) nq, (long long) reach, (long long) max_blocks);
+        std::exit(1);
+    }
     return true;
 }
 
@@ -1379,32 +1634,111 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 }
 
 namespace {
-bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                         const QsaShapes& s, int32_t* ids, void* stream) {
-    if (nq <= 0) return true;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
-    const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
-    if (per_cta > 0xffff) return false;   // at most this many blocks can land in a single 16-bit bin
-    const auto kern = block_topk_cluster_kernel;
-    // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not. It needs thread-block clusters (the
-    // card's) AND code built for it: a build with only older code JIT-compiles their PTX, whose
-    // copy of this kernel is a trap - the function's PTX version says which.
-    static std::atomic<int> ok[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    int okv = ok[dev].load(std::memory_order_acquire);
-    if (okv == 0) {
-        int major = 0;
-        cudaFuncAttributes fa{};
-        const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
-                          cudaFuncGetAttributes(&fa, kern) == cudaSuccess && fa.ptxVersion >= 90 &&
-                          fa.binaryVersion >= 90;
-        cudaGetLastError();
-        okv = code ? 1 : 2;
-        ok[dev].store(okv, std::memory_order_release);
+struct ClusterCaps {
+    int cap8 = 0;
+    int cap4 = 0;
+    int cap2 = 0;
+    int max_cap() const {
+        const int m = cap8 > cap4 ? cap8 : cap4;
+        return m > cap2 ? m : cap2;
     }
-    if (okv != 1) return false;
+};
+
+enum class ClusterProbe { kOk, kUnsupported, kTransientError };
+
+// Caller must ensure the target device is the current CUDA device.
+template <int CL_N>
+ClusterProbe query_active_clusters(int& out_cap) {
+    out_cap = 0;
+    cudaFuncAttributes fa{};
+    const auto kern = block_topk_cluster_kernel<CL_N>;
+    const cudaError_t ae = cudaFuncGetAttributes(&fa, kern);
+    if (ae != cudaSuccess) {
+        if (ae == cudaErrorNoKernelImageForDevice || ae == cudaErrorInvalidDeviceFunction) {
+            (void) cudaGetLastError();
+            return ClusterProbe::kUnsupported;
+        }
+        return ClusterProbe::kTransientError;
+    }
+    if (fa.ptxVersion < 90 || fa.binaryVersion < 90) return ClusterProbe::kUnsupported;
+    cudaLaunchConfig_t cfg{};
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = CL_N;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    cfg.gridDim = dim3(CL_N, 1, 1);
+    cfg.blockDim = dim3(CL_T, 1, 1);
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    int max_cl = 0;
+    const cudaError_t oe = cudaOccupancyMaxActiveClusters(&max_cl, kern, &cfg);
+    if (oe != cudaSuccess) {
+        if (oe == cudaErrorInvalidClusterSize || oe == cudaErrorNotSupported) {
+            (void) cudaGetLastError();
+            return ClusterProbe::kUnsupported;
+        }
+        return ClusterProbe::kTransientError;
+    }
+    if (max_cl <= 0) return ClusterProbe::kUnsupported;
+    out_cap = max_cl > 65535 ? 65535 : max_cl;
+    return ClusterProbe::kOk;
+}
+
+// Per device (a layer split runs on several): packs state (bits 0..1: 0=uninit, 1=ok, 2=unsupported) and the
+// one-wave cluster capacities for CL_N=8, 4, 2 (16 bits each). Needs thread-block clusters (major >= 9) AND code
+// compiled for sm_90+ (a build with only older code JIT-compiles PTX whose copy of the kernel is a trap).
+// Transient CUDA errors are never permanently cached; definitive results are published once via CAS.
+ClusterCaps cluster_caps_for_device(int dev) {
+    static std::atomic<uint64_t> packed[64];
+    uint64_t v = packed[dev].load(std::memory_order_acquire);
+    if ((v & 3ull) == 0ull) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return {};
+        int c8 = 0, c4 = 0, c2 = 0;
+        if (major >= 9) {
+            const ClusterProbe p8 = query_active_clusters<8>(c8);
+            const ClusterProbe p4 = query_active_clusters<4>(c4);
+            const ClusterProbe p2 = query_active_clusters<2>(c2);
+            if (p8 == ClusterProbe::kTransientError || p4 == ClusterProbe::kTransientError ||
+                p2 == ClusterProbe::kTransientError)
+                return {};
+        }
+        const uint64_t state = (c8 > 0 || c4 > 0 || c2 > 0) ? 1ull : 2ull;
+        const uint64_t next = state | ((uint64_t) (uint16_t) c8 << 2) | ((uint64_t) (uint16_t) c4 << 18) |
+                              ((uint64_t) (uint16_t) c2 << 34);
+        uint64_t expected = 0ull;
+        if (packed[dev].compare_exchange_strong(expected, next, std::memory_order_release, std::memory_order_acquire))
+            v = next;
+        else
+            v = expected;
+    }
+    if ((v & 3ull) != 1ull) return {};
+    return ClusterCaps{(int) ((v >> 2) & 0xffffu), (int) ((v >> 18) & 0xffffu), (int) ((v >> 34) & 0xffffu)};
+}
+
+// Pure reach- and occupancy-aware cluster size selection (0 = no eligible cluster).
+int select_cluster_size(int64_t nq, int64_t max_blocks, ClusterCaps cc, int cluster_size, bool one_wave_only) {
+    const bool ok8 = cc.cap8 > 0 && max_blocks <= cluster_max_blocks<8>();
+    const bool ok4 = cc.cap4 > 0 && max_blocks <= cluster_max_blocks<4>();
+    const bool ok2 = cc.cap2 > 0 && max_blocks <= cluster_max_blocks<2>();
+    if (cluster_size != 0) {
+        if (cluster_size == 8) return ok8 ? 8 : 0;
+        if (cluster_size == 4) return ok4 ? 4 : 0;
+        if (cluster_size == 2) return ok2 ? 2 : 0;
+        return 0;
+    }
+    if (ok8 && nq <= cc.cap8) return 8;
+    if (ok4 && nq <= cc.cap4) return 4;
+    if (ok2 && nq <= cc.cap2) return 2;
+    if (one_wave_only) return 0;
+    return ok2 ? 2 : (ok4 ? 4 : (ok8 ? 8 : 0));
+}
+
+template <int CL_N>
+bool launch_cluster_size(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         int32_t* ids, void* stream) {
+    if (max_blocks > cluster_max_blocks<CL_N>()) return false;
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[2];
     at[0].id = cudaLaunchAttributeClusterDimension;
@@ -1421,15 +1755,30 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
         at[1].val.programmaticStreamSerializationAllowed = 1;
         cfg.numAttrs = 2;
     }
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, block_topk_cluster_kernel<CL_N>, scores, steps, max_blocks, cap, ids);
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;
+}
+
+bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* stream, int cluster_size, bool one_wave_only) {
+    if (nq <= 0) return true;
+    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    const ClusterCaps cc = cluster_caps_for_device(dev);
+    if (cc.max_cap() == 0) return false;
+    const int pick = select_cluster_size(nq, max_blocks, cc, cluster_size, one_wave_only);
+    if (pick == 8) return launch_cluster_size<8>(scores, steps, nq, max_blocks, cap, ids, stream);
+    if (pick == 4) return launch_cluster_size<4>(scores, steps, nq, max_blocks, cap, ids, stream);
+    if (pick == 2) return launch_cluster_size<2>(scores, steps, nq, max_blocks, cap, ids, stream);
+    return false;
 }
 }  // namespace
 
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                            const QsaShapes& s, int32_t* ids, void* stream) {
-    return topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream);
+                            const QsaShapes& s, int32_t* ids, void* stream, int cluster_size) {
+    return topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream, cluster_size, false);
 }
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -1437,8 +1786,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same threads reading
     // them from memory; the same ids
     if (nq <= 0) return;
-    // a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids
-    if (nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
+    // a thread-block cluster of 8, 4 or 2 CTAs per query while the call fits in one active wave on this card; the same ids
+    if (topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream, 0, true)) return;
     const int64_t reach = max_blocks;
     const int64_t fit = (int64_t) TK_T * TK_PER;
     constexpr int64_t kWideMinBlocks = 4608;   // a prompt batch below ~18K cells is faster on the reference kernel
@@ -1460,6 +1809,11 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
 }
+
+
+
+
+
 
 
 // ==== Two-pass block scores (the bound and the cut-off rule: qsa_two_pass.hpp) ====

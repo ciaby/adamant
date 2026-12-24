@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -356,7 +357,12 @@ void fused_case(Rig& rig, cudaStream_t s, int W, int n, std::vector<int32_t> cnt
     p.w = nullptr; p.type = (int) t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
     p.n = n; p.xq = rig.xq.p; p.bounds = rig.bounds.as<int32_t>(); p.ids = rig.ident.as<int32_t>();
     p.total_rows = T; p.max_rows = max_rows; p.dst = dst.as<float>(); p.ld_dst = W; p.w_ptrs = w.ptrs.as<const void*>();
-    rig.ctx.run(p, s);
+    // Reference product: J=128 whole tiles, so its FP32 rows reduce K in the same order as the fused epilogue.
+    mmq::Product ref_p = p;
+    const int base_tiles = ((W + 127) / 128) * n;
+    const int ntx = std::max(1, rig.sms / std::gcd(rig.sms, base_tiles));
+    ref_p.max_rows = (int64_t) ntx * 128;
+    rig.ctx.run(ref_p, s);
     const float cap = 16.f;
     mmq::relu2_quantize(dst.as<float>(), hq_ref.p, (int) t, W, W, T, cap, s);
     mmq::Product q = p;

@@ -36,6 +36,8 @@ struct Context {
     bool* multi_gpu = nullptr;
     const bool* pipe_want = nullptr;
     const int* kPairMibLater = nullptr;
+    bool* pipe_batch_want = nullptr;
+    const int* kPairMib0 = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;
     std::string* err = nullptr;
@@ -71,6 +73,9 @@ struct Context {
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
     GpuStage *const* last_st = nullptr;
+#if BASALT_CUDA_CC >= 120
+    engine_local::TpPeer* tp = nullptr;
+#endif
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>* profile_all = nullptr;
     const int64_t* kv_floor = nullptr;
@@ -171,6 +176,7 @@ int sources(Context& context);
 int cache_size(Context& context);
 int cache_fill(Context& context);
 int64_t elastic_kv_floor(Context& context);
+void chain_b_off(Context& context, int dev);
 int token_path(Context& context);
 int resident_plan(Context& context);
 int split_plan(Context& context);

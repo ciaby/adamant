@@ -305,6 +305,7 @@ __device__ __forceinline__ int commit_total(const GdnCommitLayers& a, int conv_b
 // Items claimed one counter step ahead of the loads, which are one item ahead of the run: the next item's loads and the
 // claim after it are in flight while this item computes.  Finished items are added to `done` four at a time (one fence
 // per batch) and at the end.
+template <int MAXT>
 __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, int conv_blocks, uint32_t* claim,
                                              uint32_t* done) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
@@ -318,7 +319,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
-    CommitPre<kVerifySegMaxT> cur, nxt;
+    CommitPre<MAXT> cur, nxt;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
@@ -382,17 +383,20 @@ __global__ void gdn_commit_begin_kernel(CommitCtl* ctl, const int32_t* __restric
     *begun = e;
 }
 
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommitLayers a, int conv_blocks,
                                                                        CommitCtl* ctl) {
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    // MAXT is this item's ceiling: the host sized the graph's rows to the kept rows it can drain
+    commit_drain<MAXT>(a, min(*a.n_keep, MAXT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
 // kernel has not and returns once every item of the epoch is done and its indexer and PLE commits have completed; the
 // epoch is then marked finished.  The host has seen the epoch's begin kernel run before it launches the window.
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                      unsigned long long* abort) {
     __shared__ uint32_t s_e, s_f;
@@ -405,8 +409,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     if (e == s_f) return;
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
-    commit_drain(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    const int n = min(__ldcg(a.n_keep), MAXT);   // as above: MAXT bounds the rows this grid's commit holds
+    commit_drain<MAXT>(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
     const int total = commit_total(a, conv_blocks);
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
     spin_until_eq(ctl_word(ctl, set, 3), e, abort, 3);
@@ -423,6 +427,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
 constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
 constexpr unsigned long long kLazyPfWaitNs = 1000000;   // how long a block waits for the combine to start its wait
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                   int must_layers, const uint32_t* stop,
                                                                   uint32_t stop_value, GdnLazyPf pf) {
@@ -431,7 +436,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), MAXT);   // as above: MAXT bounds the rows this grid's commit holds
     for (;;) {
         if (lead) {
             const int c = (int) min(__ldcg(claim), (uint32_t) total);
@@ -445,7 +450,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<kVerifySegMaxT> p;
+            CommitPre<MAXT> p;
             commit_pre_load(a, per_layer, n, i, p);
             commit_pre_run(a, per_layer, n, i, p);
         } else {
@@ -509,11 +514,19 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 
-// the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
-    const SegRow r = s.rows[blockIdx.y];
-    const int n = min(r.n_keep, kVerifySegMaxT);
-    if (r.j != 0 || n <= 0) return;
+// The commit over a segmented window, from gridDim.x persistent blocks: the items (state columns and conv histories,
+// layer by layer) of every segment's first row are dealt out in one sequence, so the blocks stay few however many segments
+// the window has and leave the rest of the device to the work that runs beside the commit.  A block takes every
+// gridDim.x-th item of that sequence and loads its next item while the current one runs.
+template <int MAXT>
+struct SegCommitItem {
+    int r = 0, i = 0, n = 0;
+    bool state = false;
+    GdnCommitLayers a;
+    CommitPre<MAXT> p;   // a segment keeps at most kSegMaxT rows; an eight-row window keeps half the rows
+};
+
+__device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
     GdnCommitLayers a;
     a.state = r.gdn + s.state_off;
     a.h = s.h + (size_t) r.row0 * s.C; a.qkv = s.qkv + (size_t) r.row0 * s.C;
@@ -521,7 +534,54 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+    return a;
+}
+
+// Moves (r, i) on to the next item at or after it that a row commits: rows that keep nothing or are not a segment's first
+// row have none, and a one-row window that wrote its state in place has only its conv items.
+__device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per_state, int per_layer, int per_row, int& r,
+                                                  int& i) {
+    while (r < s.n_rows) {
+        if (i >= per_row) { i -= per_row; ++r; continue; }
+        const SegRow row = s.rows[r];
+        if (row.j != 0 || row.n_keep <= 0) { ++r; continue; }
+        if (s.single_in_place != 0 && row.n == 1 && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
+        return;
+    }
+}
+
+template <int MAXT>
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem<MAXT>& it) {
+    const SegRow row = s.rows[it.r];
+    it.a = seg_commit_args(s, row);
+    it.n = min(row.n_keep, MAXT);
+    it.state = it.i % per_layer < per_state;
+    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p);
+}
+
+template <int MAXT>
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+    const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
+    SegCommitItem<MAXT> cur, nxt;
+    cur.r = 0;
+    cur.i = (int) blockIdx.x;
+    seg_commit_settle(s, per_state, per_layer, per_row, cur.r, cur.i);
+    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur);
+    while (cur.r < s.n_rows) {
+        nxt.r = cur.r;
+        nxt.i = cur.i + (int) gridDim.x;
+        seg_commit_settle(s, per_state, per_layer, per_row, nxt.r, nxt.i);
+        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt);
+        if (cur.state) {
+            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p);
+        } else {
+            const int l = cur.i / per_layer, j = cur.i - l * per_layer;
+            gdn_conv_commit_n(cur.a.state + (size_t) l * cur.a.state_stride + (size_t) S * cur.a.h_v * S,
+                              cur.a.qkv + (size_t) l * cur.a.h_stride, cur.a.C, cur.n,
+                              (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+        }
+        cur = nxt;
+    }
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
@@ -1008,11 +1068,16 @@ void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int
     check("gdn_step_norm_seg");
 }
 
-void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
+template <int MAXT>
+static void commit_layers_seg_impl(const GdnCommitSeg& a, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_layers_seg_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
+}
+
+void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_seg_kernel<<<dim3((unsigned) (blocks > 0 ? blocks : 1), (unsigned) a.n_rows), dim3(32, RG), 0,
-                                   (cudaStream_t) stream>>>(a, conv_blocks);
+    if (std::min(max_n, kSegMaxT) <= kGlueMaxT) commit_layers_seg_impl<kGlueMaxT>(a, conv_blocks, blocks, stream);
+    else commit_layers_seg_impl<kSegMaxT>(a, conv_blocks, blocks, stream);
     check("gdn_commit_layers_seg");
 }
 
@@ -1021,29 +1086,54 @@ void gdn_commit_begin(CommitCtl* ctl, const int32_t* epoch, uint32_t* begun, voi
     check("gdn_commit_begin");
 }
 
-void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
+template <int MAXT>
+static void commit_layers_dyn_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_layers_dyn_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        a, conv_blocks, ctl);
+}
+
+void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_dyn_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-        a, conv_blocks, ctl);
+    const int m = std::min(max_n, kVerifySegMaxT);
+    if (m <= 8) commit_layers_dyn_impl<8>(a, ctl, conv_blocks, blocks, stream);
+    else if (m <= kSegMaxT) commit_layers_dyn_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
+    else commit_layers_dyn_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
     check("gdn_commit_layers_dyn");
 }
 
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
+template <int MAXT>
+static void commit_finish_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_finish_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        a, conv_blocks, ctl, wait_abort_device_word());
+}
+
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_finish_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-        a, conv_blocks, ctl, wait_abort_device_word());
+    const int m = std::min(max_n, kVerifySegMaxT);
+    if (m <= 8) commit_finish_impl<8>(a, ctl, conv_blocks, blocks, stream);
+    else if (m <= kSegMaxT) commit_finish_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
+    else commit_finish_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
     check("gdn_commit_finish");
 }
 
 
+template <int MAXT>
+static void commit_lazy_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream,
+                             int must_layers, const uint32_t* stop, uint32_t stop_value, const GdnLazyPf* pf) {
+    gdn_commit_lazy_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        a, conv_blocks, ctl, must_layers, stop, stop_value, pf != nullptr ? *pf : GdnLazyPf{});
+}
+
 void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, const uint32_t* stop,
-                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf) {
+                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_lazy_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-        a, conv_blocks, ctl, must_layers, stop, stop_value, pf != nullptr ? *pf : GdnLazyPf{});
+    const int m = std::min(max_n, kVerifySegMaxT);
+    if (m <= 8) commit_lazy_impl<8>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    else if (m <= kSegMaxT) commit_lazy_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    else commit_lazy_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
     check("gdn_commit_lazy");
 }
 
@@ -1063,11 +1153,24 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
         else if (n_tok <= 6)
             launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= kGlueMaxT)
+            // the default window keeps the 8-row accumulator: the eight-row buckets are the common path
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kGlueMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= kSegMaxT)
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kSegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
         else
             launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else if (n_tok <= 4) {
         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_tok <= kGlueMaxT) {
+        launch_pdl(gdn_ab_multi_kernel<kGlueMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_tok <= kSegMaxT) {
+        launch_pdl(gdn_ab_multi_kernel<kSegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else {
         launch_pdl(gdn_ab_multi_kernel<kVerifySegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
@@ -1076,17 +1179,17 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
     check("gdn_ab_multi");
 }
 
-// A window of more rows than a segment takes runs in tiles of kVerifySegMaxT rows (each row's dots are its own, so a
-// row's bits do not depend on the tile).
+// A window of more rows than a tile runs in tiles of tile_rows rows (each row's dots are its own, so a row's bits do
+// not depend on the tile).
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream, int tile_rows) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT || tile_rows < 1 || tile_rows > kVerifySegMaxT) {
         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
         std::exit(1);
     }
-    for (int t0 = 0; t0 < n_tok; t0 += kVerifySegMaxT)
+    for (int t0 = 0; t0 < n_tok; t0 += tile_rows)
         gdn_ab_multi_tile(x + (size_t) t0 * n_embd, w_alpha, w_beta, dt, ssm_a, gate + (size_t) t0 * h_v,
-                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream);
+                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(tile_rows, n_tok - t0), stream);
 }
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -1115,9 +1218,9 @@ namespace {
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err) {
+                                     uint32_t ring, volatile uint32_t* plan_err, uint32_t* tally) {
     resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
-                        plan_err);
+                        plan_err, tally);
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
@@ -1139,9 +1242,9 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err, uint32_t* tally) {
     resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+                                                              blob, plan, capx, skip, ring, plan_err, tally);
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {

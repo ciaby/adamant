@@ -86,15 +86,23 @@ int main(int argc, char** argv) {
                                     (unsigned long long) need, (unsigned long long) prev_need);
                     }
                     prev_need = need;
-                    for (bool src : {true, false}) {
+#if BASALT_CUDA_CC >= 120
+                    for (bool tp : {false, true}) for (bool src : {true, false}) {
+#else
+                    for (bool tp : {false}) for (bool src : {true, false}) {
+#endif
                         uint64_t used = 0, cap = 0;
+#if BASALT_CUDA_CC >= 120
+                        const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, tp);
+#else
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);
+#endif
                         ++cases;
                         if (cap >= used) worst_headroom = std::min<uint64_t>(worst_headroom, cap - used);
                         if (!ok) {
                             ++fails;
-                            std::printf("  FAIL layout=%s kv_mode=%d hc_bf16=%d stream_min=%lld ring=%d T=%lld src=%d: used %llu of %llu\n",
-                                        mode.c_str(), kv_mode, (int) g.hc_bf16, (long long) stream_min, ring, (long long) T, (int) src,
+                            std::printf("  FAIL layout=%s kv_mode=%d hc_bf16=%d stream_min=%lld ring=%d T=%lld src=%d tp=%d: used %llu of %llu\n",
+                                        mode.c_str(), kv_mode, (int) g.hc_bf16, (long long) stream_min, ring, (long long) T, (int) src, (int) tp,
                                         (unsigned long long) used, (unsigned long long) cap);
                         }
                     }

@@ -109,7 +109,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (slots < pages) {
             s.kv_disk = new basalt::kernels::KvDiskBacking();
             std::string kerr;
-            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr)) {
+            // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
+                                 basalt::kernels::kKvDiskDefaultRingBlocks,
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()))) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;
@@ -317,6 +320,14 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
     return true;
+}
+
+uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->unmap_bytes(cells);
+    for (const KvArena* a : s.kv_extra) b += a->unmap_bytes(cells);
+    return b;
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {

@@ -152,6 +152,67 @@ gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, in
     gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
 }
 
+// Paired equal-shape bf16 GEMVs sharing x: blockIdx.y selects matrix 0 or 1.
+__global__ void __launch_bounds__(32 * kGemvWarps)
+gemv_bf16_pair_kernel(const uint16_t* __restrict__ w0, const uint16_t* __restrict__ w1, const float* __restrict__ x,
+                      int n_tokens, int in, int out, float* __restrict__ y0, float* __restrict__ y1) {
+    const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
+    const int row = g / n_tokens;
+    if (row >= out) return;
+    const uint16_t* w = blockIdx.y == 0 ? w0 : w1;
+    float* y = blockIdx.y == 0 ? y0 : y1;
+    gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
+}
+
+// Width-1280 bf16 GEMV (5 uint4 chunks per lane): each warp stages all five weight chunks of one output row once and
+// accumulates up to two tokens in gemv_bf16_row's exact order.
+__global__ void __launch_bounds__(32 * kGemvWarps)
+gemv_bf16_1280_t2_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int n_tokens, int out,
+                         float* __restrict__ y) {
+    constexpr int kIn = 1280;
+    const int lane = threadIdx.x & 31;
+    const int pairs = (n_tokens + 1) >> 1;
+    const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
+    const int row = g / pairs;
+    if (row >= out) return;
+    const int t0 = (g - row * pairs) * 2;
+    const bool has1 = (t0 + 1) < n_tokens;
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * kIn);
+    const float* x0 = x + (size_t) t0 * kIn;
+    const float* x1 = x + (size_t) (has1 ? t0 + 1 : t0) * kIn;
+    uint4 q[5];
+#pragma unroll
+    for (int k = 0; k < 5; ++k) q[k] = wr[lane + 32 * k];
+    float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int c = lane + 32 * k;
+        const float4 a0 = *reinterpret_cast<const float4*>(x0 + c * 8);
+        const float4 b0 = *reinterpret_cast<const float4*>(x0 + c * 8 + 4);
+        const uint32_t u[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[2 * i] = __uint_as_float(u[i] << 16);
+            wf[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+        }
+        acc0 += wf[0] * a0.x + wf[1] * a0.y + wf[2] * a0.z + wf[3] * a0.w + wf[4] * b0.x + wf[5] * b0.y +
+                wf[6] * b0.z + wf[7] * b0.w;
+        if (has1) {
+            const float4 a1 = *reinterpret_cast<const float4*>(x1 + c * 8);
+            const float4 b1 = *reinterpret_cast<const float4*>(x1 + c * 8 + 4);
+            acc1 += wf[0] * a1.x + wf[1] * a1.y + wf[2] * a1.z + wf[3] * a1.w + wf[4] * b1.x + wf[5] * b1.y +
+                    wf[6] * b1.z + wf[7] * b1.w;
+        }
+    }
+    const float s0 = warp_sum(acc0);
+    if (lane == 0) y[(size_t) t0 * out + row] = s0;
+    if (has1) {
+        const float s1 = warp_sum(acc1);
+        if (lane == 0) y[(size_t) (t0 + 1) * out + row] = s1;
+    }
+}
+
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
 
 void check_launch(const char* what) {
@@ -1094,23 +1155,6 @@ __global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* __restr
     topk_block(s, n, K, out + (size_t) t * out_ld, out_ld, out_n + t);
 }
 
-// Level-2 compact top-k: reads compact scores[t * n_comp + 0..n_cand) and maps winning indices back to row IDs.
-__global__ void __launch_bounds__(kTopkThreads) topk_l2_kernel(
-    const float* __restrict__ scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
-    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size,
-    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n) {
-    const int t = blockIdx.x;
-    const int nv = (pos[t] + 1) / ratio;
-    const int n_blk = (n_comp + block_size - 1) / block_size;
-    const int cn = cand_n[t];
-    const float* s = scores + (size_t) t * n_comp;
-    const bool all_blks = cn >= n_blk;
-    topk_block_impl(s, all_blks ? min(nv, n_comp) : (cn * block_size), K,
-                    out + (size_t) t * out_ld, out_ld, out_n + t,
-                    all_blks ? nullptr : (cand_ids + (size_t) t * kMaxCandBlocks), block_size);
-}
-
-
 // ---- top-k of each token over many blocks ----------------------------------------------------------------------
 //
 // Stage: the same list as topk_block (the K highest finite scores, ties to the lower index, by index ascending, -1
@@ -1180,42 +1224,53 @@ __device__ __forceinline__ int pick_bin(int c, int need, uint32_t prefix, int sh
 }
 
 __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __restrict__ out, int out_ld,
-                         int32_t* __restrict__ out_n) {
+                         int32_t* __restrict__ out_n, const int32_t* __restrict__ cids = nullptr, int block_size = 1,
+                         bool sort_out = false) {
     __shared__ uint32_t wh[kOneWarps][256];
     __shared__ int ws[kOneWarps];
     __shared__ uint32_t s_prefix;
     __shared__ int s_need, s_all, s_cnt;
     const int warp = threadIdx.x >> 5;
-    if (threadIdx.x == 0) {
-        s_prefix = 0;
-        s_need = K;
-        s_all = 0;
-    }
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        for (int i = threadIdx.x; i < kOneWarps * 256; i += kOneThreads) (&wh[0][0])[i] = 0;
-        __syncthreads();
-        if (s_all) break;
-        const uint32_t prefix = s_prefix;
-#pragma unroll 4
-        for (int i = threadIdx.x; i < n; i += kOneThreads) {
-            const float v = s[i];
-            if (!(v > -INFINITY)) continue;
-            const uint32_t key = order_key(v);
-            if (pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&wh[warp][(key >> shift) & 255], 1u);
+    bool all = n <= K;
+    uint32_t thr = 0u;
+    int need_eq = 0;
+    if (!all) {
+        if (threadIdx.x == 0) {
+            s_prefix = 0;
+            s_need = K;
+            s_all = 0;
         }
         __syncthreads();
-        // bin b's count: the warps' histograms summed
-        int c = 0;
-        if (threadIdx.x < 256)
-            for (int w = 0; w < kOneWarps; ++w) c += (int) wh[w][threadIdx.x];
-        const int rows = pick_bin(c, s_need, prefix, shift, s_prefix, s_need, ws);
-        // pass 0 counted every valid row: all of them are kept when they are at most K
-        if (pass == 0 && threadIdx.x == 0 && rows <= K) s_all = 1;
+        for (int pass = 0; pass < 4; ++pass) {
+            if (s_all) break;
+            const int shift = 24 - 8 * pass;
+            for (int i = threadIdx.x; i < kOneWarps * 256; i += kOneThreads) (&wh[0][0])[i] = 0;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+#pragma unroll 4
+            for (int i = threadIdx.x; i < n; i += kOneThreads) {
+                const float v = s[i];
+                if (!(v > -INFINITY)) continue;
+                const uint32_t key = order_key(v);
+                if (pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&wh[warp][(key >> shift) & 255], 1u);
+            }
+            __syncthreads();
+            // bin b's count: the warps' histograms summed
+            int c = 0;
+            if (threadIdx.x < 256)
+                for (int w = 0; w < kOneWarps; ++w) c += (int) wh[w][threadIdx.x];
+            const int rows = pick_bin(c, s_need, prefix, shift, s_prefix, s_need, ws);
+            // pass 0 counted every valid row: all of them are kept when they are at most K
+            if (pass == 0 && rows <= K) {
+                if (threadIdx.x == 0) s_all = 1;
+                __syncthreads();
+                break;
+            }
+        }
+        all = s_all != 0;
+        thr = s_prefix;
+        need_eq = all ? 0 : s_need;
     }
-    const bool all = s_all != 0;
-    const uint32_t thr = s_prefix;
-    const int need_eq = all ? 0 : s_need;
     // each thread's run of rows: its rows above the threshold (every valid one when all are kept) and equal to it
     const int run = (n + kOneThreads - 1) / kOneThreads;
     const int r0 = min(n, (int) threadIdx.x * run), r1 = min(n, r0 + run);
@@ -1232,22 +1287,74 @@ __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __r
     const int gt_before = one_scan(gt, gt_total, ws);
     const int eq_before = one_scan(eq, eq_total, ws);
     int o = gt_before + min(eq_before, need_eq), r = eq_before;
+    auto map_id = [&](int i) { return cids ? cids[i / block_size] * block_size + (i % block_size) : i; };
+    int32_t* dst = sort_out ? reinterpret_cast<int32_t*>(&wh[0][0]) : out;
 #pragma unroll 4
     for (int i = r0; i < r1; ++i) {
         const float v = s[i];
         if (!(v > -INFINITY)) continue;
         const uint32_t key = order_key(v);
-        if (all || key > thr) out[o++] = i;
+        if (all || key > thr) dst[o++] = map_id(i);
         else if (key == thr) {
-            if (r < need_eq) out[o++] = i;
+            if (r < need_eq) dst[o++] = map_id(i);
             ++r;
         }
     }
     if (threadIdx.x == 0) s_cnt = gt_total + min(eq_total, need_eq);
     __syncthreads();
     const int cnt = s_cnt;
+    if (sort_out) {
+        int N = 1;
+        while (N < cnt) N <<= 1;
+        for (int i = cnt + (int) threadIdx.x; i < N; i += kOneThreads) dst[i] = INT32_MAX;
+        __syncthreads();
+        for (int k = 2; k <= N; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = (int) threadIdx.x; i < N; i += kOneThreads) {
+                    const int ix = i ^ j;
+                    if (ix > i) {
+                        const bool up = (i & k) == 0;
+                        const int a = dst[i], b = dst[ix];
+                        if ((a > b) == up) { dst[i] = b; dst[ix] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = (int) threadIdx.x; i < cnt; i += kOneThreads) out[i] = dst[i];
+    }
     for (int i = cnt + threadIdx.x; i < out_ld; i += kOneThreads) out[i] = -1;
     if (threadIdx.x == 0) *out_n = cnt;
+}
+
+// Level-2 compact top-k: reads compact scores[t * n_comp + 0..n_cand) and maps winning indices back to row IDs.
+// Uses topk_one directly; only sorts output in shared memory when cand_ids are not strictly ascending.
+__global__ void __launch_bounds__(kTopkThreads) topk_l2_kernel(
+    const float* __restrict__ scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
+    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n) {
+    const int t = blockIdx.x;
+    const int nv = (pos[t] + 1) / ratio;
+    const int n_blk = (n_comp + block_size - 1) / block_size;
+    const int cn = cand_n[t];
+    const float* s = scores + (size_t) t * n_comp;
+    const bool all_blks = cn >= n_blk;
+    const int n_rows = all_blks ? min(nv, n_comp) : (cn * block_size);
+    const int32_t* cids = all_blks ? nullptr : (cand_ids + (size_t) t * kMaxCandBlocks);
+    bool sorted = true;
+    if (cids && cn > 1) {
+        __shared__ int s_sorted;
+        if (threadIdx.x < 32) {
+            bool ok = true;
+            for (int i = (int) threadIdx.x + 1; i < cn; i += 32)
+                if (cids[i] <= cids[i - 1]) ok = false;
+            ok = __all_sync(0xffffffffu, ok);
+            if (threadIdx.x == 0) s_sorted = ok ? 1 : 0;
+        }
+        __syncthreads();
+        sorted = s_sorted != 0;
+    }
+    topk_one(s, n_rows, K, out + (size_t) t * out_ld, out_ld, out_n + t, cids, block_size, !sorted);
 }
 
 // The same result as topk_kernel, which walks every row from one block. Each pass narrows the threshold by one byte of the
@@ -1707,10 +1814,25 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
 
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || in % 8) throw std::invalid_argument("gemv_bf16: bad shape");
-    gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
-        w, x, n_tokens, in, out, y);
+    if (in == 1280 && (n_tokens == 2 || n_tokens >= 5)) {
+        const int pairs = (n_tokens + 1) >> 1;
+        gemv_bf16_1280_t2_kernel<<<(out * pairs + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
+            w, x, n_tokens, out, y);
+    } else {
+        gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
+            w, x, n_tokens, in, out, y);
+    }
     check_launch("gemv_bf16");
 }
+
+namespace {
+void gemv_bf16_pair(const uint16_t* w0, const uint16_t* w1, const float* x, int n_tokens, int in, int out, float* y0,
+                    float* y1, void* stream) {
+    const dim3 grid((out * n_tokens + kGemvWarps - 1) / kGemvWarps, 2);
+    gemv_bf16_pair_kernel<<<grid, 32 * kGemvWarps, 0, as_stream(stream)>>>(w0, w1, x, n_tokens, in, out, y0, y1);
+    check_launch("gemv_bf16_pair");
+}
+}  // namespace
 
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream) {
@@ -1758,8 +1880,8 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
     float* csc = ckv + kMaxT * kLatent;
     float* pre = csc + kMaxT * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
-    gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
-    if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
+    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, n_tokens, a.n_embd, kLatent, ckv, csc, stream);
+    else gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     compress_kernel<<<1, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens, a.ratio, a.rms_eps, a.norm_w,
                                           a.rope_freq, a.state_kv, a.state_score,
                                           a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
@@ -1777,8 +1899,8 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
     float* csc = ckv + kMaxT * kLatent;
     float* pre = csc + kMaxT * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
-    gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
-    if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
+    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, n_tokens, a.n_embd, kLatent, ckv, csc, stream);
+    else gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     compress_batch_kernel<<<n_tokens, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio, a.rms_eps, a.norm_w,
                                                        a.rope_freq, a.state_kv, a.state_score,
                                                        a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
@@ -1834,6 +1956,7 @@ void select_top(const float* scores, int n, int K, int32_t* out, int out_ld, int
     const int grid = std::min((n + kSelThreads - 1) / kSelThreads, kSelBlocks);
     select_begin_kernel<<<dim3(1, n_tok), kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size,
                                                                  st, stride);
+    if (n <= kSelOneBlock) return;
     for (int pass = 0; pass < 4; ++pass)
         select_pass_kernel<<<dim3(grid, n_tok), kSelThreads, 0, s>>>(scores, n, K, pos, ratio, block_size, pass, st, stride);
     select_mask_kernel<<<dim3(grid, n_tok), kSelThreads, 0, s>>>(scores, n, K, pos, ratio, block_size, st, stride);

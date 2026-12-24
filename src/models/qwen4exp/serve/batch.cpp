@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 uint64_t Engine::row_hash(int t) {
@@ -143,6 +145,7 @@ bool Engine::round_begin(int running, std::string& e) {
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
         }
     }
+
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     Host::mark(-1);
     return true;
@@ -153,6 +156,9 @@ bool Engine::round_begin(int running, std::string& e) {
 bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+#if BASALT_CUDA_CC >= 120
+    tp_recover(false);
+#endif
     solo_leave(e);
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};

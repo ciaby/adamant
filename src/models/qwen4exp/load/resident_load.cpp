@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/numa.hpp"
@@ -38,7 +39,17 @@ int resident_load(Context& context) {
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    if (o.resident_cpu_experts) {
+    bool tp_all_vram = false;
+#if BASALT_CUDA_CC >= 120
+    tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
+#endif
+    const bool skip_uma_resident = !tp_all_vram && basalt::core::current_device_integrated() && cache_fill_bytes >= expert_total_bytes &&
+                                   stages.empty() && !o.resident_budget_given;
+    if (o.resident_cpu_experts && skip_uma_resident) {
+        if (o.serve) basalt::platform::watch_resident_ram(false, 0);
+        basalt::log::info("basalt generate", "integrated GPU holds all %lld experts in VRAM; skipping duplicate resident RAM copy",
+                          (long long) xcache.resident());
+    } else if (o.resident_cpu_experts && !tp_all_vram) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(
@@ -51,7 +62,8 @@ int resident_load(Context& context) {
                                             : o.adapt_swaps * kSatBoost);
         // the copy leaves the reserve free (or the legacy headroom, when larger), and the driver's tracking of the
         // buffers whose RAM is held for them
-        const uint64_t reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+        const uint64_t ram_res = basalt::platform::ram_reserve();
+        const uint64_t reserve = basalt::core::plan_reserve(ram_res);
         uint64_t resident_headroom =
             std::max(o.resident_headroom, reserve) + basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes());
         // the adaptive swaps' exchange buffers, before the copy reads the free memory
@@ -72,6 +84,7 @@ int resident_load(Context& context) {
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
             uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
+            basalt::platform::HostMemory hm_budget = hm;
             // With the split running, the figure the tier is sized against is what an even spread would find: the
             // smallest node's free memory times the node count, bounded by the global figure.  It only lowers.
             if (split_runs && avail > 0) {
@@ -79,17 +92,25 @@ int resident_load(Context& context) {
                 std::vector<long long> node_free(nodes > 0 ? (size_t) nodes : (size_t) 0);
                 for (int i = 0; i < nodes; ++i) node_free[(size_t) i] = basalt::platform::numa_node_mem_free(i);
                 const long long target = basalt::platform::numa_split_mem_target(node_free, (long long) avail);
-                if (target >= 0 && (uint64_t) target < avail) avail = (uint64_t) target;
+                if (target >= 0 && (uint64_t) target < avail) {
+                    avail = (uint64_t) target;
+                    hm_budget = hm.capacity(avail);
+                }
             }
+            const uint64_t usable = have_hm ? basalt::platform::ram_usable(hm_budget, ram_res, o.resident_pin) : 0;
+            const uint64_t base_extra = resident_headroom > ram_res ? resident_headroom - ram_res : 0;
             const uint64_t total = basalt::platform::total_physical_memory();
-            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
-            const uint64_t physical = std::min(total > 0 ? total : avail, cgroup);
+            const uint64_t phys_host = total > 0 ? total : (have_hm ? hm.host_available : avail);
+            const basalt::platform::HostMemory total_hm = hm.capacity(phys_host);
             uint64_t cache_keep =
-                basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
+                basalt::core::file_cache_keep(usable, base_extra, o.resident_pin, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
-            const uint64_t room_avail = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
+            const uint64_t extra = base_extra + cache_keep;
+            const uint64_t room_avail = have_hm
+                ? basalt::core::ram_tier_room(hm_budget, ram_res, o.resident_pin, extra)
+                : basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            const uint64_t room_total = basalt::core::ram_tier_room(total_hm, ram_res, o.resident_pin, extra);
             const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
             const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
             const uint64_t file_bytes = complement - std::min(copy, room_total);
@@ -169,7 +190,7 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
+        if (o.serve && o.resident_budget == 0) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page

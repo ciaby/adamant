@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -46,8 +47,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     for (int s = 0; s < S; ++s) {
         bool dup = false;
         for (int u = 0; u < s; ++u) dup = dup || slots[u] == slots[s];
-        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup || (lens != nullptr && lens[s] < 1)) {
-            err = "verify: a batch segment's slot is out of range or twice, or its length is empty";
+        // a segment never takes more rows than its kernel holds: the start clamps windows to kSegMaxT
+        // (session.cpp's max_window), so this catches a wider segment where it is staged
+        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup ||
+            (lens != nullptr && (lens[s] < 1 || lens[s] > kSegMaxT))) {
+            err = "verify: a batch segment's slot is out of range or twice, or its length is outside 1..kSegMaxT";
             return false;
         }
     }
@@ -150,6 +154,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
+    if (wait_ev_ != nullptr) {
+        cudaEvent_t wv = wait_ev_;
+        wait_ev_ = nullptr;
+        if (cudaStreamWaitEvent(cs_, wv, 0) != cudaSuccess) {
+            if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+            err = std::string("verify: batch wait event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);

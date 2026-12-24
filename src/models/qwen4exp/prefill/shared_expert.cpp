@@ -14,13 +14,32 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;
     if (!g.native_dense) {
-        // the SwiGLU straight into the down product's int8 activations
-        swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);
-        if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))
-            return false;
+        // the SwiGLU straight into the down product's int8 activations; under TP scaled by the full row's amax (both
+        // ranks' halves of the hidden width), the down product's FP32 partial left for the combine
+#if BASALT_CUDA_CC >= 120
+        if (m.tp_sync != nullptr) {
+            swiglu_pair_i8_tp(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, SFF, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
+                              (void*) m.tp_sync);
+            if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.tp_bo32}}, err, i8::Epilogue::Store))
+                return false;
+        } else
+#endif
+        {
+            swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, SFF);
+            if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))
+                return false;
+        }
     } else {   // native GGUF blocks: the SwiGLU's FP16 rows (over the gate's) against the dequantized down
         swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, SFF, m.cs);
-        if (!dense_proj(m.gemm, true, v, m.sgate, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))
+        void* out = m.shared;
+        i8::Epilogue epi = i8::Epilogue::StoreBF16;
+#if BASALT_CUDA_CC >= 120
+        if (m.tp_sync != nullptr) {
+            out = m.tp_bo32;
+            epi = i8::Epilogue::Store;
+        }
+#endif
+        if (!dense_proj(m.gemm, true, v, m.sgate, T, {{"ffn_down_shexp.weight", wsd, out}}, err, epi))
             return false;
     }
     if (gate_done) return true;   // the router's launch computed the scalar gate

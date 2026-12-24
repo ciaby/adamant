@@ -1,13 +1,18 @@
 // src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a variant (dec_moe_peer_*.cu): this kernel is by far the slowest to compile.
 #pragma once
 
+#include <type_traits>
+
 namespace basalt::kernels {
 namespace {
 
 // The peer's shared memory: the expert rings' or the mixer recurrence's (never both at once in a block).
+// MIX keeps the recurrence's kVerifyDmMaxT rows; without it the union holds only the rings, so a window that
+// never runs the split does not carry - or lose launch bounds to - a member it never touches.
+template<bool MIX>
 union DmPeerShared {
     DmShared d;
-    RecSmem<10> r;
+    std::conditional_t<MIX, RecSmem<10, kVerifyDmMaxT, true>, char> r;
 };
 
 // The peer window.  Per ring: block 0 waits for CUDA0's doorbell and copies the ring's header and q8_1 rows to the
@@ -18,8 +23,8 @@ union DmPeerShared {
 // Q2: Q2_0 gate/up rows two a warp as well (a build of its own, so the other formats' kernel stays as it was)
 // MIX: the GDN mixer split's item (a build of its own, so the window without the split keeps its kernel)
 template<bool Q2, bool MIX>
-__global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
-    __shared__ DmPeerShared su;
+__global__ void __launch_bounds__(kDmThreads, MIX ? 2 : 4) dm_peer_kernel(DmPeerArgs a) {
+    __shared__ DmPeerShared<MIX> su;
     DmShared& sm = su.d;
     __shared__ uint32_t s_seq;
     __shared__ int32_t s_ok;
@@ -64,8 +69,8 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
             if (blockIdx.x == 0) {
                 if (tid == 0) {
                     uint32_t v = 0xffffffffu;
-                    if (*(volatile unsigned int*) abort == 0u)
-                        while (((v = *a.mseq_m) & 0xffffu) < ring) spin_pause();
+                    if (dm_ld(abort) == 0u)
+                        while (((v = doorbell_load_relaxed(const_cast<const uint32_t*>(a.mseq_m))) & 0xffffu) < ring) spin_pause();
                     __threadfence_system();
                     s_seq = v;
                     if (warm && s > 0)   // the warm-up stops
@@ -132,16 +137,16 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
             if constexpr (MIX) stamp(a.steps + s, 4);
             if (blockIdx.x == 0 && tid == 0) {
                 __threadfence_system();
-                *(volatile uint32_t*) a.mdone_m = ring;
+                doorbell_store_release(a.mdone_m, ring);
                 __threadfence_system();
-                if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.mdone_m = 0xffffffffu;
+                if (dm_ld(abort) != 0u) doorbell_store_release(a.mdone_m, 0xffffffffu);
             }
         }
         if (blockIdx.x == 0) {
             if (tid == 0) {
                 uint32_t v = 0xffffffffu;   // an aborted window stops here
-                if (*(volatile unsigned int*) abort == 0u)
-                    while (((v = *a.seq_m) & 0xffffu) < ring) spin_pause();
+                if (dm_ld(abort) == 0u)
+                    while (((v = doorbell_load_relaxed(const_cast<const uint32_t*>(a.seq_m))) & 0xffffu) < ring) spin_pause();
                 __threadfence_system();
                 s_seq = v;
                 if (warm && s > 0)   // the warm-up stops
@@ -219,14 +224,14 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
             dm_experts_any<Q2>(sm, xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
         }
         stamp(s, 3);
-        __threadfence_system();
+        // dm_arrive fences every block at gpu scope; the last arriving block then fences system scope before done_m
         ++served;
         if (dm_arrive(a.arrive, served * (unsigned int) nb, done, sm.ng)) {
             __threadfence_system();
-            *(volatile uint32_t*) a.done_m = ring;
+            doorbell_store_release(a.done_m, ring);
             __threadfence_system();
             // an abort raised meanwhile: its own store past every ring may have landed first
-            if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.done_m = 0xffffffffu;
+            if (dm_ld(abort) != 0u) doorbell_store_release(a.done_m, 0xffffffffu);
             if (a.stamps_m != nullptr) {
                 unsigned long long t;
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));

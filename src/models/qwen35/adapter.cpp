@@ -63,6 +63,9 @@ public:
                 if (tensors && tensors->get("dflash.selector.unary_scale")) spec_limit = 32;
             }
         }
+#if BASALT_CUDA_CC < 90
+        spec_limit = std::min(spec_limit, 16);   // the 32-row GDN window is sm_90's
+#endif
         if (o.spec_given && (o.spec < 0 || o.spec > spec_limit)) {
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;

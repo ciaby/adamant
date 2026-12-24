@@ -6,12 +6,21 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/doorbell.cuh"
 
 namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
 static_assert(kVerifyDmMaxT * 10 <= kDmCap, "a window of the tail's rows fits its entry tables");
+static_assert(kVerifySegMaxT <= kRecBlockRows, "a solo window fits the recurrence block's rows");
+static_assert(kDmMixMaxT <= kRecBlockRows, "the mixer split's shared rows fit the recurrence block's");
+static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits its entry tables (8 routed experts a row)");
+
+__device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
+    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
+        .load(cuda::memory_order_relaxed);
+}
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
@@ -184,8 +193,8 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
 
 __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
     for (int q = 0; q < a.n_x; ++q)
-        *(volatile uint32_t*) a.xseq_m[q] = a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
-                                            (a.rows ? 1u << 29 : 0u);
+        doorbell_store_release(a.xseq_m[q], a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
 }
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
@@ -193,7 +202,7 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
                               uint32_t ring, unsigned long long* S) {
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     while (!pd || !cd) {
-        if (!pd && *peer_done >= ring) { pd = true; S[2] = dm_clock(); }
+        if (!pd && doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) >= ring) { pd = true; S[2] = dm_clock(); }
         if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
         if (!pd || !cd) __nanosleep(32);
     }
@@ -284,8 +293,8 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
     if (tid == 0) {
         if (a.stats != nullptr) a.stats[0] = dm_clock();
         __threadfence_system();
-        *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
-                                             (a.rows ? 1u << 29 : 0u);
+        doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
         dm_xring_doorbells(a, r_cnt + 3);
         *(volatile uint32_t*) a.host_seq_m = a.ring;
         __threadfence_system();
@@ -354,8 +363,8 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
     __syncthreads();
     if (tid == 0) {
         if (a.stats != nullptr) a.stats[0] = dm_clock();
-        *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
-                                             (a.rows ? 1u << 29 : 0u);
+        doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
         dm_xring_doorbells(a, r_cnt + 3);
         *(volatile uint32_t*) a.host_seq_m = a.ring;
         __threadfence_system();
@@ -936,10 +945,8 @@ __device__ __forceinline__ unsigned long long dm_now() {
 __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, uint32_t phase, int g, uint32_t have,
                          uint32_t want) {
     if (atomicCAS(w.abort, 0u, 1u) != 0u) return;
-    __threadfence_system();
-    *(volatile uint32_t*) w.done_m = 0xffffffffu;   // CUDA0's waits on this window pass
-    if (w.mdone_m != nullptr) *(volatile uint32_t*) w.mdone_m = 0xffffffffu;
-    __threadfence_system();
+    doorbell_store_release(w.done_m, UINT32_MAX);
+    if (w.mdone_m) doorbell_store_release(w.mdone_m, UINT32_MAX);
     if (w.diag_m == nullptr) return;
     uint32_t h0 = 0, h1 = 0;
     for (int i = 0; sm != nullptr && i < w.n; ++i) {
@@ -952,9 +959,7 @@ __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, 
     d[9] = sm != nullptr ? (uint32_t) sm->ng : 0u; d[10] = sm != nullptr ? (uint32_t) sm->ne : 0u;
     d[11] = sm != nullptr && g >= 0 && g < sm->ng ? (uint32_t) (sm->start[g + 1] - sm->start[g]) : 0u;
     d[12] = h0; d[13] = h1;
-    __threadfence_system();
-    d[0] = reason;
-    __threadfence_system();
+    doorbell_store_release(w.diag_m, reason);
 }
 
 // Thread 0's spin until *word >= want (acquire): false when the window was aborted or released meanwhile (the
@@ -968,8 +973,8 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
     while ((v = *(const volatile unsigned int*) word) < want) {
         __nanosleep(20);
         if ((++spins & 255u) != 0u) continue;
-        if (*(volatile unsigned int*) w.abort != 0u) return false;
-        if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
+        if (dm_ld(w.abort) != 0u) return false;
+        if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
         if (!limit) continue;
         const unsigned long long t = dm_now();
         if (t0 == 0) t0 = t;
@@ -1161,6 +1166,8 @@ __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int tar
         __threadfence();
         last = atomicAdd(arrive, 1u) + 1u == target;
         if (last) {
+            // Acquire all earlier arrivals before reusing the counters they observed.
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
             for (int g = 0; g < ng; ++g) done[g] = 0u;
             __threadfence();
         }
@@ -1183,8 +1190,8 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
-            if (*(volatile unsigned int*) w.abort != 0u) { ok = false; break; }
-            if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) {
+            if (dm_ld(w.abort) != 0u) { ok = false; break; }
+            if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) {
                 dm_abort(w, nullptr, 3u, 2u, -1, v, target);
                 ok = false;
                 break;
@@ -1200,8 +1207,6 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
 // predictor's arrivals, the ring whose expert list is ready, its length, a sink for the touch loads.
 constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
 constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
-
-__device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(const volatile unsigned int*) p; }
 
 // Between ring `next - 1` (rows xq of n_tok tokens, layer `layer`) and ring `next` (layer + 1), on blocks 1..nb-1
 // while block 0 waits for the next doorbell, once every block has left the ring: the router of layer + 1 on these
@@ -1341,8 +1346,12 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
             __nanosleep(64);
             if ((++spins & 63u) == 0u && dm_ld(a.arrive + 2) != 0u) break;
         }
-        __threadfence();
-        s_n = dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next ? dm_ld(a.arrive + kDmWarmN) : 0u;
+        // Acquire the length and list only after observing their publication.
+        s_n = 0;
+        if (dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            s_n = a.arrive[kDmWarmN];
+        }
     }
     __syncthreads();
     const unsigned int nh = s_n;
@@ -1356,7 +1365,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
         x ^= q.x ^ q.w;
         if (dm_ld(go) >= next) break;
     }
-    if (x == 0x9e3779b9u) a.arrive[kDmWarmSink] = x;
+    if (x == 0x9e3779b9u) atomicExch(a.arrive + kDmWarmSink, x);
 }
 
 // The mixer item's projections: rows [0, rows) of w (rb bytes each) against the item's nt q8_1 rows (xs blocks
