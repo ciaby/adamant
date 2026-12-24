@@ -206,10 +206,11 @@ cudaError_t PromptPath::alloc_all() {
     // output. Once the experts have been combined, the latent, indexer and key products
     // can use the update if the normalized latent lives separately in xr. The products
     // writing the update use xa beyond the scan output (attention has finished reading xa).
+    // Below 12.0 the update lies inside w.proj's output range, so the conversions need their own buffer.
     const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
     const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
-    if (ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-        input_bytes(g, R, true) <= 2 * half) {
+    if (BASALT_CUDA_CC >= 120 && ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd &&
+        mx::act_bytes(R, width) <= half && input_bytes(g, R, true) <= 2 * half) {
         route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
         act_ = reinterpret_cast<uint16_t*>(w_->upd);
         out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
@@ -932,7 +933,9 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const void* xq_lat = act_;
 #endif
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+#if BASALT_CUDA_CC >= 120
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+#endif
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, mmq_ctx_.get(), st,

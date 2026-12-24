@@ -24,6 +24,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
   With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
+  Below 12.0 `W_down` stays row-major, because the prompt path's MMQ products read row-major blocks.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
