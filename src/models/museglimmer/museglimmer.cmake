@@ -1,15 +1,23 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
-add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
-set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")   # block-scaled mxf8f6f4 mma
-target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
+set(_museglimmer_stq_mxfp8 "")
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
+  add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
+  set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")   # block-scaled mxf8f6f4 mma
+  target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
+  set(_museglimmer_stq_mxfp8 museglimmer_stq_mxfp8)
+endif()
+set(_museglimmer_attn_prompt src/models/museglimmer/kernels/attn_prompt.cu)
+if(BASALT_CUDA_CC LESS 90)
+  set(_museglimmer_attn_prompt src/models/museglimmer/kernels/attn_prompt_ada.cu)
+endif()
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  ${_museglimmer_attn_prompt} src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_prompt.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
+target_link_libraries(museglimmer_kernels PUBLIC ${_museglimmer_stq_mxfp8} ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp

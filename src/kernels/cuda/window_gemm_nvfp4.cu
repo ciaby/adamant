@@ -22,11 +22,16 @@ const Kernel& nvfp4_swiglu() {
 // Each warp loads activations for two row tiles and uses the same weight fragments across up to
 // 32 columns. Wider windows use two warps per row tile. Each sum keeps its original K order.
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+#if BASALT_CUDA_CC >= 120
+constexpr bool kCopy = true;   // tensor copies and mbarriers on Blackwell
+#else
+constexpr bool kCopy = false;  // cp.async and block barriers on Ada
+#endif
 const Kernel& nvfp4_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
-                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kCopy>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, kCopy>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, kCopy>(),
+                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, kCopy>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
@@ -34,11 +39,19 @@ const Kernel& nvfp4_wide(int nt) {
 // keeps eight warps working on the 128-row line. The other paired widths use two pairs per warp.
 // Short windows through 8 columns split the line across two 64-row blocks.
 const Kernel& nvfp4_swiglu_wide(int nt) {
+#if BASALT_CUDA_CC >= 120
     constexpr int pair_tiles = 4, pair_stages = 2;
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
                         k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),
                         k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, true>(),
                         k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, true>();
+#else
+    // Below 12.0 the up rows cross through shared memory; 64-row blocks keep that plus the stages within sm_89's limit.
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, false>(),
+                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, false>(),
+                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, false>(),
+                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, false>();
+#endif
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 

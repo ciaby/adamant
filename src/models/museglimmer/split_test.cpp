@@ -129,6 +129,7 @@ int main() {
         const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
         check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes include all 5 STQ blobs + KV");
+#if BASALT_CUDA_CC >= 120
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
         check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
               "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
@@ -136,6 +137,7 @@ int main() {
               "the existing projection buffers cover 106496 INT8 cells");
         check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
               "only the excess of both FP16 planes is reserved at 256K");
+#endif
         // Split inference never expands prompt KV, even when the global layers have a long context.
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
@@ -192,8 +194,10 @@ int main() {
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
+#if BASALT_CUDA_CC >= 120
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+#endif
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

@@ -6,7 +6,7 @@
 // rejects them, and so does every earlier capability.  There the E4M3 codes go to f16x2 (`cvt.rn.f16x2.e4m3x2`,
 // exact on 8.9+) and each half widens through f32 to bf16, which gives the same bits, NaNs included; below 8.9 the
 // f16 cvt does not exist and the codes decode through integers, the same bits.  The E2M1 cvts have no route below
-// compute capability 12.0, so nothing instantiates them there.
+// compute capability 12.0; there the codes decode through a 16-entry table of exact bf16 bits.
 // tests/kernels/narrow_bf16_parity.cu compares the routes on every input.
 #pragma once
 
@@ -96,6 +96,34 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 #endif
 }
 
+/// one E2M1 code as exact bf16 bits: sign bit 3, magnitude code 0..7 (0, .5, 1, 1.5, 2, 3, 4, 6)
+__device__ __forceinline__ unsigned e2m1_bf16(unsigned code) {
+    static const unsigned short mag[8] = {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0};
+    return (unsigned) mag[code & 7u] | ((code & 8u) << 12);
+}
+
+/// two E2M1 codes (the low nibble the lower half) as bf16x2, decoded through the exact table
+__device__ __forceinline__ unsigned e2m1x2_bf16x2_scalar(unsigned x) {
+    return (e2m1_bf16((x >> 4) & 15u) << 16) | e2m1_bf16(x & 15u);
+}
+
+/// bf16x2 multiply rounded once, below the compute capability whose instruction does it (the halves multiply in f32)
+__device__ __forceinline__ unsigned bf16x2_mul_rn(unsigned a, unsigned b) {
+#if __CUDA_ARCH__ >= 900
+    unsigned d;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#else
+    const float ah = __int_as_float((int) (a & 0xffff0000u));
+    const float al = __int_as_float((int) (a << 16));
+    const float bh = __int_as_float((int) (b & 0xffff0000u));
+    const float bl = __int_as_float((int) (b << 16));
+    unsigned d;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(ah * bh), "f"(al * bl));
+    return d;
+#endif
+}
+
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
@@ -117,9 +145,12 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
         : "r"(w), "r"(sc));
 #else
     unsigned t[4];
-    e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) {
+        const unsigned byte = (w >> (8 * i)) & 0xffu;
+        t[i] = e2m1x2_bf16x2_scalar(byte);
+        h[i] = bf16x2_mul_rn(t[i], sc);
+    }
 #endif
 }
 

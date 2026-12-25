@@ -141,6 +141,12 @@ void product_case(const char* name, const Mat& w, const std::vector<float>& x, c
 }  // namespace
 
 int main(int argc, char** argv) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess && major < 12) {
+        std::printf("skip: the W4A4 prompt product is the FP4 tensor cores' (this is %d.%d)\n", major, minor);
+        return 77;
+    }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
     int devices = 0;

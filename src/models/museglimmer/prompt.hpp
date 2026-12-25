@@ -3,10 +3,12 @@
 // tensor cores (prefill/fp4_dense.hpp) against the release's NVFP4 weights: the attention's activations rounded to NVFP4
 // with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
 // A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
-// the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
-// window and a chunk, so the chunk's keys go straight to their cells. An 8-bit pack's products (Pack::mx8) are W8A8 on
-// the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a chunk's rows as one dense matrix's): every input rounded to
-// MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
+// the rows. On Ada every product is A16: each NVFP4 matrix is widened to bf16 for its cuBLAS product, the activations
+// stay bf16, and each 16-row attention group runs the decode attention. A chunk leaves the caches as decode windows of
+// the same tokens would: a window layer's ring holds the window and a chunk, so the chunk's keys go straight to their
+// cells. An 8-bit pack's products (Pack::mx8) are W8A8 on the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a
+// chunk's rows as one dense matrix's): every input rounded to MXFP8 per 32 values, the SwiGLU fused into the gate and up
+// product.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -63,14 +65,16 @@ public:
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
-    /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
-    /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
+    /// input; Ada's A16 path takes act_rows() instead). After it, x_rows() holds the residual and, l1 < n_layers,
+    /// a4_rows(), gs_rows() layer l1's attention input (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows,
+    /// in place of both; Ada's A16 path: act_rows(), the bf16 rows).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    uint16_t* act_rows() const { return act_; }   ///< Ada A16: the product's bf16 input rows [kChunk][E]
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
@@ -98,8 +102,13 @@ private:
     void* mxh_ = nullptr;                                       // and those rows as the down product's MXFP8 input
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
+    uint16_t* act_ = nullptr;                                   // Ada A16: product input [C][E] (bf16)
+    uint16_t* act_h_ = nullptr;                                 // Ada A16: SwiGLU output [C][n_ff] (bf16)
+    float* gate_ = nullptr;                                     // Ada A16: gate product [C][n_ff] (fp32)
+    float* up_ = nullptr;                                       // Ada A16: up product [C][n_ff] (fp32)
+    float* attn_scr_ = nullptr;                                 // Ada A16: decode-attention scratch (kRows rows)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
-    uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
+    uint16_t* wb_ = nullptr;                                    // dequantized product weights (bf16)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms

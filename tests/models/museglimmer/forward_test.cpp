@@ -75,10 +75,16 @@ int main(int argc, char** argv) {
               "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
+#if BASALT_CUDA_CC >= 120
         check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
         check(att_off < att_on && (att_on - att_off) > (240ull << 20),
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
+#else
+        // Ada's A16 products keep their cuBLAS scratch with or without a drafter.
+        check(pp_off < pp_on, "PromptPath::bytes skips the drafter's buffers when drafting is off");
+        check(att_off < att_on, "attach_bytes skips the drafter's scratch when drafting is off");
+#endif
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
         check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&

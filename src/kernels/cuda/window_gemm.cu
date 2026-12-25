@@ -276,10 +276,10 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
 #else
-    refuse("NVFP4 window products (their codes convert with the 12.0 instructions)", c);
+    refuse("NVFP4 window products need compute capability 8.9 or 12.0", c);
 #endif
 }
 
@@ -486,17 +486,11 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
-#if BASALT_CUDA_CC >= 120
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
     const bool wide = c.fmt == Format::Nvfp4;
     const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
-#else
-    if (c.fmt == Format::Nvfp4) refuse("NVFP4 window products (their codes convert with the 12.0 instructions)", c);
-    const Kernel& k = kernel_for(c, nt);
-#endif
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
-#if BASALT_CUDA_CC >= 120
     if (wide) {
         tiles = 0;
         if (c.epi == Epilogue::SwiGLU) tiles = (int) ((c.m[0].rows + k.rs - 1) / k.rs);
@@ -504,7 +498,6 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
             for (int i = 0; i < c.n; ++i) tiles += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
         grid = (int) std::min<int64_t>((int64_t) tiles * p.ks * groups, R);
     }
-#endif
     Args a{};
     int t0 = 0;
     int64_t off = 0;

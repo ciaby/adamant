@@ -224,6 +224,8 @@ struct FfnEnd {
     float* xn = nullptr;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
+/// A16 prompt MLP: out[r][c] = silu(gate[r][c]) * up[r][c], rounded once to bf16 rows.
+void swiglu_bf16(const float* gate, const float* up, int rows, int cols, uint16_t* out, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);

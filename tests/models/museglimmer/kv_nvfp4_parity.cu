@@ -4,7 +4,9 @@
 //    E2M1 codes to nearest with ties to the even code, no tensor scale);
 //  - the decode attention over an NVFP4 cache gives the bits of the same cache held as fp16 (the decoded values are exact in
 //    fp16), a window's rows together or alone;
-//  - the prompt attention over an NVFP4 cache against a double reference over the decoded values.
+//  - the prompt attention over an NVFP4 cache against a double reference over the decoded values;
+//  - on compute capability 9.0+ the staged prompt attention against inline conversion bit for bit (the Ada prompt
+//    attention is the direct fp32 kernel and has no staging path).
 // Exits 77 without a GPU.
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -421,12 +423,17 @@ int main(int argc, char** argv) {
     prompt(2048, 300);
     prompt(3000, 777);
     struct Case { mg::KvType kt; const char* label; };
+#if BASALT_CUDA_CC >= 90
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided");
         prompt_staged_bitwise(c.kt, c.label, 0, 6144, 4096, 2048, "global, a whole chunk");
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 99, "sliding ring wrap");
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 0, 129, "short ring partial tile");
     }
+#else
+    (void) prompt_staged_bitwise;
+    std::printf("prompt staged attention skipped: the TMA flash kernel is compute capability 9.0+'s (this is Ada)\n");
+#endif
     if (argc > 1 && std::string(argv[1]) == "--bench")
         for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);

@@ -24,6 +24,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
 namespace mx = basalt::prefill::mxfp8;
+constexpr bool kA16 = BASALT_CUDA_CC < 120;   // Ada: no FP4 tensor cores, bf16 prompt products
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -41,11 +42,12 @@ struct PromptPath::Carve {
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
+    const bool a16 = kA16 && !has_stq && !mx8;
     io_ = c.take<int32_t>(2 * C);
     // The two projection outputs are dead during attention. Size their storage
     // for one pair of expanded key and value planes, shared by every layer.
-    const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
-    stage_bytes_ = plane * sizeof(float);
+    const size_t plane = a16 ? C * E : std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
+    stage_bytes_ = a16 ? 0 : plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
@@ -57,7 +59,14 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
-    if (mx8) {
+    act_ = act_h_ = nullptr, gate_ = up_ = nullptr, attn_scr_ = nullptr;
+    if (a16) {
+        act_ = c.take<uint16_t>(C * E);
+        act_h_ = c.take<uint16_t>(C * F);
+        gate_ = c.take<float>(C * F);
+        up_ = c.take<float>(C * F);
+        attn_scr_ = c.take<float>(attn_scratch_floats(kRows, g.n_head, g.hd));
+    } else if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
         h16_ = c.take<uint16_t>(C * F);
@@ -93,12 +102,14 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         stq_ = StqPromptScratch{};
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
-    if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+    const bool need_blas = use_draft || a16;
+    const size_t wb_elems = a16 ? std::max({E * E, qd * E, (2 * qd + 2 * kd) * E, F * E, E * F}) : (use_draft ? E * E : 0);
+    if (need_blas) {
+        wb_ = c.take<uint16_t>(wb_elems);   // the widest product widened to bf16, or the drafter's matrices
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
         zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
+    if (use_draft) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
@@ -140,7 +151,8 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
+    const bool use_blas = use_draft || (kA16 && !m.pack().has_stq && !m.pack().mx8);
+    if (use_blas) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -152,13 +164,15 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
-            bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
-            const core::OnDevice on(m.device());
-            ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
-            if (!ok) {
-                cudaGetLastError();
-                err = "cannot create the prompt path's tap events";
-                return false;
+            if (use_draft) {
+                bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+                const core::OnDevice on(m.device());
+                ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+                if (!ok) {
+                    cudaGetLastError();
+                    err = "cannot create the prompt path's tap events";
+                    return false;
+                }
             }
         }
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
@@ -249,9 +263,62 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
-    const bool mx8 = m.pack().mx8;
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
+#if BASALT_CUDA_CC < 120
+    // Ada: bf16 prompt products (A16). The weights are dequantized to bf16 for each product, the activations stay bf16,
+    // and the attention of each 16-row group runs the decode attention over the cache the chunk just wrote.
+    const auto attn_input = [&](int l) { wg::norm_pack(x_, m.layer(l).attn_norm, g.rms_eps, E, rows, act_, nullptr, st); };
+    if (l0 == 0) attn_input(0);   // l0 > 0 on a split: the previous card copied act_ (the norm sits on its last layer's card)
+    constexpr int kSlice = 4;
+    for (int l = l0; l < l1; ++l) {
+        if (paced && l % kSlice == 0) {
+            const int i = l / kSlice;
+            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
+            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+        }
+        const LayerWeights& w = m.layer(l);
+        const LayerShape& s = w.sh;
+        product(w.qgkv, qg_, QG, act_, rows, st);
+        Prep p;
+        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+        p.q_out = qp_;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        Attn a;
+        a.q = qp_, a.pos = pos, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+        a.kv.c[0] = caches[(size_t) l];
+        a.max_keys = s.window > 0 ? s.window : pos0 + rows;
+        a.scratch = attn_scr_;
+        for (int r0 = 0; r0 < rows; r0 += kRows) {
+            const int n = std::min(kRows, rows - r0);
+            Attn grp = a;
+            grp.q = a.q + (size_t) r0 * qd;
+            grp.pos = a.pos + r0;
+            grp.gate = a.gate + (size_t) r0 * a.ld_gate;
+            grp.act = static_cast<uint16_t*>(act_) + (size_t) r0 * qd;
+            attn_decode(grp, n, st);
+        }
+        product(w.o, tmp_, E, act_, rows, st);
+        add_norm_pack(x_, tmp_, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, act_, rows, E, st);
+        product(w.gate, gate_, F, act_, rows, st);
+        product(w.up, up_, F, act_, rows, st);
+        swiglu_bf16(gate_, up_, rows, (int) F, act_h_, st);
+        product(w.down, mlp_, E, act_h_, rows, st);
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+        if (l + 1 < g.n_layers) {
+            fe.next_w = m.layer(l + 1).attn_norm;
+            fe.act = act_;
+        }
+        ffn_end(fe, rows, E, st);
+        for (int j = 0; j < kTaps; ++j)
+            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+    }
+#else
+    const bool mx8 = m.pack().mx8;
     bk::PdlScope pdl(m.pack().has_stq, true);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
@@ -346,6 +413,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
+#endif
 }
 
 }  // namespace basalt::models::museglimmer

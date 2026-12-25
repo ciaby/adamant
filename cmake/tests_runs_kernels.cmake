@@ -173,7 +173,7 @@ add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): every route the card can take against the host's values, every
-# input (the E2M1 half runs on compute capability 12.0 alone)
+# input (the E2M1 half runs on compute capability 8.9+, through the table below 12.0)
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

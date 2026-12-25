@@ -4,7 +4,8 @@
 // The dispatcher picks a route per card: the direct cvt (CUDA 13.2+ and compute capability 12.0), the f16 route (8.9+),
 // the integer decode (earlier).  Each card compares the routes it can run -- 12.0+ checks the direct cvt against the f16
 // route and the integer decode, 8.9 the f16 route against the integer decode, earlier cards the integer decode against
-// the host.  E2M1's cvts exist on 12.0 alone, so its section runs there only.  Exit 77 without a GPU.
+// the host.  E2M1's cvts exist on 12.0 alone; below it the codes decode through the exact table, compared against the
+// host here on 8.9+.  Exit 77 without a GPU.
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 
@@ -42,18 +43,17 @@ __host__ __device__ unsigned e2m1_word(unsigned i) {
 }
 
 __global__ void e2m1(unsigned* got, unsigned* alt) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned s = i >> 8;
     const unsigned sc = bk::e4m3x2_bf16x2(s | (s << 8));
-    unsigned h[4], t[4];
-    bk::e2m1x8_bf16x2_scaled(e2m1_word(i), sc, h);
-    bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
+    const unsigned w = e2m1_word(i);
+    unsigned h[4];
+    bk::e2m1x8_bf16x2_scaled(w, sc, h);
     for (int k = 0; k < 4; ++k) {
-        unsigned d;
-        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+        const unsigned byte = (w >> (8 * k)) & 0xffu;
         got[4 * i + k] = h[k];
-        alt[4 * i + k] = d;
+        alt[4 * i + k] = bk::bf16x2_mul_rn(bk::e2m1x2_bf16x2_scalar(byte), sc);
     }
 #endif
 }
@@ -131,7 +131,7 @@ int main() {
             check("e4m3x2", i, half, g[i], s[i], f16_route ? a[i] : g[i], e4m3f(i >> (8 * half)));
     std::printf("e4m3x2: NaN 0x7f -> 0x%04x, 0xff -> 0x%04x\n", g[0x7f] & 0xffffu, g[0xff] & 0xffffu);
 
-    if (cc >= 120) {
+    if (cc >= 89) {
         e2m1<<<kN / 256, 256>>>(got, alt);
         if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(a.data(), alt, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -147,7 +147,7 @@ int main() {
                           e2m1f(w >> (8 * k + 4 * half)) * sc);
         }
     } else {
-        std::printf("e2m1x8: skipped, the E2M1 cvts are compute capability 12.0's (this is %d.%d)\n", major, minor);
+        std::printf("e2m1x8: skipped, the table decode is compute capability 8.9's (this is %d.%d)\n", major, minor);
     }
 
     kv4_decode<<<kN / 256, 256>>>(got);

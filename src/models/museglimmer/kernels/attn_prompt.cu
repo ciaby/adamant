@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 
+#if BASALT_CUDA_CC >= 90
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -607,3 +608,4 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
 }
 
 }  // namespace basalt::models::museglimmer
+#endif   // BASALT_CUDA_CC >= 90

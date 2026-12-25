@@ -73,6 +73,13 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
+__global__ void ref_swiglu(const float* gate, const float* up, int rows, int cols, uint16_t* out) {
+    const int r = blockIdx.x;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float g = gate[(size_t) r * cols + c], u = up[(size_t) r * cols + c];
+        out[(size_t) r * cols + c] = basalt::kernels::bf16_from_f32(__fmul_rn(g / (1.0f + __expf(-g)), u));
+    }
+}
 // the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh)
 constexpr int kChunks = 64;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
@@ -279,6 +286,23 @@ int main() {
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
+    {
+        const int rows = 7, cols = 1024;
+        std::uniform_real_distribution<float> nd(-8.f, 8.f);
+        std::vector<float> gate((size_t) rows * cols), up(gate.size());
+        for (float& v : gate) v = nd(g);
+        for (float& v : up) v = nd(g);
+        float *dg, *du;
+        uint16_t *dgot, *dref;
+        cudaMalloc(&dg, gate.size() * 4), cudaMalloc(&du, up.size() * 4);
+        cudaMalloc(&dgot, gate.size() * 2), cudaMalloc(&dref, gate.size() * 2);
+        cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice);
+        mg::swiglu_bf16(dg, du, rows, cols, dgot, nullptr);
+        ref_swiglu<<<rows, 256>>>(dg, du, rows, cols, dref);
+        ok("swiglu_bf16", rows, dgot, dref, gate.size() * 2);
+        cudaFree(dg), cudaFree(du), cudaFree(dgot), cudaFree(dref);
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;

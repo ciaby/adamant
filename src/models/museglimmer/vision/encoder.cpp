@@ -1,6 +1,7 @@
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -469,6 +470,7 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
     };
     // dst[rows][w_rows] = the MXFP8 matrix w [w_rows][K] against the planes r.act of `rows` rows
     auto mx8 = [&](const uint8_t* w, int w_rows, int K, int rows, float* dst) {
+#if BASALT_CUDA_CC >= 120
         plan_rows(rows);
         mx::Product p;
         p.base = w;
@@ -483,6 +485,10 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         p.dst = dst;
         p.ld_dst = w_rows;
         mx::run(p, s);
+#else
+        (void) plan_rows;
+        basalt::kernels::native_mxfp8_prompt_mmvq(w, r.act, dst, K, w_rows, rows, s);
+#endif
     };
 
     const uint8_t* host_layers = m.host + m.g_bytes;

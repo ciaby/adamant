@@ -204,14 +204,14 @@ add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu)
 set_target_properties(prefill_i8 PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(prefill_i8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_i8 PUBLIC core ${_gpu_runtime_target})
-# a decode window's products against BF16, Q8 and FP8 matrices; the NVFP4 codes convert with compute capability
-# 12.0 instructions, so that format's kernel TU is a Blackwell build's only
-add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu)
+# a decode window's products against BF16, Q8, FP8 and NVFP4 matrices; NVFP4 decodes through an exact table below
+# compute capability 12.0 and through the conversion instructions on Blackwell
+add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
+  src/kernels/cuda/window_gemm_nvfp4.cu)
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
 if(BASALT_BLACKWELL)
-target_sources(window_gemm PRIVATE src/kernels/cuda/window_gemm_nvfp4.cu)
 # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)
 add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
 set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")   # the block-scaled mma

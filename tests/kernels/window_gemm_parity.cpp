@@ -6,8 +6,8 @@
 // at load (Q8_0 to Q8 planes, and on to NVFP4 planes) at the Qwen4 DFlash 2 widths, against the BF16 product, and its
 // rounded feed-forward chain (SwiGLU bf16 rows into down) against the double chain.
 // --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2 (--bench-dflash2: the
-// Qwen4 DFlash 2 drafter's products in each format).  The NVFP4 sections skip on a card below 12.0, where the codes
-// have no convert.  Exit 77 without a GPU.
+// Qwen4 DFlash 2 drafter's products in each format).  The NVFP4 sections run on Ada (the codes decode through an exact
+// table) and Blackwell (the conversion instructions).  Exit 77 without a GPU.
 #include "window_gemm_parity_util.hpp"
 
 #include <cuda_bf16.h>
@@ -723,7 +723,7 @@ void hashes(bool fp4) {
     std::normal_distribution<float> nd(0.f, 1.f);
     for (const H& h : hs) {
         if (h.fmt == wg::Format::Nvfp4 && !fp4) {
-            std::printf("%-18s skipped, NVFP4 needs compute capability 12.0\n", h.name);
+            std::printf("%-18s skipped, NVFP4 needs compute capability 8.9 or 12.0\n", h.name);
             continue;
         }
         rng.seed(11);
@@ -855,10 +855,10 @@ int main(int argc, char** argv) {
     int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
-    const bool fp4 = major >= 12;   // the NVFP4 codes convert with the 12.0 instructions
+    const bool fp4 = major >= 12 || (major == 8 && minor >= 9);   // Ada's table or Blackwell's conversion instructions
     if (argc > 1 && std::strcmp(argv[1], "--bench27") == 0) {
         if (!fp4) {
-            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "bench27", major, minor);
+            std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "bench27", major, minor);
             return 0;
         }
         bench_call("FP4 GDN qkv 10240x5120", wg::Format::Nvfp4, 10240, 5120, false);
@@ -873,7 +873,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench-layer") == 0) {   // T, seconds
         if (!fp4) {
-            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "bench-layer", major, minor);
+            std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "bench-layer", major, minor);
             return 0;
         }
         bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
@@ -881,7 +881,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights, a solo window
         if (!fp4) {
-            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "bench-glimmer", major, minor);
+            std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "bench-glimmer", major, minor);
             return 0;
         }
         const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
@@ -900,7 +900,7 @@ int main(int argc, char** argv) {
             {wg::Format::Bf16, "BF16"}, {wg::Format::Q8, "Q8"}, {wg::Format::F8, "F8"}, {wg::Format::Nvfp4, "FP4"}};
         for (const auto& fm : fmts) {
             if (fm.f == wg::Format::Nvfp4 && !fp4) {
-                std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 dflash2", major, minor);
+                std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "FP4 dflash2", major, minor);
                 continue;
             }
             for (const auto& m : mats) {
@@ -912,13 +912,13 @@ int main(int argc, char** argv) {
         if (fp4)
             bench_call("FP4 gate+up SwiGLU 6144", wg::Format::Nvfp4, 6144, 2048, true);
         else
-            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 gate+up 6144", major, minor);
+            std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "FP4 gate+up 6144", major, minor);
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         for (const Shape& sh : kShapes) {
             if (sh.fmt == wg::Format::Nvfp4 && !fp4) {
-                std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", sh.name, major, minor);
+                std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", sh.name, major, minor);
                 continue;
             }
             bench_call(sh.name, sh.fmt, sh.rows, sh.K, false);
@@ -927,14 +927,14 @@ int main(int argc, char** argv) {
             bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);
             bench_call("FP4 head 248320x5120", wg::Format::Nvfp4, 248320, 5120, false);
         } else
-            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 bench", major, minor);
+            std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "FP4 bench", major, minor);
         bench_call("F8 head 248320x5120", wg::Format::F8, 248320, 5120, false);
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
         return 0;
     }
     for (const Shape& sh : kShapes) {
         if (sh.fmt == wg::Format::Nvfp4 && !fp4) {
-            std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", sh.name, major, minor);
+            std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", sh.name, major, minor);
             continue;
         }
         parity(sh);
@@ -942,11 +942,11 @@ int main(int argc, char** argv) {
     if (fp4)
         parity_swiglu(17408, 5120);
     else
-        std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 gate+up SwiGLU", major, minor);
+        std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "FP4 gate+up SwiGLU", major, minor);
     if (fp4)
         parity_swiglu(19968, 6656);   // Glimmer
     else
-        std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 gate+up 19968", major, minor);
+        std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "FP4 gate+up 19968", major, minor);
     parity_multi(wg::Format::F8);
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
@@ -955,13 +955,13 @@ int main(int argc, char** argv) {
         parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
         parity_drafter_ffn(2048, 6144);
     } else
-        std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "drafter rounding, FFN", major, minor);
+        std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "drafter rounding, FFN", major, minor);
     parity_packs();
     if (fp4) {
         parity_multi(wg::Format::Nvfp4);
         parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
     } else
-        std::printf("%-24s skipped, the codes convert with the 12.0 instructions (this is %d.%d)\n", "FP4 grouped/narrow", major, minor);
+        std::printf("%-24s skipped, NVFP4 needs compute capability 8.9 or 12.0 (this is %d.%d)\n", "FP4 grouped/narrow", major, minor);
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

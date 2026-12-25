@@ -318,6 +318,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
+#if BASALT_CUDA_CC < 120
+    if (pack_.has_stq)
+        return {model::Status::Error, "museglimmer: STQ_PAIR1 packs need a Blackwell (sm_120) build; the prompt path's block-scaled MXFP8 kernels are Blackwell's"};
+    if (pack_.mx8)
+        return {model::Status::Error, "museglimmer: MXFP8 packs need a Blackwell (sm_120) build; their prompt product is Blackwell's"};
+#endif
     flags_ = req;
     cudaGetDevice(&device_);
     load_dev_ = device_;
@@ -597,6 +603,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     const Pack& pack = read.pack;
+#if BASALT_CUDA_CC < 120
+    if (pack.has_stq) {
+        p.reason = "museglimmer: STQ_PAIR1 packs need a Blackwell (sm_120) build";
+        return;
+    }
+    if (pack.mx8) {
+        p.reason = "museglimmer: MXFP8 packs need a Blackwell (sm_120) build";
+        return;
+    }
+#endif
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
