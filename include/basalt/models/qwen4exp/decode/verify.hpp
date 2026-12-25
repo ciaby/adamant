@@ -380,6 +380,8 @@ public:
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
+        // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
+        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last

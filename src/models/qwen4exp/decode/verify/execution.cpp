@@ -685,6 +685,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || biased) && !early_sample) {
         SamplerParams sp = sampling_;
+        if (phase_.active()) sp.temperature = phase_.think_temperature;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
@@ -698,6 +699,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     gm.mark(2);
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), T);
     gm.mark(3);
     ++windows;
     progress_at("decode");
