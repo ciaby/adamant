@@ -2,12 +2,13 @@
 
 Adamant is a fork of [Basalt](https://github.com/jesdga95/basalt), the local inference engine for large language
 models, itself based on Strata. It targets NVIDIA Ada Lovelace (RTX 40-series, sm_89) and Ampere (RTX 30-series,
-sm_86) GPUs; the Ampere port builds but is not yet validated. On Ada and Ampere it builds the `qwen4exp`,
-`deepseek41` and `mistral5` models - **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**, **DeepSeek-V4.1-Flash** and
-**Mistral 5 Nano** - while the other upstream models (**Qwen3.8-27B**, **Qwen3.6-35B-A3B**, **Hy4-flash**,
-**Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash** and **Muse Glimmer 1.5**) need a Blackwell
-build. Experts that do not fit in VRAM live in system RAM, and optionally on more GPUs. The server speaks the OpenAI
-and Anthropic APIs.
+sm_86) GPUs; the Ampere port builds but is not yet validated. On Ada it builds the `qwen4exp`, `deepseek41`,
+`mistral5`, `museglimmer` and `museglimmer_gguf` models - **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**,
+**DeepSeek-V4.1-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5** (including GGUF-quantized `muse-glimmer` packs) -
+while the other upstream models (**Qwen3.8-27B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**,
+**ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**) need a Blackwell build. Ampere builds the first three Ada
+models but not Muse Glimmer, whose vision product uses Ada's E4M3 tensor cores. Experts that do not fit in VRAM live
+in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.
 
 > **Status: early development.** The Ada port builds and passes its Linux test
 > suite on an RTX 4070 Super, but numerical quality and headline performance
@@ -74,7 +75,8 @@ some models only, the tests, or a generator of your own: [building](docs/buildin
 
 The build targets sm_89 by default; `-DCMAKE_CUDA_ARCHITECTURES` accepts `86`, `89` or `86;89`, and anything else is
 refused. `-DBASALT_MODELS` defaults to `all`, which on these cards is the Ada models (`qwen4exp`, `deepseek41`,
-`mistral5`): the other upstream models need a Blackwell build (`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
+`mistral5`, `museglimmer`, `museglimmer_gguf`): the other upstream models need a Blackwell build
+(`-DBASALT_BLACKWELL=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
 The toolchain and test invocations are in [Ada execution and validation](docs/precision/ada.md), which also lists
 what is still open on Ampere.
 
@@ -180,7 +182,7 @@ Every model reads documents (PDF, text), and its drafter is on by default unless
 
 STQ-Trellis packs use Hadamard-rotated trellis coding with mixed-bitrate allocation (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints (measured weights, sizes, and BF16 KLD comparisons in [precision](docs/precision/index.md)): per-expert (`v8`) for [DeepSeek-V4.1-Flash](docs/precision/deepseek41.md#1214-stq-packs) (`1214` 1.75 to 3.25 bpw and `1017`; single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`) and [Qwen4-35B-A3B](docs/precision/qwen4-35b-a3b.md#stq-packs) (`v3` 2.00 to 4.00 bpw for 6 to 24 GB single GPUs), and dense per-projection (`PAIR1`) for [Muse Glimmer 1.5](docs/precision/museglimmer.md#stq-packs) (2.00 to 3.50 bpw MLP / 2.50 to 4.00 bpw attention for 12 to 24 GB single GPUs and multi-GPU `--gpu-mode split`), with further models to follow.
 
-On Adamant's Ada and Ampere builds, `qwen4exp` also takes `--kv q4_0` (4-bit K/V after a Hadamard rotation, half of `int8`'s memory; [precision](docs/precision/qwen38-flash-next.md#where-each-stage-rounds)), and the IQ3_S GGUF pack above runs on an Ada card. The fork's options - `--ple-gguf`, `--chat-template`, `--gpu auto`, `--read-beside`, `--read-decode-share`, `--read-live-chunk`, `--no-pool-pinning`, `--aux-cpus` and `--numa-split` - are in [configuration](docs/configuration/index.md) and [GPUs](docs/configuration/gpus.md), with the CPU pinning design in [CPU pinning](docs/architecture/cpu-pinning.md) and [NUMA placement](docs/architecture/numa.md).
+On Adamant's Ada and Ampere builds, `qwen4exp` also takes `--kv q4_0` (4-bit K/V after a Hadamard rotation, half of `int8`'s memory; [precision](docs/precision/qwen38-flash-next.md#where-each-stage-rounds)), and the IQ3_S GGUF pack above runs on an Ada card. Muse Glimmer 1.5 also serves text-only GGUF-quantized `muse-glimmer` packs on Ada ([model file](docs/model-file/museglimmer.md#gguf-quantized-pack-ada-only)). The fork's options - `--ple-gguf`, `--chat-template`, `--gpu auto`, `--read-beside`, `--read-decode-share`, `--read-live-chunk`, `--no-pool-pinning`, `--aux-cpus` and `--numa-split` - are in [configuration](docs/configuration/index.md) and [GPUs](docs/configuration/gpus.md), with the CPU pinning design in [CPU pinning](docs/architecture/cpu-pinning.md) and [NUMA placement](docs/architecture/numa.md).
 
 All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
 

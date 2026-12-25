@@ -75,6 +75,27 @@ with or without it.
   fingerprint of each shard), the hash of `config.json`, and the license; with the drafter, its settings under
   `museglimmer.dflash.*` and its file and `config.json` in `meta.drafter`.
 
+## GGUF-quantized pack (Ada only)
+
+Adamant's Ada build also reads Muse Glimmer 1.5 packs converted from a GGUF whose architecture is `muse-glimmer`, such as
+ISTA-DASLab's GSQ-RCO quantizations. Convert the GGUF with `tools/convert/convert.py --gguf FILE --no-vision --out PACK`; the
+result keeps the GGUF's `muse-glimmer` metadata and quantized dense tensors rather than the NVFP4-plane layout above. The
+engine's `museglimmer_gguf` adapter (architecture `muse-glimmer`) runs this text-only pack:
+
+- weights stay in their GGUF blocks and are multiplied with q8_1 activations through MMQ (fp16, fp8, int8 and nvfp4 KV are
+  accepted);
+- the GGUF conversion has already folded `1 + w` into the four layer norms, and carries explicit `attn_q_norm` (the
+  constant qk scale) and `attn_k_norm` (ones) weights; `logit_scale` is the output multiplier and the post-sublayer norms use
+  epsilon 1e-8; its Q/K rows use ggml's interleaved NORM rotary layout;
+- vision and the DFlash 2 drafter are not part of this path, and the adapter runs one session on one card without
+  continuous batching.
+
+The quantized projections and head are read onto the card. The token embedding stays in mapped page-locked host RAM,
+gathered by the card a row per token (as llama.cpp keeps it in system memory), and falls back to VRAM with a warning if
+host pinning fails. On the IQ2_XS pack this puts 7.71 GiB of weights on the card and keeps the 2.50 GiB BF16 embedding in
+host RAM; `--kv fp8` or `--kv nvfp4` at `--max-context 262144` fits on a 12 GB card, and the IQ3_XXS pack (9.24 GiB on
+the card) fits at that context with `--kv fp8`. The GGUF sizes and quality are the quantization's own.
+
 ## Verify
 
 ```sh

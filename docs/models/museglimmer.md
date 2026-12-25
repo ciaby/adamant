@@ -50,6 +50,13 @@ takes the format from the pack's tensor types ([model file](../model-file/musegl
 [precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
 against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
 
+### GGUF-quantized packs (Ada only)
+
+Adamant's Ada build also reads text-only packs converted from a `muse-glimmer` GGUF (for example the GSQ-RCO IQ2_XS and
+IQ3_XXS packs): the weights stay in their GGUF blocks and run through MMQ, the projections and head on the card, the token
+embedding in mapped host RAM. `--kv fp16/fp8/int8/nvfp4` are accepted; vision, the drafter and batching are not
+([model file](../model-file/museglimmer.md#gguf-quantized-pack-ada-only)).
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
@@ -74,6 +81,11 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores. The chunk does not run the head.
+- **Ada (sm_89):** decode windows decode the same NVFP4 codes through an exact bf16 table and run the same bf16 products;
+  prompt chunks run every product as A16 (each NVFP4 weight matrix is widened to bf16 for its product on cuBLAS, the
+  activations stay bf16), and each 16-row attention group runs the decode attention. The prompt's arithmetic therefore
+  differs from the W4A4 path above; validation is in [Ada execution and validation](../precision/ada.md). MXFP8 and STQ
+  packs are refused at load on Ada (their prompt products are Blackwell's).
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):

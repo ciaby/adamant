@@ -7,7 +7,8 @@ of the packs published at `pack` (one per quantization, smallest first), and has
 defaults for programs that write a config: `kv` is the `--kv` values to try in order, and `context` the `--max-context` the guide's
 setups use (never above `maxContext`; a card that holds less takes less). An entry may name a `successor`, the newer model that replaces this one; tools that suggest a model should prefer the successor when it runs. What each model supports:
 
-Adamant targets Ada (sm_89) and Ampere (sm_86); its default build carries `qwen4exp`, `deepseek41` and `mistral5`, and the
+Adamant targets Ada (sm_89) and Ampere (sm_86); its default Ada build carries `qwen4exp`, `deepseek41`, `mistral5`,
+`museglimmer` and `museglimmer_gguf` (the Ada-only GGUF-quantized Muse Glimmer path), and the
 other models below need a Blackwell build (`-DBASALT_BLACKWELL=ON`, [platforms](../platforms.md)).
 
 | | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.6-35B-A3B | Hy4-flash | Inkling 2 Mini | ERNIE-5.5-Flash | Gemma 4 | GLM-5.3-Flash | Mistral 5 Nano | Muse Glimmer 1.5 |

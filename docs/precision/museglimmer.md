@@ -3,6 +3,12 @@
 Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 1.5](../models/museglimmer.md). Pack:
 [model file](../model-file/museglimmer.md).
 
+On Ada (sm_89) the prompt path is A16 instead of W4A4: NVFP4 weights are widened to bf16 for each product on cuBLAS, the
+activations stay bf16, and each 16-row attention group runs the decode attention. Decode uses the same NVFP4 values through
+an exact bf16 decode table. The W4A4 numbers below are the Blackwell path; Ada validation and open quality gates are in
+[Ada execution and validation](ada.md). GGUF-quantized `muse-glimmer` packs use the separate `museglimmer_gguf` model and
+follow their GGUF quantization, not the NVFP4 release bytes.
+
 ## Summary
 
 - **The weights are Meta's NVFP4 release, bit for bit.** The converter's verify step rebuilds every release tensor from
