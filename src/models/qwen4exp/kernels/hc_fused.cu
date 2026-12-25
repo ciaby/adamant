@@ -601,7 +601,7 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, float* cnp,
         }
     }
 }
-#if BASALT_CUDA_CC >= 900   // the wide path's inject copies in TMA form (sm_90's); elsewhere cn_issue/cn_dot carry them
+#if BASALT_CUDA_CC >= 90   // the wide path's inject copies in TMA form (sm_90's); elsewhere cn_issue/cn_dot carry them
 // The 8-bit copy form's wide path (hc_fused_read_wide_hc8) on sm_90: TMA copies completing on per-warp mbarriers, so
 // the issue returns whether the item was issued and the dot waits on the barrier instead of cp.async.
 __device__ bool cn_issue_tma(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
@@ -1684,7 +1684,7 @@ constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_w
 template <int T>
 __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
     extern __shared__ __align__(128) char smem[];
-#if BASALT_CUDA_CC >= 900
+#if BASALT_CUDA_CC >= 90
     __shared__ __align__(8) uint64_t dbars[WARPS];
 #endif
     __shared__ float s_ssp[MAXT * WARPS];
@@ -1698,7 +1698,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_
         a.inj_prev += (size_t) t0 * HC;
     }
     const int di = CN_G * CN_HS + hs;   // the half-stream's w_inject item
-#if BASALT_CUDA_CC >= 900   // TMA copies completing on per-warp mbarriers
+#if BASALT_CUDA_CC >= 90   // TMA copies completing on per-warp mbarriers
     const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
     if (tid == 0)
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
@@ -1710,7 +1710,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_
     pdl_wait();
     if (W.x_early) pdl_launch_dependents();
     cn_x<T, 3>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true);
-#if BASALT_CUDA_CC >= 900
+#if BASALT_CUDA_CC >= 90
     if (inj) cn_dot_tma<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
 #else
     const CnRows wi = cn_rows(a, di);
@@ -1929,7 +1929,7 @@ template <int T>
 __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_constant__ HcLaunch L, int base_t0) {
     __shared__ __align__(128) uint16_t wsm[RT_MAX_ROWS * N];
     __shared__ float partials[32 * WARPS];
-#if BASALT_CUDA_CC >= 900
+#if BASALT_CUDA_CC >= 90
     __shared__ __align__(8) uint64_t bar;
 #endif
     const int tid = threadIdx.x, r = blockIdx.x;
@@ -1937,7 +1937,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_co
     const int t0 = base_t0 + blockIdx.y * T;
     HcFusedArgs a = L.a;
     const bool sh = r == 0 && a.w_gate_sh != nullptr;
-#if BASALT_CUDA_CC >= 900
+#if BASALT_CUDA_CC >= 90
     if (tid == 0) {
         mbar_init(&bar, 1);
         const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
@@ -2314,7 +2314,7 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
     const cuuint32_t box[2] = {box_c, box_r};
     return tmap(m, base, ty, 2, dim, str, box);
 }
-#if BASALT_CUDA_CC >= 900   // the tensor maps of the wide path's TMA copies (sm_90's); elsewhere cp.async carries them
+#if BASALT_CUDA_CC >= 90   // the tensor maps of the wide path's TMA copies (sm_90's); elsewhere cp.async carries them
 struct CnMaps {
     CUtensorMap tm[6];
     bool ok;
@@ -2401,7 +2401,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     L.cnp = d.cn + (size_t) L.slot * CN_SLOT;
     L.cns = L.cnp + CN_PART;
     L.lg64 = d.lg + (size_t) L.slot * MAXT * NE;
-#if BASALT_CUDA_CC >= 900   // the tensor maps are the wide path's TMA copies' (sm_90's); elsewhere cp.async carries them
+#if BASALT_CUDA_CC >= 90   // the tensor maps are the wide path's TMA copies' (sm_90's); elsewhere cp.async carries them
     CUtensorMap maps[6];
     if (!cn_maps(L.a, maps)) {
         basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
@@ -2503,7 +2503,7 @@ static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
         }
         if (a.w_inject == nullptr) h.q_inject = nullptr;
     }
-#if BASALT_CUDA_CC >= 900   // the tensor maps are the wide path's TMA copies' (sm_90's); elsewhere cp.async carries them
+#if BASALT_CUDA_CC >= 90   // the tensor maps are the wide path's TMA copies' (sm_90's); elsewhere cp.async carries them
     CUtensorMap maps[6];
     if (!cn_maps(h, maps)) {
         basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
