@@ -104,10 +104,11 @@ class Controls(unittest.TestCase):
         self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris"}))
 
     def test_registry_and_vision_placeholders(self):
-        d = dialect_for("museglimmer")
-        self.assertIsInstance(d, MuseGlimmer)
-        self.assertEqual((d.image_pad, d.video_pad), (IMAGE_PAD, VIDEO_PAD))
-        self.assertEqual(d.stop_texts, (EOT, END_TEXT))
+        for arch in ("museglimmer", "muse-glimmer"):
+            d = dialect_for(arch)
+            self.assertIsInstance(d, MuseGlimmer)
+            self.assertEqual((d.image_pad, d.video_pad), (IMAGE_PAD, VIDEO_PAD))
+            self.assertEqual(d.stop_texts, (EOT, END_TEXT))
 
 
 class Parse(unittest.TestCase):

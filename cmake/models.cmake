@@ -3,12 +3,15 @@
 # `if(BASALT_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next mistral5 museglimmer)
+set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next mistral5 museglimmer museglimmer_gguf)
 # The models whose kernels run on Ada and Ampere; the rest need a Blackwell (sm_120) build. Muse Glimmer's vision
-# product needs sm_89's E4M3 tensor cores, so it is Ada-only.
+# product needs sm_89's E4M3 tensor cores, so it is Ada-only; the GGUF path is Ada-only as well.
 set(BASALT_ADA_MODELS qwen4exp deepseek41 mistral5)
 if(BASALT_CUDA_CC GREATER_EQUAL 89)
   list(APPEND BASALT_ADA_MODELS museglimmer)
+endif()
+if(BASALT_CUDA_CC STREQUAL "89")
+  list(APPEND BASALT_ADA_MODELS museglimmer_gguf)   # Ada-only: GGUF-quantized Muse Glimmer
 endif()
 
 # BASALT_MODELS defaults to "all", which follows BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The
@@ -27,13 +30,26 @@ if(BASALT_MODELS STREQUAL "all")
   if(NOT BASALT_BLACKWELL)
     set(BASALT_MODELS ${BASALT_ADA_MODELS})
     message(STATUS "basalt: all names the Ada models only; add -DBASALT_BLACKWELL=ON and -DCMAKE_CUDA_ARCHITECTURES=120 for the rest")
+  else()
+    list(REMOVE_ITEM BASALT_MODELS museglimmer_gguf)   # Ada-only model
   endif()
-elseif(NOT BASALT_BLACKWELL)
-  foreach(_m IN LISTS BASALT_MODELS)
-    if(NOT _m IN_LIST BASALT_ADA_MODELS)
-      message(FATAL_ERROR "'${_m}' needs a Blackwell (sm_120) build: add -DBASALT_BLACKWELL=ON and -DCMAKE_CUDA_ARCHITECTURES=120")
-    endif()
-  endforeach()
+else()
+  if(BASALT_BLACKWELL)
+    foreach(_m IN LISTS BASALT_MODELS)
+      if(_m STREQUAL "museglimmer_gguf")
+        message(FATAL_ERROR "'${_m}' is an Ada-only (sm_89) model: build without -DBASALT_BLACKWELL and with -DCMAKE_CUDA_ARCHITECTURES=89")
+      endif()
+    endforeach()
+  else()
+    foreach(_m IN LISTS BASALT_MODELS)
+      if(NOT _m IN_LIST BASALT_ADA_MODELS)
+        if(_m STREQUAL "museglimmer" OR _m STREQUAL "museglimmer_gguf")
+          message(FATAL_ERROR "'${_m}' needs an Ada (sm_89) build; this build targets compute capability ${BASALT_CUDA_CC}")
+        endif()
+        message(FATAL_ERROR "'${_m}' needs a Blackwell (sm_120) build: add -DBASALT_BLACKWELL=ON and -DCMAKE_CUDA_ARCHITECTURES=120")
+      endif()
+    endforeach()
+  endif()
 endif()
 
 list(REMOVE_DUPLICATES BASALT_MODELS)

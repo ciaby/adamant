@@ -113,6 +113,19 @@ int main(int argc, char** argv) {
 #else
     expect("museglimmer", false);
 #endif
+#ifdef BASALT_MODEL_MUSEGLIMMER_GGUF
+    expect("museglimmer_gguf", true);
+    // and under the GGUF architecture the converted packs carry
+    check(model::find_adapter("muse-glimmer") != nullptr, "museglimmer_gguf also answers to muse-glimmer");
+    check(model::find_adapter("muse-glimmer") != nullptr && std::string(model::find_adapter("muse-glimmer")->arch()) == "museglimmer_gguf",
+          "found by muse-glimmer, the adapter reports museglimmer_gguf (the flag table's key)");
+    check(model::find_flag("--kv", model::find_adapter("muse-glimmer")->arch()) != nullptr &&
+              model::find_flag("--spec", model::find_adapter("muse-glimmer")->arch()) != nullptr,
+          "a muse-glimmer pack takes --kv and --spec");
+    ++built;
+#else
+    expect("museglimmer_gguf", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;

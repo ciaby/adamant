@@ -142,7 +142,7 @@ def tokens(args):
     return [a or b for a, b in re.findall(r'"([^"]*)"|(\(|\)|[^\s()]+)', args)]
 
 
-MODEL_REF = re.compile(r"\bBASALT_MODEL_([A-Z0-9]+)\b")
+MODEL_REF = re.compile(r"\bBASALT_MODEL_([A-Z0-9_]+)\b")
 
 
 def condition(args, by_upper):

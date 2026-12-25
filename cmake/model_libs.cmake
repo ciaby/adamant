@@ -334,6 +334,9 @@ endif()
 if(BASALT_MODEL_MUSEGLIMMER)
   include(src/models/museglimmer/museglimmer.cmake)
 endif()
+if(BASALT_MODEL_MUSEGLIMMER_GGUF)
+  include(src/models/museglimmer_gguf/museglimmer_gguf.cmake)
+endif()
 
 if(BASALT_MODEL_INKLING2)
 add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
