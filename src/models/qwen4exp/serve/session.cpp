@@ -68,11 +68,14 @@ int Session::round_rows(int slots) const {
     return packed > 0 ? round_draft_rows(slots, e_.ver.dm_rows(), e_.ver.max_t()) : 0;
 }
 
-// the batch windows' row counts captured at the start (Engine::warm_batch_graphs): every count up to
-// kBatchGraphDense, then multiples of kBatchGraphStep
+// the batch windows' bucketed row counts captured at the start (Verifier::batch_graph_bucket): trim speculative
+// drafts down to a warmed count so decode avoids padding, while un-trimmable windows (prompt folding, C > 32)
+// pad up in Verifier::stage_batch with zero mid-run captures
 int Session::window_rows_class(int rows) const {
-    if (!e_.batch_graphs_warm || rows <= Engine::kBatchGraphDense) return rows;
-    return std::max(Engine::kBatchGraphDense, rows / Engine::kBatchGraphStep * Engine::kBatchGraphStep);
+    if (!e_.batch_graphs_warm || rows <= basalt::core::Verifier::kBatchGraphDense) return rows;
+    const int step = rows <= basalt::core::Verifier::kBatchGraphMid ? basalt::core::Verifier::kBatchGraphMidStep
+                                                                    : basalt::core::Verifier::kBatchGraphStep;
+    return rows / step * step;
 }
 
 std::pair<int, int> Session::routed_experts() const {

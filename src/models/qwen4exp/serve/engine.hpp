@@ -594,9 +594,8 @@ private:
     void tp_recover(bool prompt);
 #endif
     /// The batch windows' graphs captured at the start, so no round captures (Session::window_rows_class trims a
-    /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
-    /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.
-    static constexpr int kBatchGraphDense = 64, kBatchGraphStep = 16;
+    /// round's draft rows down to a captured count): Verifier::batch_graph_bucket's row counts up to the verifier's
+    /// rows, while the VRAM left stays above the reserve.
     bool batch_graphs_warm = false;
     void warm_batch_graphs();
     /// Slot 0 reads two prompts through the real read path to warm the prompt kernels before READY.
