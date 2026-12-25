@@ -36,8 +36,6 @@ struct Context {
     bool* multi_gpu = nullptr;
     const bool* pipe_want = nullptr;
     const int* kPairMibLater = nullptr;
-    bool* pipe_batch_want = nullptr;
-    const int* kPairMib0 = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;
     std::string* err = nullptr;
@@ -176,7 +174,6 @@ int sources(Context& context);
 int cache_size(Context& context);
 int cache_fill(Context& context);
 int64_t elastic_kv_floor(Context& context);
-void chain_b_off(Context& context, int dev);
 int token_path(Context& context);
 int resident_plan(Context& context);
 int split_plan(Context& context);

@@ -756,7 +756,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     solo_leave(e);
 #if BASALT_CUDA_CC >= 120
     // tensor mode: both ranks' open commits land before the read binds the slot on either card
-    if (tp.active && (!commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)))) return 1;
+    if (tp.active && (!commit_settle(e) || !ver.wait_commit(e))) return 1;
 #endif
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)

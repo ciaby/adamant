@@ -20,13 +20,6 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-void chain_b_off(Context& context, int dev) {
-    auto& o = *context.o;
-    *context.pipe_batch_want = false;
-    o.vram_reserve_mib -= *context.kPairMib0;
-    basalt::log::info("basalt generate", "pipe batch: off: experts would leave VRAM (CUDA%d)", dev);
-}
-
 int cache_size(Context& context) {
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
@@ -325,17 +318,6 @@ int cache_size(Context& context) {
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
-        // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
-        if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
-            chain_b_off(context, 0);
-            reserve -= (int64_t) *context.kPairMib0 << 20;
-            // A smaller physical reserve need not buy any more room in the runtime budget.
-            const size_t reduced = (size_t) o.vram_reserve_mib << 20;
-            if (basalt::core::gpu_mem_info_after_reserve(reduced, &avail_b, &total_b) != cudaSuccess)
-                return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
-            free_b = avail_b + reduced;
-            slots = ((int64_t) free_b - reserve) / blob;
-        }
         // tensor mode holds every expert: the batch windows' graphs took what was left beside them before the first
         // requests' rings and the page-locked mapping were counted, so they give back what the experts are short, down
         // to the room the slots' first use needs anyway
@@ -437,13 +419,7 @@ int cache_size(Context& context) {
         const auto slots_that_fit = [&] {
             return std::max<int64_t>(((int64_t) avail_b - (prefill_mib << 20)) / (int64_t) cache_slot_bytes, 0);
         };
-        int64_t fit = slots_that_fit();
-        if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (int64_t) (*context.split_at)[0] * g.n_expert) {
-            chain_b_off(context, 0);   // o.vram_reserve_mib has just lost kPairMib0: the reserve and the fit follow it
-            if (basalt::core::gpu_mem_info_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
-                return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
-            fit = slots_that_fit();
-        }
+        const int64_t fit = slots_that_fit();
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
             basalt::log::warn("basalt generate", "layer split: --expert-cache %d leaves no room for the "

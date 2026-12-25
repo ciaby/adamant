@@ -7,7 +7,6 @@
 #include "basalt/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
-#include "pipe_gate.hpp"
 #include "loan_moves.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -113,6 +112,15 @@ using engine_local::drive_pool_multi;
 using engine_local::drive_pool_split;
 using engine_local::kSatBoost;
 using engine_local::peer_hot_share_order;
+
+/// True when no expert of [lo, hi) is out of VRAM: a negative entry of the residency table is an expert with no slot.
+/// The range is clamped to the table.
+inline bool experts_home(const std::vector<int32_t>& res, int64_t lo, int64_t hi) {
+    const int64_t end = std::min<int64_t>(hi, (int64_t) res.size());
+    for (int64_t i = std::max<int64_t>(lo, 0); i < end; ++i)
+        if (res[(size_t) i] < 0) return false;
+    return true;
+}
 
 // ---- --serve's conversation cache.  A chat or an agent sends the whole conversation again with every request, and
 // reading it again would make a long session wait for every turn.  What a sequence leaves behind splits in
@@ -284,21 +292,6 @@ private:
     std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_on{};
-    bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
-    bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump
-    /// Chain B's give-back state: a staged window of chain B is not kept yet (decode_kept), so its give-back waits
-    /// for round_begin with nothing in flight.
-    struct Chain {
-        bool unkept{};
-    };
-    Chain chains_[2]{};
-    PipeGate pipe_gate_;
-    bool stage_alt_{};   ///< the staged batch windows alternate the two chains (staged call k runs chain k%2)
-    bool pipe_ok_{};
-    bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
-    bool pipe_give_back(std::string& e);
-    /// Releases the startup kPipeReserveMib headroom bump once chain B's buffers and graphs are allocated (or given back).
-    void release_pipe_reserve();
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};

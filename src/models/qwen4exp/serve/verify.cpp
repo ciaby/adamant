@@ -72,7 +72,6 @@ int Engine::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
-    pipe_reserve_held_ = pipe_on || pipe_batch_on;
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -260,7 +259,6 @@ int Engine::init_verify() {
             };
             const size_t dec_bytes = (size_t) ver.max_t() * (size_t) dflash2.tap_ld() * sizeof(float);
             if (!alloc_mapped_taps(dec_bytes, df_tap_dev[0])) return 1;
-            if (pipe_batch_on && !alloc_mapped_taps(dec_bytes, df_tap_dev[1])) return 1;
             for (int st = 0; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
                 stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets);

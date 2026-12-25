@@ -12,7 +12,6 @@ int layer_plan(Context& context) {
     auto& multi_gpu = *context.multi_gpu;
     auto& pipe_want = *context.pipe_want;
     auto& kPairMibLater = *context.kPairMibLater;
-    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -48,8 +47,7 @@ int layer_plan(Context& context) {
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib +
-                                 (later ? engine_local::kSplitWindowMib +
-                                          (pipe_want ? kPairMibLater : 0) + (pipe_batch_want ? engine_local::kSplitPairLaterMib : 0) : 0) +
+                                 (later ? engine_local::kSplitWindowMib + (pipe_want ? kPairMibLater : 0) : 0) +
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };

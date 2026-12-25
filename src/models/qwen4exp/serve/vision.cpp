@@ -38,7 +38,6 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
         sv.range = 0;
         sv.off = (int32_t) shift;
         ver.set_slot_rope_offset(b, sv.off);
-        if (pipe_batch_on) ver_b.set_slot_rope_offset(b, sv.off);
 #if BASALT_CUDA_CC >= 120
         if (tp.active) tp.ver.set_slot_rope_offset(b, sv.off);
 #endif
@@ -91,7 +90,6 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
     sv.range = range;
     sv.off = (int32_t) (range * cells);
     ver.set_slot_rope_offset(b, sv.off);
-    if (pipe_batch_on) ver_b.set_slot_rope_offset(b, sv.off);
 #if BASALT_CUDA_CC >= 120
     if (tp.active) tp.ver.set_slot_rope_offset(b, sv.off);
 #endif

@@ -316,44 +316,6 @@ bool Engine::kv_drain(std::string& e) {
     return true;
 }
 
-void Engine::release_pipe_reserve() {
-    if (!pipe_reserve_held_) return;
-    o.vram_reserve_mib = std::max(0, o.vram_reserve_mib - kPipeReserveMib);
-    pipe_reserve_held_ = false;
-}
-
-// the pipelined batch's second chain gives its device memory and any remaining startup reserve to the KV.
-// The pipeline stays off until a restart.
-bool Engine::pipe_give_back(std::string& e) {
-    if (!pipe_batch_on || o.diag_batch_check || pipe_gate_.entered_here()) return false;
-    if (chains_[1].unkept) { give_back_due_ = true; return false; }   // round_begin gives back, with nothing in flight
-    if (!kv_drain(e)) return false;
-    // the free MiB of a card, read on that card (0 when the query fails)
-    auto free_mib = [](int dev) {
-        const basalt::core::OnDevice on(dev);
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return 0.0;
-        }
-        return (double) free_b / 1048576.0;
-    };
-    const int dev1 = stages[0]->dev;
-    const double before0 = free_mib(home_dev()), before1 = free_mib(dev1);
-    ver_b.give_back();
-    stages[0]->ver_b.give_back();
-    cudaDeviceSynchronize();
-    const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
-    pipe_batch_on = stage_alt_ = pipe_ok_ = false;
-    chains_[1] = Chain{};
-    const int released_reserve = pipe_reserve_held_ ? kPipeReserveMib : 0;
-    release_pipe_reserve();
-    regrow_due_ = true;
-    basalt::log::info("basalt batch", "pipe batch: off: chain B gave its VRAM to the KV (%.0f MiB cuda0, %.0f MiB cuda1, %d MiB of reserve), until a restart",
-                      after0 - before0, after1 - before1, released_reserve);
-    return true;
-}
-
 // maps the cache's tail again as far as the free VRAM above the reserve allows, and refills the slots it gets
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
 // layer's most-routed expert that no GPU holds and RAM does
@@ -676,13 +638,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 }
             }
             if (best < 0) {
-                std::string ge;
-                if (pipe_give_back(ge)) {   // last resort: chain B's memory is the KV's now
-                    driver_oom = false;
-                    reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
-                    room = read_kv_vram_room(sd.idx, reserve_b);
-                    continue;
-                }
                 kv_short = true;
                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
@@ -827,18 +782,6 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         return false;
     }
     if (!kv_drain(e)) return false;
-    std::string ge;
-    if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
-        reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
-        if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
-            (void) cudaGetLastError();
-            e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
-            return false;
-        }
-        budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
-        room = planned ? budget_room : std::max<int64_t>(0, budget_room);
-        if (add <= room) return true;
-    }
     const auto t0 = Clock::now();
     const int64_t before = xc.slots();
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
