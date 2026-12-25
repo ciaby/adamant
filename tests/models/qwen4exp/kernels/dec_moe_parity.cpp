@@ -4,7 +4,7 @@
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..32 rows; the fused VRAM check
-//                                                 at windows of up to kVerifyDmMaxT rows, the most a peer window routes)
+//                                                 at windows of up to kVerifyDmMaxRows rows, and a two-card window of every width up to them)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant/IQ pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -215,13 +215,12 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
-            {   // groups up to what the persistent kernel stages at once: kVerifyDmMaxT entries, one per token
-                // (the peer window's bound); wider groups are unreachable from an engine plan
+            {   // groups past the rows a tile holds (the persistent kernel runs them in tiles), up to a group of 64
                 Groups W;
-                const int wsizes[] = {K::kVerifyDmMaxT - 3, K::kVerifyDmMaxT - 2, K::kVerifyDmMaxT - 1, K::kVerifyDmMaxT};
+                const int wsizes[] = {13, 16, 25, 32, 40, 64};
                 int we = 0;
                 std::vector<int> wrows;
-                for (int g = 0; g < 4; ++g) {
+                for (int g = 0; g < 6; ++g) {
                     W.ptr.push_back((unsigned long long) (dv[d].blob + (size_t) ((g * 7 + 2) % NX) * L.bytes));
                     W.start.push_back(we);
                     for (int j = 0; j < wsizes[g]; ++j, ++we) {

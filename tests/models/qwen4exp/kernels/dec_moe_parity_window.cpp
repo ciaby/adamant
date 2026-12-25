@@ -787,9 +787,9 @@ void window_checks(LayerCase& c, int T) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
-            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
-            // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows past kVerifyDmMaxT rows are CUDA0-only)
-            if (peer_ok && T <= K::kVerifyDmMaxT) {
+            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); the persistent kernels
+            // run a group past a tile of 12 entries in tiles, so every window the tail holds runs here
+            if (peer_ok) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
@@ -803,6 +803,8 @@ void window_checks(LayerCase& c, int T) {
                 for (int kind : {1, 2, 3}) {
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
                     if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    // its shared rows hold 12 entries of a group: a wider window's group has no such kernel
+                    if (kind == 1 && T > 12) continue;
 #if BASALT_CUDA_CC < 90
                     if (kind == 1) continue;   // the TMA staged path is built on sm_90+
 #endif

@@ -11,9 +11,9 @@ namespace basalt::models::qwen4exp::generate {
 /// to the device-planned MoE tail's row cap (bounded by slots x spec and a small share of available VRAM) so partial-
 /// resident cards do not throttle 2-8 slot rounds down to one window of solo rows.
 template<class WindowBytes>
-inline int auto_window_rows_impl(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu,
-                                 bool peers, int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b,
-                                 int64_t peer_expert_bytes) {
+inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu,
+                            int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b,
+                            int64_t peer_expert_bytes = 0) {
     using namespace basalt::kernels;
     const int want = verify_window_rows(batch, spec);
     // A single-sequence window above the fused ceilings (a wide --spec's lookup-filled rows) is opt-in: it is kept only
@@ -36,8 +36,7 @@ inline int auto_window_rows_impl(int batch, int spec, int64_t k_routed, bool bat
         if (avail_bytes - (int64_t) window_b(r) >= expert_total_bytes) return r;
     if (avail_bytes - (int64_t) window_b(min_floor) >= expert_total_bytes) return min_floor;
     if (!batch_windows || multi_gpu || spec <= 1) return min_floor;
-    const int dm_cap = peers ? kVerifyDmMaxT
-                             : std::min(kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, k_routed)));
+    const int dm_cap = std::min(kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, k_routed)));
     const int dm_want = std::min(want, std::max(1, batch) * spec);
     const int target = std::min(dm_want, std::max(min_floor, dm_cap));
     const int64_t base_b = (int64_t) window_b(min_floor);
@@ -46,22 +45,6 @@ inline int auto_window_rows_impl(int batch, int spec, int64_t k_routed, bool bat
     for (int r = target; r > min_floor; r -= kSegMaxT)
         if ((int64_t) window_b(r) - base_b <= budget) return r;
     return min_floor;
-}
-
-template<class WindowBytes>
-inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu, bool peers,
-                            int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b,
-                            int64_t peer_expert_bytes = 0) {
-    return auto_window_rows_impl(batch, spec, k_routed, batch_windows, multi_gpu, peers, avail_bytes,
-                                 expert_total_bytes, window_b, peer_expert_bytes);
-}
-
-template<class WindowBytes>
-inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu,
-                            int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b,
-                            int64_t peer_expert_bytes = 0) {
-    return auto_window_rows_impl(batch, spec, k_routed, batch_windows, multi_gpu, peer_expert_bytes > 0,
-                                 avail_bytes, expert_total_bytes, window_b, peer_expert_bytes);
 }
 
 static_assert(basalt::kernels::kMaxBatchSlots <= basalt::kernels::kVerifyHostMaxT,
