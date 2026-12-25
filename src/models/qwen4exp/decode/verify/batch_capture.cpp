@@ -22,6 +22,9 @@ bool Verifier::capture_batch_rows(int R, std::string& err) {
         if (!refresh_ar(err)) return false;
         if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     }
+#if BASALT_CUDA_CC >= 120
+    if (tp_peer_ != nullptr && !tp_peer_->capture_batch_rows(R, err)) return false;
+#endif
     return true;
 }
 
