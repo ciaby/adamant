@@ -139,7 +139,7 @@ void check_ref(const Inputs& in, const std::vector<float>& out, const std::vecto
             const double sc = (double) in.xs[(size_t) t] * (double) bf16f(in.ws[(size_t) r]);
             const double ref = s * sc;
 #if BASALT_CUDA_CC >= 120
-            constexpr double kMmaAcc = K * std::ldexp(1.0, -24);   // FP32 accumulation of the block-scaled product
+            constexpr double kMmaAcc = K / 16777216.0;   // FP32 accumulation of the block-scaled product (2^-24)
 #else
             // The plain E4M3 MMA on sm_89 accumulates 32 products in reduced precision; 1e-3 of sum|p| bounds it
             // (the Mistral 5 prompt parity measures 5.7e-4 of the summed terms).
