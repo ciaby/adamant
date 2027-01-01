@@ -1,6 +1,7 @@
 // src/models/museglimmer/kernels/attn_prompt_ada.cu - Ada's prompt attention: a direct fp32 reference-style kernel over
 // the cache rows. The prompt path's chunks use attn_decode per 16-row group instead; this entry keeps the public
 // attn_prompt API and its parity test working without TMA.
+#include "basalt/throw.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
 
@@ -8,7 +9,6 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 #include <string>
 
 namespace basalt::models::museglimmer {
@@ -85,10 +85,10 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream) {
     if (rows <= 0) return;
     if (a.sh.hd != HD || a.sh.n_kv < 1 || a.sh.n_head % a.sh.n_kv || a.sh.n_head > kMaxHeads ||
         a.sh.n_head / a.sh.n_kv > kMaxGroup)
-        throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
+        basalt::throw_invalid("museglimmer attn_prompt: unsupported shape");
     attn_prompt_ada_kernel<<<dim3((unsigned) rows, (unsigned) a.sh.n_head), 128, 0, (cudaStream_t) stream>>>(a, rows);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer attn_prompt: %s", cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::museglimmer

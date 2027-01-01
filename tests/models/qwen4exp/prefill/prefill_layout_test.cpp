@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "models/qwen4exp/prefill/layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,7 +28,7 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 using basalt::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7;
+constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20;
 
 bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
     if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
@@ -37,6 +38,7 @@ bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
     for (int64_t l = 0; l < layers; ++l) {
         int gt = kNvfp4, dt = kNvfp4;
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
+        if (mode == "fused") { gt = kQ4K; dt = kIq4Nl; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
         cpu::NativeFmt f;
         if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
@@ -62,9 +64,10 @@ int main(int argc, char** argv) {
     }
     int fails = 0, cases = 0;
     uint64_t worst_headroom = ~0ull;
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = 0; pass < 8; ++pass) {
         const int kv_mode = pass % 2;
-        g.hc_bf16 = pass >= 2;   // BF16 hyper-connection matrices (a pack without int8 or FP8 hc rows)
+        g.adapter_rank = pass >= 4 ? 64 : 0;   // room for an adapter's steps
+        g.hc_bf16 = pass % 4 >= 2;   // BF16 hyper-connection matrices (a pack without int8 or FP8 hc rows)
         basalt::core::SessionState ss;
         basalt::core::QsaState qs;
         qs.max_cells = 300000;
@@ -91,6 +94,7 @@ int main(int argc, char** argv) {
 #else
                     for (bool tp : {false}) for (bool src : {true, false}) {
 #endif
+                        if (mode == "fused" && !src) continue;   // the fused buffers are a streamed pack's
                         uint64_t used = 0, cap = 0;
 #if BASALT_CUDA_CC >= 120
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, tp);
@@ -122,6 +126,37 @@ int main(int argc, char** argv) {
                             (unsigned long long) b6144, (unsigned long long) b1024);
             }
         }
+        ss.qsa_states = nullptr;
+    }
+    {   // with an adapter on routed experts every chunk may run them unfused: FP32 gate, up, hidden and down rows
+        basalt::core::SessionState ss;
+        basalt::core::QsaState qs;
+        qs.max_cells = 300000;
+        qs.kv_int8 = true;
+        ss.qsa_states = &qs;
+        g.adapter_rank = 64;
+        Prefill::set_ring_depth(256);
+        Prefill::set_stream_all_min(2048);
+        Prefill::set_adapted_experts(true);
+        for (int64_t T : {2048, 16384}) {
+            (void) Prefill::bytes_needed(g, ss, T);   // (takes the model's sizes)
+            using namespace basalt::prefill::detail;
+            const uint64_t need = moe_set_bytes((size_t) T, g.n_expert, fused_layout((size_t) T, true), fp4_fused_layout((size_t) T, true));
+            const uint64_t rows = (uint64_t) T * 10 * (3 * 640 + 2560) * 4;
+            uint64_t used = 0, cap = 0;
+            ++cases;
+#if BASALT_CUDA_CC >= 120
+            const bool fits = Prefill::layout_fits(g, ss, T, true, &used, &cap, false);
+#else
+            const bool fits = Prefill::layout_fits(g, ss, T, true, &used, &cap);
+#endif
+            if ((mode == "fused" || mode == "kquant") && (need < rows || !fits)) {
+                ++fails;
+                std::printf("  FAIL layout=%s T=%lld with adapted experts: the MoE half holds %llu bytes, the rows alone take %llu\n", mode.c_str(), (long long) T,
+                            (unsigned long long) need, (unsigned long long) rows);
+            }
+        }
+        Prefill::set_adapted_experts(false);
         ss.qsa_states = nullptr;
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,

@@ -205,11 +205,11 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, engram=None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, engram=None, hf_dir=None) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
     `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
     process working set also gets that hard maximum. `engram`: a separate Engram table GGUF when the model's shards
-    do not hold it."""
+    do not hold it. `hf_dir`: the BF16 checkpoint a Hy4 pack took its routed experts or Engram table from."""
     if max_ram is not None and max_ram < RAM_PER_WORKER:
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
     m = ModelFile(pack)
@@ -220,7 +220,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None,
         if engram is not None:
             raise S.ConvertError("--engram is only for packs converted from GGUF shards")
         import hy4flash_bf16
-        return hy4flash_bf16.verify(pack, first_gguf, workers)
+        return hy4flash_bf16.verify(pack, first_gguf, workers, hf_dir)
     with _working_set_cap(max_ram):
         return _verify(pack, first_gguf, workers, max_ram, m, meta, engram)
 
@@ -587,6 +587,8 @@ def _main(argv=None) -> int:
                     help="the source GGUF file(s), in shard order (repeat per shard)")
     ap.add_argument("--engram", metavar="FILE",
                     help="the separate Engram table GGUF when the model's shards do not hold it")
+    ap.add_argument("--hf-dir", metavar="DIR",
+                    help="the BF16 checkpoint a Hy4 pack took its routed experts or Engram table from, when the GGUF has none")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
@@ -596,7 +598,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.engram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, engram=a.engram, hf_dir=a.hf_dir)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

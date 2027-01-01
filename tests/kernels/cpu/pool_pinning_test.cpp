@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cstdio>
 #include <mutex>
 #include <thread>

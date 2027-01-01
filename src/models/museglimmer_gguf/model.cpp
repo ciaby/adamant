@@ -232,7 +232,7 @@ model::Result MuseGgufModel::attach(const model::LoadRequest& req, std::vector<s
     for (const auto& [t, rows] : mmq_shapes_) {
         if (std::find(done.begin(), done.end(), std::make_pair(t, rows)) != done.end()) continue;
         done.push_back({t, rows});
-        prefill::mmq::load(t, rows, false);
+        prefill::mmq::load(t, rows);
     }
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
         std::string err;

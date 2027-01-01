@@ -51,7 +51,7 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
-bool Engine::home_given_up(int64_t live, const char* why, std::string& e) {
+bool Engine::home_given_up(int64_t live, std::string& e) {
     if (!src.complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
@@ -72,7 +72,7 @@ bool Engine::home_given_up(int64_t live, const char* why, std::string& e) {
     std::vector<uint8_t*> dst;
     if (!src.homes_take(give, e, dst)) return false;
     for (size_t k = 0; k < give.size(); ++k) {
-        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(give[k].first);
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(give[k].first, give[k].second);
         if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
             e = std::string("copying an expert to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
             (void) cudaDeviceSynchronize();   // queued copies stop writing before their regions are freed
@@ -89,34 +89,16 @@ bool Engine::home_given_up(int64_t live, const char* why, std::string& e) {
         return false;
     }
     src.homes_commit();
-    basalt::log::info("basalt serve", "%s: %zu experts moved from the cache to RAM (%.0f MiB held)", why, give.size(),
+    basalt::log::info("basalt serve", "VRAM: %zu experts moved from the cache to RAM (%.0f MiB held)", give.size(),
                  (double) src.homes_bytes() / 1048576.0);
     return true;
-}
-
-// The slots the cache keeps hold their experts again: every expert in a slot below the loan has its RAM home freed
-// (the copy is the slots' now: those given back, those the loan range kept, and those the adaptive tier moved back).
-// The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
-size_t Engine::release_loan_homes(const char* why) {
-    if (!src.complement_ready()) return 0;
-    const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
-    size_t released = 0;
-    for (size_t j = 0; j < host_res.size(); ++j)
-        if (host_res[j] >= 0 && host_res[j] < loan_from &&
-            src.home_release((int64_t) j / g.n_expert, (int64_t) j % g.n_expert))
-            ++released;
-    if (released == 0) return 0;
-    const uint64_t freed = src.homes_reclaim() + src.homes_compact();
-    basalt::log::info("basalt serve", "%s: %zu RAM homes released, %.0f MiB freed, %.0f MiB kept for the prompt loan "
-                      "(slots from %lld)", why, released, (double) freed / 1048576.0,
-                      (double) src.homes_bytes() / 1048576.0, (long long) std::min<int64_t>(loan_from, xcache.slots()));
-    return released;
 }
 
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -139,7 +121,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
-    if (!finish_loan_return(true, e)) return false;
+    if (!finish_loan_return(true, e) || !vis_loan_return(e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
@@ -174,13 +156,13 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
     std::string note;
     if ((int64_t) free_b < want_free) {
-        const int64_t floor_b = xcache.bytes_of(floor_slots);
+        const int64_t floor_b = xcache.bytes_of(floor_slots) + (int64_t) basalt::core::ExpertCache::kReadPast;
         int64_t keep = mapped - (want_free - (int64_t) free_b);
         if (keep < floor_b) {
             keep = floor_b;
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
         }
-        if (!home_given_up(xcache.slots_after_shrink(keep), "VRAM", e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
+        if (!home_given_up(xcache.slots_after_shrink(keep), e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself
         const bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();
@@ -191,7 +173,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         res_upload();
         if (!shrunk) { release_quota_homes(); return false; }
-    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
+    } else if (mapped < xcache.full_mapped_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
@@ -278,7 +260,35 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         vram_evicted.swap(keep_out);
         res_upload();
         relend();
-        release_loan_homes("VRAM");
+        // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
+        // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved
+        // back).  The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
+        // Quota-reserved experts (and occupants of reserved slots) release theirs here too: regrow must not
+        // restore them backed, or the victim reserve is lost.
+        if (src.complement_ready()) {
+            // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+            if (before_reclaim && !before_reclaim(e)) return false;
+            const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
+            const int64_t quota_hi = src.quota_floor_slots();
+            size_t released = 0;
+            for (size_t j = 0; j < host_res.size(); ++j) {
+                const int64_t layer = (int64_t) j / g.n_expert, ex = (int64_t) j % g.n_expert;
+                if (src.quota_reserved(layer, ex) ||
+                        (host_res[j] >= 0 && (host_res[j] < loan_from || host_res[j] < quota_hi))) {
+                    if (src.home_release(layer, ex)) ++released;
+                }
+            }
+            // Deferred (not refilled) experts whose slot is in the reserve range lose their homes too:
+            // KV regrow would otherwise restore them backed and spend the reserve.
+            for (const auto& [i, slot] : vram_evicted)
+                if (slot < quota_hi)
+                    src.home_release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+            const uint64_t freed = src.homes_reclaim() + src.homes_compact();
+            basalt::log::info("basalt serve", "VRAM: %zu RAM homes released, %.0f MiB freed, %.0f MiB kept for the "
+                              "prompt loan (slots from %lld)", released, (double) freed / 1048576.0,
+                              (double) src.homes_bytes() / 1048576.0,
+                              (long long) std::min<int64_t>(loan_from, xcache.slots()));
+        }
     }
     release_quota_homes();
     relend();

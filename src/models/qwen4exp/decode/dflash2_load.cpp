@@ -10,7 +10,6 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
@@ -19,9 +18,9 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <optional>
@@ -33,7 +32,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace {
 
 // A lane's buffers: tap and scratch rows, lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
-// widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
+// widest of a commit's staged taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
     Dflash2Drafter::TapLayout taps;
@@ -82,7 +81,10 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     const Json* th = d->get("rope_theta");
     const Json* eps = d->get("eps");
     const Json* causal = d->get("causal");
-    const Json* t = d->get("target_layers");
+    // a drafter of the streams' mean names its layers in a key of its own: an engine that knows only block inputs refuses it
+    const Json* t = d->get("mean_layers");
+    c.hc_mean = t != nullptr;
+    if (!c.hc_mean) t = d->get("target_layers");
     if (!ok || th == nullptr || eps == nullptr || causal == nullptr || t == nullptr || !t->is_array()) {
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
@@ -94,9 +96,11 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {
         if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        // the windows add the n-gram rows to layer 0's streams before the tap, the prompt chunks after it
+        if (c.hc_mean && x.u == 0) { err = "dflash2: layer 0 has no hc_mean"; return false; }
         c.targets.push_back((int) x.u);
     }
-    if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
+    if (c.block < 2 || c.block > Dflash2Config::kMaxBlock || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
         c.conv_group < 1 || g.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
         c.rank < 1 || c.window < 1 || c.targets.empty()) {
         err = "dflash2: a drafter shape the engine does not run";
@@ -115,28 +119,6 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     return true;
 }
 
-uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
-                                    const NativeHead::Form& head, int64_t n_vocab) {
-    if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop) {
-        // with a draft vocabulary: the top-k scratch over its rows and the context rows, and their map, as bind sizes them
-        const int columns = c.block * std::min(std::max(sessions, 1), kBatchSlots);
-        std::vector<int32_t> base;
-        std::string err;
-        if (dflash2_head_mode(vocab.empty() ? 0 : vocab.size()) == Dflash2Head::Listed &&
-            dflash2_read_list(vocab, n_vocab, c.top_k, base, err)) {
-            const int64_t rows = listed_rows((int64_t) base.size());
-            return kernels::head_topk::scratch_bytes(rows, columns) + (uint64_t) rows * 4;
-        }
-        return kernels::head_topk::scratch_bytes(n_vocab, columns);
-    }
-    uint64_t bytes = (uint64_t) c.block * (uint64_t) n_vocab * 4 +
-                     kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
-    if (head.type == 14 && head.vproxy_bytes > 0 && n_embd <= INT_MAX && n_vocab <= INT_MAX &&
-        kernels::q6k_vhead_supported((int) n_embd, (int) n_vocab, c.block - 1))
-        bytes += kernels::q6k_vhead_scratch_bytes();
-    return bytes;
-}
-
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
                                     uint64_t section_bytes, uint64_t head_bytes) {
     const uint64_t cap = (uint64_t) c.window + 64;
@@ -153,7 +135,9 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
-    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
+    const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
+    const uint64_t topk = std::max(kernels::head_topk::scratch_bytes(head_rows, (int) rows),
+                                   kernels::head_topk::screen_scratch_bytes(head_rows, (int) rows));
     return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
@@ -180,6 +164,27 @@ bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t
     succ_host_ = succ_host;
     pred_all_ = static_cast<const uint16_t*>(pred_device);
     succ_all_ = static_cast<const uint16_t*>(succ_device);
+    return true;
+}
+
+bool Dflash2Drafter::release_selector_pins() {
+    if (!pred_host_ || !succ_host_) return false;
+    const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
+    bool ok = true;
+    auto* tables = static_cast<uint16_t*>(dev(2 * bytes, ok));
+    if (!tables) return false;
+    auto* next = tables + bytes / sizeof(uint16_t);
+    if (cudaMemcpy(tables, pred_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(next, succ_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    // Keep the listed rows. No graph has captured the unlisted rows' addresses yet.
+    pred_all_ = tables;
+    succ_all_ = next;
+    if (cudaFreeHost(pred_host_) != cudaSuccess) return false;
+    pred_host_ = nullptr;
+    if (cudaFreeHost(succ_host_) != cudaSuccess) return false;
+    succ_host_ = nullptr;
+    basalt::log::warn("basalt dflash2", "moved selector codebooks to the device to release %.1f MiB for verify staging",
+                      (double) (2 * bytes) / 1048576.0);
     return true;
 }
 
@@ -414,15 +419,15 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                 cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess && d != nullptr) {
                 std::memset(h, 0, tap_bytes);
                 lane1_taps_host_ = h;
-                ln.taps = (float*) d;
+                ln.taps = (uint16_t*) d;
             } else {
                 if (h != nullptr) cudaFreeHost(h);
                 (void) cudaGetLastError();
-                ln.taps = (float*) dev(tap_bytes, ok);
+                ln.taps = (uint16_t*) dev(tap_bytes, ok);
                 if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
             }
         } else {
-            ln.taps = (float*) dev(tap_bytes, ok);
+            ln.taps = (uint16_t*) dev(tap_bytes, ok);
             // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
             if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
         }
@@ -495,6 +500,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         q_p_ = q_p_bank_[0];
     }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
+    d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
+    if (ok && (cudaHostAlloc((void**) &h_solo_, sizeof(SoloIo), cudaHostAllocMapped) != cudaSuccess ||
+               cudaHostGetDevicePointer((void**) &m_solo_, h_solo_, 0) != cudaSuccess))
+        ok = false;
+    if (ok) *h_solo_ = SoloIo{};
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||

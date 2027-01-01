@@ -2,14 +2,14 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
-#include "pool_floor_room.hpp"
-#include "../load/split_budget.hpp"
 #include "regrow_refill.hpp"
 
 #include <optional>
 #include <thread>
+#include <unordered_set>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -29,21 +29,22 @@ void Engine::repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t 
 }
 
 int64_t Engine::tracked_kv_vram(int side) const {
+    std::unordered_set<unsigned long long> seen;
     if (side > 0) {   // a layer split's stage: what its own card maps after the start (no solo sets or drafter rings there)
         const size_t k = (size_t) side;
         const auto& st = *stages[k - 1];
-        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(st.ss);
+        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(st.ss, seen);
         if (k < bslot_ss.size())
             for (const auto& slot : bslot_ss[k])
-                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
         bytes += st.ver.batch_graph_charge() + st.ver_b.batch_graph_charge();
         if (stage_repro_prompt_bytes_) bytes += stage_repro_prompt_bytes_[k - 1].load();
         return (int64_t) bytes + pool_floor_free(side);   // (a held floor's free pages are device memory too)
     }
-    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(ss);
+    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(ss, seen);
     if (!bslot_ss.empty())
         for (const auto& slot : bslot_ss[0])
-            if (slot.get() != &ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+            if (slot.get() != &ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
@@ -251,6 +252,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
         return false;
     };
     for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (lay.has_per_expert(l)) continue;   // v8 per-expert slots have distinct byte sizes; skip tail trades
         const float* u = drive.d.usage.data() + (size_t) (l * g.n_expert);
         int32_t* r = host_res.data() + (size_t) (l * g.n_expert);
         for (int64_t ex = 0; ex < g.n_expert; ++ex) in_ram[(size_t) ex] = src.has_resident(l, ex) ? 1 : 0;
@@ -267,7 +269,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
                 kind = cudaMemcpyHostToDevice;
                 ++from_ram;
             }
-            if (cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_bytes(l), kind, adapt_stream) !=
+            if (cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_size(l, t.hot), kind, adapt_stream) !=
                 cudaSuccess)
                 return give_up(std::string("moving an expert out of the cache's tail: ") +
                                cudaGetErrorString(cudaGetLastError()));
@@ -293,11 +295,27 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
     return true;
 }
 
+bool Engine::pipe_land(std::string& e) {
+    if (!pipe_batch_on || o.diag_batch_check) return true;
+    if (pipe_gate_.entered_here()) {   // a staged window's own stage 1 cannot land: it gives up a batch graph instead
+        basalt::log::warn("basalt serve", "pipe batch: a staged window asked for room");
+        e = "elastic KV: a staged window asked for room";
+        return false;
+    }
+    pipe_ok_ = false;   // a KV move: round_begin must look again (stage 1 never writes it)
+    if (pipe_gate_.land(std::chrono::milliseconds(kPipeLandMs))) return true;
+    e = "elastic KV: a staged window did not finish";
+    return false;
+}
+
 bool Engine::kv_drain(std::string& e) {
     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
-    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
+    // the last window's batch commit lands before the cells move (its later stages launch at the settle)
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
+        return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
+    if (!vis_loan_return(e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -316,6 +334,44 @@ bool Engine::kv_drain(std::string& e) {
     return true;
 }
 
+void Engine::release_pipe_reserve() {
+    if (!pipe_reserve_held_) return;
+    o.vram_reserve_mib = std::max(0, o.vram_reserve_mib - kPipeReserveMib);
+    pipe_reserve_held_ = false;
+}
+
+// the pipelined batch's second chain gives its device memory and any remaining startup reserve to the KV.
+// The pipeline stays off until a restart.
+bool Engine::pipe_give_back(std::string& e) {
+    if (!pipe_batch_on || o.diag_batch_check || pipe_gate_.entered_here()) return false;
+    if (chains_[1].unkept) { give_back_due_ = true; return false; }   // round_begin gives back, with nothing in flight
+    if (!kv_drain(e)) return false;
+    // the free MiB of a card, read on that card (0 when the query fails)
+    auto free_mib = [](int dev) {
+        const basalt::core::OnDevice on(dev);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0.0;
+        }
+        return (double) free_b / 1048576.0;
+    };
+    const int dev1 = stages[0]->dev;
+    const double before0 = free_mib(home_dev()), before1 = free_mib(dev1);
+    ver_b.give_back();
+    stages[0]->ver_b.give_back();
+    cudaDeviceSynchronize();
+    const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
+    pipe_batch_on = stage_alt_ = pipe_ok_ = false;
+    chains_[1] = Chain{};
+    const int released_reserve = pipe_reserve_held_ ? kPipeReserveMib : 0;
+    release_pipe_reserve();
+    regrow_due_ = true;
+    basalt::log::info("basalt batch", "pipe batch: off: chain B gave its VRAM to the KV (%.0f MiB cuda0, %.0f MiB cuda1, %d MiB of reserve), until a restart",
+                      after0 - before0, after1 - before1, released_reserve);
+    return true;
+}
+
 // maps the cache's tail again as far as the free VRAM above the reserve allows, and refills the slots it gets
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
 // layer's most-routed expert that no GPU holds and RAM does
@@ -326,7 +382,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     if (!xc.segmented()) return true;
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
     const bool owed = regrow_refill_due(*sd.evicted, xc.slots());
-    if (xc.mapped_bytes() >= xc.full_bytes() && !owed) return true;
+    if (xc.mapped_bytes() >= xc.full_mapped_bytes() && !owed) return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     // Wait briefly if session_kv_map just ran on a paged driver so free-VRAM telemetry includes those new KV mappings.
@@ -335,9 +391,10 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
+    const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;
+    if (!pipe_land(e)) return false;
     const int64_t before = xc.slots();
     std::string gerr;
     if (room > 0 && !xc.grow(xc.mapped_bytes() + room, gerr) && repro_budget(sd.idx)) {
@@ -392,20 +449,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         }
         return pick;
     };
-    auto queue = [&](int64_t pick, int32_t slot, std::string& ferr) {
-        const int64_t layer = pick / g.n_expert, ex = pick % g.n_expert;
-        const uint8_t* b = srcp->blob(layer, ex);
-        if (b == nullptr) { ferr = "an expert has no host copy"; return false; }
-        return xc.fill_slot_queued(slot, b, ferr, (int64_t) lay.blob_size(layer, ex));
-    };
-    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr); };
-    std::vector<RegrowFill> refilled;
+    auto queue = [&](const RegrowFills& fills, std::string& ferr) { return xc.refill_queued(*srcp, fills, ferr); };
+    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr, /*drain_on_failure=*/true); };
+    RegrowFills refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
     // grown by then, `owed` above) refills the same slots
     if (!regrow_refill(*sd.evicted, host_res, live, choose, queue, sync, refilled, e)) return false;
     if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
     // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
-    for (const RegrowFill& f : refilled) xc.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);
+    for (const auto& [pick, slot] : refilled) xc.restore(pick / g.n_expert, pick % g.n_expert, slot);
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();
@@ -414,16 +466,31 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     return true;
 }
 
-// The experts the KV just took CUDA0's slots from take the peer's slots of less-routed experts (by the routing counts,
-// then the profile's rank), so the next most-routed experts stay on a GPU while the KV holds CUDA0's tail.  Between
-// windows: the copies come from the RAM copy and land before it returns.
+// The experts the KV just took CUDA0's slots from stay on a GPU: the peer already holds the ones it has copies of, and
+// the rest take the peer's slots of less-routed experts (by the routing counts, then the profile's rank; a peer expert
+// CUDA0 also holds counts as the least routed, so a copy goes first).  Between windows: the copies come from the RAM
+// copy and land before it returns.
 bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     if (off.empty() || !peer.valid() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
+    // host_res is CUDA0's residency here, with no pending overlay: kv_fit_side drained CUDA0's adaptive swaps
+    // (kv_drain -> apply_pending) before it took the cache's tail, and a swap's victim leaves host_res when the
+    // swap is issued, its arrival joins it when the copy lands. adapt_peers overlays the pending arrivals on
+    // host_res because it runs while swaps are in flight; nothing is in flight here.
+    if (!pending.empty()) {
+        e = "elastic KV: the peer would take CUDA0's experts with CUDA0's adaptive swaps still in flight";
+        return false;
+    }
     const auto t0 = Clock::now();
     auto used = [&](int32_t i) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i]; };
     auto rank = [&](int32_t i) { return prof_rank.empty() ? 0 : prof_rank[(size_t) i]; };
     auto better = [&](int32_t a, int32_t b) {
         const float ua = used(a), ub = used(b);
+        return ua != ub ? ua > ub : rank(a) < rank(b);
+    };
+    // the same with an expert CUDA0 holds as unrouted: its peer copy is the first to give way
+    auto worth = [&](int32_t i) { return (size_t) i < host_res.size() && host_res[(size_t) i] >= 0 ? -1.0f : used(i); };
+    auto outranks = [&](int32_t a, int32_t b) {
+        const float ua = worth(a), ub = worth(b);
         return ua != ub ? ua > ub : rank(a) < rank(b);
     };
     peer.apply_pending(true);
@@ -432,8 +499,11 @@ bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     const int64_t pools = xq_across ? 1 : g.n_layers;
     auto pool_of = [&](size_t i) { return xq_across ? (size_t) 0 : i / (size_t) g.n_expert; };
     std::vector<std::vector<int32_t>> in((size_t) pools), on((size_t) pools);
-    for (const int32_t i : off)
-        if (pres[(size_t) i] < 0) in[pool_of((size_t) i)].push_back(i);
+    int64_t held = 0;   // the evicted experts the peer already holds
+    for (const int32_t i : off) {
+        if (pres[(size_t) i] >= 0) ++held;
+        else in[pool_of((size_t) i)].push_back(i);
+    }
     for (size_t i = 0; i < pres.size(); ++i)
         if (pres[i] >= 0 && !in[pool_of(i)].empty()) on[pool_of(i)].push_back((int32_t) i);
     std::vector<std::array<int32_t, 3>> due;   // (peer slot, its expert, the expert it takes)
@@ -443,11 +513,16 @@ bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
         const size_t n = std::min(a.size(), b.size());
         if (n == 0) continue;
         std::sort(a.begin(), a.end(), [&](int32_t x, int32_t y) { return better(x, y) || (!better(y, x) && x < y); });
+        // a peer copy of an expert CUDA0 still holds serves no route: it gives its slot first, whatever its routing
         std::partial_sort(b.begin(), b.begin() + (ptrdiff_t) n, b.end(),
-                          [&](int32_t x, int32_t y) { return better(y, x) || (!better(x, y) && x > y); });
-        for (size_t k = 0; k < n && better(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
+                          [&](int32_t x, int32_t y) { return outranks(y, x) || (!outranks(x, y) && x > y); });
+        for (size_t k = 0; k < n && outranks(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
     }
-    if (due.empty()) return true;
+    if (due.empty()) {
+        basalt::log::info("basalt serve", "elastic KV: the peer holds %lld of the %zu experts the KV moved off CUDA0",
+                          (long long) held, off.size());
+        return true;
+    }
     if (peer_defer) {   // the prompt read that follows lends the peer's coldest slots and refills them: no copy here
         peer_due.insert(peer_due.end(), due.begin(), due.end());
         peer_due_off += (int64_t) off.size();
@@ -457,8 +532,9 @@ bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     for (const auto& d : due) want.emplace_back(d[0], d[2]);
     int64_t moved = 0;
     if (!peer.place(want, moved, e)) { e = "elastic KV: " + e; return false; }
-    basalt::log::info("basalt serve", "elastic KV: the peer took %lld of the %zu experts the KV moved off CUDA0 (%.1f ms)",
-                      (long long) moved, off.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    basalt::log::info("basalt serve", "elastic KV: the peer held %lld and took %lld of the %zu experts the KV moved off CUDA0 (%.1f ms)",
+                      (long long) held, (long long) moved, off.size(),
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
 }
 
@@ -511,6 +587,13 @@ bool Engine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e
 }
 
 bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
+    // a chunk read beside the windows reads every expert where it lies: the cells come out of free memory, else the cache
+    // shrinks only once the chunk's layers are done
+    if (shrink && mail_.on()) {
+        if (kv_fit_side(sd, s, cells, e, false, min_cells)) return true;
+        if (!e.empty()) return false;
+        mail_.drain(beside_busy_);
+    }
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
     if (kv_floor <= 0) return true;
@@ -573,7 +656,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
 
     bool drained = false;
     bool driver_oom = false;
-    int64_t displaced = 0, with_home = 0, routed_no_home = 0;   // what the moves cost: see the line below
     // A read admitted beside slots that hold cells keeps the layer split: it needs a long prompt's cells at once (a window's
     // grow needs a few more than its slot holds), and the cache goes down only as far as the smallest chunk the split reads
     // across needs, not to the floor of a 256-token chunk, which reads on CUDA0 alone in chunks of that size while the other
@@ -638,6 +720,13 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 }
             }
             if (best < 0) {
+                std::string ge;
+                if (pipe_give_back(ge)) {   // last resort: chain B's memory is the KV's now
+                    driver_oom = false;
+                    reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
+                    room = read_kv_vram_room(sd.idx, reserve_b);
+                    continue;
+                }
                 kv_short = true;
                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
@@ -669,9 +758,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (cand >= 0 && keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
-        // The experts these cells displace keep no RAM copy: a tail's worth is several GiB copied on the request's
-        // path, and that burst is what pushes free RAM under the guard when slots grow together.  They are read from
-        // the file like any expert no tier holds.
         if (!xc.shrink(keep, e)) return false;
         if (xc.mapped_bytes() >= cache_before) return fail_room();
         const int64_t live = xc.slots();
@@ -681,13 +767,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 sd.evicted->emplace_back((int32_t) i, host_res[i]);
                 host_res[i] = basalt::core::kNotResident;
                 off.push_back((int32_t) i);
-                ++displaced;
-                const int64_t l = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
-                if (src.complement_ready() && src.has_resident(l, ex)) {
-                    ++with_home;
-                } else if (!drive.d.usage.empty() && drive.d.usage[i] > 0.0f) {
-                    ++routed_no_home;
-                }
             }
         {   // res_upload() and relend() work on CUDA0
             const basalt::core::OnDevice on0(home_dev());
@@ -708,10 +787,9 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     const int64_t mapped_delta = (int64_t) (basalt::core::session_kv_mapped_bytes(s) - kv_before);
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
-                         "slots, %lld experts displaced (%lld with a RAM copy, %lld routed of the rest), in %.1f ms",
-                 (long long) basalt::core::session_kv_cells(s), (double) mapped_delta / 1048576.0, (long long) before,
-                 (long long) xc.slots(), (long long) displaced, (long long) with_home,
-                 (long long) routed_no_home, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                         "slots, in %.1f ms", (long long) basalt::core::session_kv_cells(s),
+                 (double) mapped_delta / 1048576.0, (long long) before, (long long) xc.slots(),
+                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     kv_ceiling_note();
     return true;
 }
@@ -720,6 +798,15 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
 bool Engine::side_all_resident(const KvSide& sd) {
     basalt::core::Verifier& v = sd.idx == 0 ? ver : stages[(size_t) (sd.idx - 1)]->ver;
     return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
+}
+
+// every expert of every side's layers has a slot: the pipeline's gate waits for the sides to hold their experts again
+bool Engine::pipe_experts_home() {
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        if (!experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert)) return false;
+    }
+    return true;
 }
 
 int Engine::peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self) {
@@ -781,11 +868,31 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
             std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
         return false;
     }
+    if (mail_.on()) mail_.drain(beside_busy_);   // a chunk beside the windows reads the experts the shrink takes (as kv_fit_side)
     if (!kv_drain(e)) return false;
+    std::string ge;
+    if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
+        reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
+        if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
+            (void) cudaGetLastError();
+            e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+            return false;
+        }
+        budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
+        room = planned ? budget_room : std::max<int64_t>(0, budget_room);
+        if (add <= room) return true;
+    }
     const auto t0 = Clock::now();
     const int64_t before = xc.slots();
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-    const int64_t keep = cut >= 0 ? cut : std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+    int64_t keep = cut;
+    if (keep < 0) {
+        // shrink() keeps every segment with start < keep: snap down to a mapped segment start so a cut
+        // inside a multi-granule segment (--vram-elastic or head segment) still releases at least `add - room`.
+        const int64_t raw_keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+        const int64_t snapped = raw_keep > 0 ? xc.seg_start_below(raw_keep + 1) : 0;
+        keep = snapped >= 0 ? snapped : 0;
+    }
     if (xc.slots_after_shrink(keep) < cache_floor_slots_side(sd)) {
         e = std::string(what) + " would take the expert cache" + card + " below the slots the next prompt chunk needs";
         kv_short = true;
@@ -807,6 +914,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         res_upload();
         relend();
     }
+    if (sd.idx == 0 && !peer_take(off, e)) { regrow_due_ = true; return false; }
     basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -814,11 +922,13 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+            regrow_due_ = true;
             return false;
         }
         if (add > kv_vram_room(sd.idx, (int64_t) free_b, reserve)) {
             e = std::string(what) + ": the cache cut did not leave enough VRAM above the reserve";
             kv_short = true;
+            regrow_due_ = true;
             return false;
         }
     }
@@ -846,10 +956,11 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
     // holds, the solo session at least its base
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
-    if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
-        basalt::core::session_kv_bytes_for(s, cells)) return true;
-    // a release that unmaps nothing (and no regrow) changes nothing: no wait on the pipeline
-    if (!regrow && basalt::core::session_kv_unmap_bytes(s, cells) == 0) return true;
+    // A failed grow can leave pages mapped in one arena while another still reports zero cells.
+    const uint64_t release_b = basalt::core::session_kv_unmap_bytes(s, cells);
+    if (release_b == 0 && (!regrow || basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
+                                          basalt::core::session_kv_bytes_for(s, cells)))
+        return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     const auto t0 = Clock::now();
@@ -857,8 +968,6 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     const int64_t before = xc.slots(), had = basalt::core::session_kv_cells(s);
     if (!basalt::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
     if (regrow && !cache_regrow_side(sd, e)) return false;
-    // the slots are the experts' again: the homes above the loan go (see release_loan_homes), the loan keeps its own
-    release_loan_homes("elastic KV");
     ++kv_moves;
     // a pool slot's turn often gives back nothing a page holds: said only when something moved
     if (had != basalt::core::session_kv_cells(s) || before != xc.slots())

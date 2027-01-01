@@ -20,13 +20,13 @@
 #endif
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "models/qwen4exp/prefill/state.hpp"
+#include "basalt/platform/clock.hpp"
+#include "models/qwen4exp/prefill/run.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -37,11 +37,32 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::prefill {
 struct PrefillCancelStreamSyncTest {
     static cudaStream_t history_stream(const Prefill& pf) { return pf.impl_->history_copy; }
+
+    // Rank 1 has already received the second and final chunk in buffer 1. Rank 0 will never send it again.
+    static bool final_ple_once(Prefill& pf, int64_t past) {
+        const int64_t rows = pf.impl_->T;
+        std::vector<int64_t> tokens((size_t) (2 * rows));
+        std::string err;
+        Prefill::Run run(pf, tokens.data(), 2 * rows, past - rows, err);
+        run.ple_buf = 1;
+        std::fill_n(run.m.ple_emb_host[1], (size_t) rows * run.g.n_embd, 0.0f);
+        std::promise<bool> ready;
+        run.ple_next = ready.get_future();
+        ready.set_value(true);
+        Prefill::Run::Chunk last(run, rows);
+        const bool once = last.inputs() && !last.ple_pending && !run.ple_next.valid();
+#if BASALT_CUDA_CC >= 120
+        run.m.tp_ple->abort();   // release any duplicate gather before ~Run() joins it
+#endif
+        const auto copy = cudaStreamSynchronize(run.m.copy);
+        return cudaStreamSynchronize(run.m.cs) == cudaSuccess && copy == cudaSuccess && once;
+    }
 };
 }  // namespace basalt::prefill
 
@@ -284,7 +305,7 @@ bool test_streamed_kv_history_drain_on_fail(const basalt::core::WeightTable& wt,
     const uint64_t borrow_bytes = Prefill::bytes_needed(g, ss, kChunk);
     uint8_t* borrow = nullptr;
     bool ok = borrow_bytes > 0 && cudaMalloc((void**) &borrow, (size_t) borrow_bytes) == cudaSuccess;
-    // Disk-backed kv_mode == 1 sessions never use history_copy; verify init does not create it.
+    // Disk-backed kv_mode == 1 sessions also create history_copy for async stage flushing during layer-grouped prefill.
     if (ok) {
         basalt::core::QsaState qs_disk = qs;
         qs_disk.kv_disk = reinterpret_cast<k::KvDiskBacking*>(alignof(std::max_align_t));
@@ -293,7 +314,7 @@ bool test_streamed_kv_history_drain_on_fail(const basalt::core::WeightTable& wt,
         Prefill pf_disk;
         std::string derr;
         ok = pf_disk.init(wt, g, ss_disk, nullptr, nullptr, nullptr, kChunk, cs, derr, borrow, borrow_bytes) &&
-             basalt::prefill::PrefillCancelStreamSyncTest::history_stream(pf_disk) == nullptr;
+             basalt::prefill::PrefillCancelStreamSyncTest::history_stream(pf_disk) != nullptr;
         pf_disk.reset();
         ss_disk.qsa_states = nullptr;
     }
@@ -421,9 +442,8 @@ bool write_tiny_ple_gguf(const std::string& path) {
 #if BASALT_CUDA_CC >= 120
 // Regression: on TP=2 rank 1, if layer 0 stage_history() fails while the async PLE gather thread is waiting
 // on TpPleShare for rank 0, FailDrain must abort tp_ple before Run::~Run() joins ple_next so neither rank deadlocks.
-bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& wt,
-                                              const basalt::core::ModelGeometry& g_full, const int64_t* tokens,
-                                              int64_t kChunk, cudaStream_t cs) {
+std::pair<bool, bool> test_tp_ple(const basalt::core::WeightTable& wt, const basalt::core::ModelGeometry& g_full,
+                                  const int64_t* tokens, int64_t kChunk, cudaStream_t cs) {
     namespace k = basalt::kernels;
     const std::string gguf_path =
         (std::filesystem::temp_directory_path() / "prefill_cancel_stream_sync_tp_ple.gguf").string();
@@ -437,7 +457,7 @@ bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& w
     pio.mode = k::PleIo::Mmap;
     if (!write_tiny_ple_gguf(gguf_path) || !ple_table.open(gguf_path, err, pio)) {
         std::printf("  tp_ple_abort setup: %s\n", err.c_str());
-        return false;
+        return {};
     }
 
     basalt::core::ModelGeometry g_tp = g_full;
@@ -483,7 +503,7 @@ bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& w
     uint8_t* borrow = nullptr;
     if (borrow_bytes == 0 || cudaMalloc((void**) &borrow, (size_t) borrow_bytes) != cudaSuccess) {
         ss.qsa_states = nullptr;
-        return false;
+        return {};
     }
 
     uint32_t abort_word = 0, timeout_word = 0;
@@ -491,11 +511,11 @@ bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& w
     sync1.rank = 1;
     sync1.h_abort = &abort_word;
     sync1.h_timeout = &timeout_word;
-    basalt::prefill::TpPleShare ple_share;
+    basalt::prefill::TpPleShare ready_share, ple_share;
 
     Prefill pf1;
     pf1.set_tp(&sync1);
-    pf1.set_tp_ple_share(&ple_share);
+    pf1.set_tp_ple_share(&ready_share);
     pf1.set_link_gbps(28.0);
     bool ok = pf1.init(wt, g_tp, ss, nullptr, nullptr, nullptr, kChunk, cs, err, borrow, borrow_bytes);
     std::vector<float> emb_storage((size_t) kChunk * (size_t) g_tp.n_embd, 0.0f);
@@ -503,6 +523,8 @@ bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& w
     for (int64_t t = 0; t < kChunk; ++t)
         emb_ptrs[(size_t) (kPast + t)] = emb_storage.data() + (size_t) t * (size_t) g_tp.n_embd;
     pf1.embd_rows = emb_ptrs.data();
+    const bool once = ok && basalt::prefill::PrefillCancelStreamSyncTest::final_ple_once(pf1, kPast);
+    pf1.set_tp_ple_share(&ple_share);
     pf1.on_layer = [](int64_t, int64_t, int64_t, int64_t) {
         // Give rank 1's async ple_gather thread time to enter TpPleShare::cv.wait before stage_history fails.
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -538,7 +560,7 @@ bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& w
     pf1.reset();
     ss.qsa_states = nullptr;
     cudaFree(borrow);
-    return ok;
+    return {once, ok};
 }
 #endif
 
@@ -752,7 +774,7 @@ int main() {
               test_batched_kv_append_bulk_d2h(cs, refill_stream, 2) &&
                   test_batched_kv_append_bulk_d2h(cs, refill_stream, 1));
 
-        // (f) Streamed KV (kv_mode == 1) skips history_copy for disk-backed sessions and drains history_copy on failure.
+        // (f) Streamed KV (kv_mode == 1) creates history_copy for both RAM and disk-backed sessions and drains it on failure.
         check("kv_mode == 1 drains history_copy on failure independently of compute stream before borrowed-buffer refill",
               test_streamed_kv_history_drain_on_fail(wt, g, tokens.data(), kChunk, cs, refill_stream));
 

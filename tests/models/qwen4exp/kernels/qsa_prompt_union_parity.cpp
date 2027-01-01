@@ -72,8 +72,11 @@ float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return _
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 
+int64_t page_cells = k::qsa_real_shapes().page_size;
+
 k::QsaShapes shapes() {
     k::QsaShapes s = k::qsa_real_shapes();
+    s.page_size = page_cells;
     s.n_head = NH;   // Qwen4-35B-A3B: eight query heads a KV head
     return s;
 }
@@ -194,7 +197,7 @@ std::vector<int64_t> tile_unions(const Call& c, std::vector<int32_t>& stamp, int
 Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
     const k::QsaShapes s = shapes();
     Call c;
-    c.cap = k::qsa_selection_width(ctx, s);
+    c.cap = k::qsa_selection_capacity(s);
     std::vector<int64_t> shared;
     std::vector<int32_t> sel;
     for (int64_t i = 0; i < nq; ++i) {
@@ -205,7 +208,11 @@ Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
             c.add(p, sel.data(), c.cap);
             continue;
         }
-        const int64_t recent = 256, older = w - recent, pool = nkv - recent, nblk = pool / 4, ob = (older + 3) / 4;
+        // The width is whole selected blocks plus the visible tail of the unfinished block. Keep the whole-block
+        // part at 2,048 cells (the selection budget) and the recent window inside completed cells, then append the
+        // visible tail cells: the block count stays constant so the drift below is the only change across queries.
+        const int64_t tail = nkv % 4, complete = w - tail, recent = 256, older = complete - recent;
+        const int64_t pool = nkv - tail, old_pool = pool - recent, nblk = old_pool / 4, ob = older / 4;
         std::uniform_int_distribution<int64_t> blk(0, nblk - 1);
         if ((int64_t) shared.size() != ob) {
             std::vector<char> d((size_t) nblk, 0);
@@ -215,7 +222,7 @@ Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
             std::uniform_int_distribution<int64_t> at(0, ob - 1);
             for (int r = 0; r < 6; ++r) shared[at(rng)] = blk(rng);
         }
-        std::vector<char> take((size_t) pool, 0);
+        std::vector<char> take((size_t) old_pool, 0);
         int64_t have = 0;
         auto add_block = [&](int64_t b) {
             for (int r = 0; r < 4; ++r) if (have < older && !take[b * 4 + r]) { take[b * 4 + r] = 1; ++have; }
@@ -224,8 +231,8 @@ Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
         for (int64_t tries = 0; have < older && tries < (1 << 20); ++tries) add_block(blk(rng));
         for (int64_t x = 0; have < older; ++x) if (!take[x]) { take[x] = 1; ++have; }   // a near-full pool: in order
         int64_t j = 0;
-        for (int64_t x = 0; x < pool && j < older; ++x) if (take[x]) sel[j++] = (int32_t) x;
-        for (int64_t x = pool; x < nkv; ++x) sel[j++] = (int32_t) x;
+        for (int64_t x = 0; x < old_pool && j < older; ++x) if (take[x]) sel[j++] = (int32_t) x;
+        for (int64_t x = old_pool; x < nkv; ++x) sel[j++] = (int32_t) x;
         c.add(p, sel.data(), c.cap);
     }
     return c;
@@ -568,6 +575,15 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (argc == 2 && std::string(argv[1]) == "--smoke") {
+        if (!check("partial tile", 384, 17, false, Expect::Any, 8)) return 1;
+        if (k::qsa_prompt_union_nvfp4_ready() &&
+            !check("nvfp4 partial tile", 384, 17, false, Expect::Any, 8, true)) return 1;
+        page_cells = 1;
+        if (k::qsa_prompt_union_nvfp4_ready() &&
+            !check("nvfp4 single-cell pages", 385, 17, false, Expect::Any, 8, true)) return 1;
+        return check("single-cell pages", 385, 17, false, Expect::Any, 8) ? 0 : 1;
+    }
     std::string dump;
     std::vector<int64_t> layers;
     bool do_bench = false, bands = false;
@@ -615,6 +631,13 @@ int main(int argc, char** argv) {
         } else {
             std::printf("SKIP nvfp4 cases: the union kernel has no NVFP4 form on this device\n");
         }
+        for (int cells : {1, 8}) {
+            page_cells = cells;
+            if (!check(cells == 1 ? "single-cell pages" : "eight-cell pages", 2111, 128, true, Expect::Any, 8)) ++fails;
+            if (k::qsa_prompt_union_nvfp4_ready() &&
+                !check(cells == 1 ? "nvfp4 single-cell pages" : "nvfp4 eight-cell pages", 2111, 128, true, Expect::Any, 8, true)) ++fails;
+        }
+        page_cells = k::qsa_real_shapes().page_size;
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);
     std::printf("FAILURES: %d\n", fails);

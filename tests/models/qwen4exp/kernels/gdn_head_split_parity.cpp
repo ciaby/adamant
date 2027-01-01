@@ -31,7 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -310,6 +310,7 @@ long long check_mapped(const Card& whole, const GdnHeadSlice& g, int T, const st
     const auto wy = down((const uint8_t*) whole.yq, (size_t) T * (ZV / 32) * Q81);
     float* pq = upload(pack_rows(wq, C, qr, T));
     float* pz = upload(pack_rows(wz, ZV, vs, T));
+    CK(cudaStreamSynchronize(nullptr));   // the pageable uploads' staging DMA must land before stream s reads them
     float *h, *ga, *be, *qo, *o;
     void *y1, *y2;
     const size_t zv = (size_t) g.zv(), yb = (size_t) T * (zv / 32) * Q81;
@@ -438,6 +439,7 @@ std::vector<float> run_peer_item(const Card& k, int T, cudaStream_t s, bool& ok,
     r.C = k.c; r.n_embd = N; r.h_k = k.hk; r.h_v = k.hv; r.eps = EPS;
     DmMixLayer* d_m = upload(std::vector<DmMixLayer>{m});
     uint8_t* d_mix = upload(std::vector<uint8_t>{1});
+    CK(cudaStreamSynchronize(nullptr));   // the pageable uploads' staging DMA must land before stream s reads them
     CK(cudaMemsetAsync(arr, 0, 64, s));
     h_w[0] = 1u;                                         // the expert ring: no entries for the peer
     h_w[48] = 1u | (uint32_t) T << 16 | 1u << 30;        // the mixer doorbell with work

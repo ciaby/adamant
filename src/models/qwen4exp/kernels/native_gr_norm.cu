@@ -23,13 +23,12 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -93,7 +92,7 @@ __global__ void weighted_rms_norm(const float* __restrict__ input,
 
 void check_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float) != 0)
-        throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
+        basalt::throw_invalid("native GR RMSNorm requires non-null four-byte aligned pointers");
 }
 
 } // namespace
@@ -101,7 +100,7 @@ void check_pointer(const void* p) {
 void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                  int n_cols, int n_rows, float epsilon, void* stream) {
     if (n_cols <= 0 || n_rows <= 0 || !std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native GR RMSNorm requires positive dimensions and finite nonnegative epsilon");
+        basalt::throw_invalid("native GR RMSNorm requires positive dimensions and finite nonnegative epsilon");
     check_pointer(input);
     check_pointer(gamma);
     check_pointer(output);
@@ -119,7 +118,7 @@ void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* 
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess)
-        throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
+        basalt::throw_runtime("native GR RMSNorm launch: %s", cudaGetErrorString(error));
 }
 
 } // namespace basalt::kernels

@@ -638,6 +638,22 @@ void window_checks(LayerCase& c, int T) {
                                 "%.1f MB: %.0f vs %.0f GB/s)\n",
                                 T, ur, ug, ul, P.counts[0], mb, mb * 1e3 / ur, mb * 1e3 / ug);
                 }
+                // Many lanes repeat the same resident expert. Only the first column of each token survives.
+                int resident = 0;
+                while (resident < NE && !pt[resident]) ++resident;
+                if (resident < NE) {
+                    std::vector<int32_t> repeated(n, resident);
+                    ck(cudaMemcpy(d_ids, repeated.data(), n * 4, cudaMemcpyHostToDevice), "repeated ids");
+                    for (int rep = 0; rep < 3; ++rep)
+                        K::dec_moe_glue(L, ga, dv[0].scr, d_p4, n, s0);
+                    ck(cudaStreamSynchronize(s0), "repeated glue");
+                    K::DmPlan plan;
+                    ck(cudaMemcpy(&plan, d_plan, sizeof plan, cudaMemcpyDeviceToHost), "repeated plan");
+                    size_t errors = plan.counts[0] != 1 || plan.counts[1] != T || plan.ptr[0] != pt[resident];
+                    for (int t = 0; t < T; ++t) errors += plan.tok[t] != t || plan.dst[t] != t * KK;
+                    report("glue repeated expert", l, errors, (size_t) n);
+                    ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "restore ids");
+                }
                 cudaFree(d_pt); cudaFree(d_p4); cudaFree(d_pub);
             } else {
                 std::printf("  glue: skipped (DEC_GU2=2 not set or formats)\n");
@@ -834,13 +850,6 @@ void window_checks(LayerCase& c, int T) {
                     K::native_expert_grouped(L, d_plan->ptr, d_plan->start, d_plan->counts, d_plan->dst, d_plan->tok,
                                              n, n, d_xq2, dv[0].scr, d_parts, s0);
                 }) - r0;
-                const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
-                // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan)
-                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
-                const double ut = !tma_fits ? std::nan("") :
-                    time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
-                const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;
-                const double u4 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 3, n); }) - r0;
                 auto phase = [&](int ph) {
                     K::native_expert_set_mode(-1, ph);
                     const double u = time_us(s0, 200, [&] {
@@ -857,9 +866,8 @@ void window_checks(LayerCase& c, int T) {
                             P.counts[0] * (double) (L.bytes - L.down_off) / udn / 1e3);
                 const double gb = P.counts[0] * (double) L.bytes / 1e3;
                 std::printf("  bench: VRAM share T=%d, %d groups (%d entries, %.1f MB), past the L2: route %.1f us | "
-                            "grouped %.1f us %.0f GB/s | fused %.1f us %.0f GB/s | TMA %.1f us %.0f GB/s | PF1 %.1f us %.0f GB/s | "
-                            "PF2 %.1f us %.0f GB/s\n",
-                            T, P.counts[0], P.counts[1], gb / 1e3, r0, ug, gb / ug, uf, gb / uf, ut, gb / ut, u2, gb / u2, u4, gb / u4);
+                            "grouped %.1f us %.0f GB/s\n",
+                            T, P.counts[0], P.counts[1], gb / 1e3, r0, ug, gb / ug);
                 cudaFree(big);
             }
 }

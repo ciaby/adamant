@@ -21,13 +21,15 @@
 // whatever operations produced it and proves nothing.  With finite scales and finite normal activations (the
 // precondition the header puts on the input) every output is finite, and a non-finite one fails the test.
 //
-// THE NEGATIVE CONTROL.  The same comparison with `multi_exact` off must find differences, or the test has no power
-// and its pass means nothing.  Where it has power depends on T: in `native_mmvq.cu` the generic layout uses
+// THE NEGATIVE CONTROL.  Two controls give the comparison power.  With `multi_exact` off the generic layout must differ
+// from the exact one at T > 4 for the types it governs: in `native_mmvq.cu` the generic layout uses
 // `NW = NCOLS <= 4 ? 4 : 2` warps, and with `WARPS = 4` and `BPI = F::BPI * NW / WARPS` it coincides with the
 // exact layout at T <= 4.  So the control is ASSERTED on T > 4 for every case, and at T <= 4 its silence is
 // reported as that coincidence rather than skipped.  The control needs a row long enough for the two layouts to
 // group blocks differently: IQ4_XS takes 16 blocks per iteration with 4 warps and 8 with 2, so at n_in = 2048 (8
 // blocks of 256) each thread holds at most one block in both layouts and they coincide; its case uses n_in = 4096.
+// Independently, one activation code of the last column changed by one must move that column and no other in every
+// exact call, or the comparison has no power.
 //
 // THE TENSOR-CORE PATH (MMVQ_MMA).  Where the device runs it, IQ4_XS calls with T > 1 in exact mode take
 // native_iq4_xs_mma_kernel.  The last section turns it on with native_mmvq_set_mma and compares, on the same Q8_1
@@ -38,7 +40,7 @@
 // MMVQ_MMA=1 in the environment the sweeps above take it for their IQ4_XS case as well.
 //
 //     build/mmvq_multi_parity [--bench] [--pair-bench --power-limit-w W]
-//     --bench: the existing dp4a and tensor-core kernels timed at the model's shapes
+//     --bench: the existing dp4a and tensor-core kernels timed at the model's shapes, and Q4_K/Q5_K/Q8_0 by columns
 //     --pair-bench: paired and separate gate/up MMVQ calls at N=2560, M=640, T=8; W labels the enforced limit
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -77,7 +79,12 @@ const Case CASES[] = {
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
     {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
-    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
+    {"Q4_K short", 12, 1280, 8187, 256, 144, {0, 2}},      // the same for Q4_K and Q5_K
+    {"Q5_K short", 13, 1280, 8187, 256, 176, {0, 2}},
+    {"Q4_K 9 blocks", 12, 2304, 5117, 256, 144, {0, 2}},
+    {"Q5_K 9 blocks", 13, 2304, 5117, 256, 176, {0, 2}},
+    {"Q5_K 24 blocks", 13, 6144, 5117, 256, 176, {0, 2}},
+    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
 
@@ -88,7 +95,7 @@ uint16_t sane_half(std::mt19937& rng) {
 }
 
 // T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
-const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
+const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 7, 8};
 constexpr int COINCIDE_MAX_T = 4;
 
 bool ck(cudaError_t e, const char* what) {
@@ -97,11 +104,19 @@ bool ck(cudaError_t e, const char* what) {
     return false;
 }
 
-// Returns the number of outputs that differ bit for bit; counts the non-finite outputs and the differences on
-// outputs that are finite in both paths.
-long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, long long& diff_finite, bool& ran) {
-    ran = false;
-    if (!basalt::kernels::native_mmvq_supported(c.type)) return -1;
+// What one case found: the outputs that differ bit for bit, the non-finite ones, and whether the control (the last
+// column's activation changed by one code) moved that column alone.
+struct Found {
+    long long diff = 0, diff_finite = 0, nonfinite = 0;
+    bool control = false;
+};
+
+// The K-quant multi-column calls take the kquant column kernels, which are exact by construction; these types still
+// take the generic layout when multi_exact is off.
+bool multi_exact_controls_type(int type) { return type == 2 || type == 8 || type == 23; }
+
+bool compare(const Case& c, int T, cudaStream_t s, Found& found, bool check_control) {
+    if (!basalt::kernels::native_mmvq_supported(c.type)) return false;
 
     const std::size_t wbytes = basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
     const std::size_t qcol = basalt::kernels::native_q8_1_bytes(c.n_in, 1);   // Q8_1 bytes of ONE column
@@ -109,7 +124,7 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
     if (qall != qcol * (std::size_t) T) {
         std::printf("%-12s T=%d: the Q8_1 bytes of T columns (%zu) are not T times those of one (%zu): the test "
                     "assumes contiguous columns and they are not\n", c.name, T, qall, qcol);
-        return -1;
+        return false;
     }
 
     std::mt19937 rng(1234u + (unsigned) c.type * 97u + (unsigned) T);
@@ -119,7 +134,7 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
     if (n_blocks * (std::size_t) c.block_bytes != wbytes) {
         std::printf("%-12s T=%d: %zu blocks of %d bytes are not the %zu weight bytes native_mmvq expects\n", c.name,
                     T, n_blocks, c.block_bytes, wbytes);
-        return -1;
+        return false;
     }
     for (std::size_t k = 0; k < n_blocks; ++k)
         for (int at : c.scale_at)
@@ -140,14 +155,14 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
     if (!ck(cudaMalloc(&dw, wbytes), "malloc w") || !ck(cudaMalloc(&xq, qall), "malloc xq") ||
         !ck(cudaMalloc(&dx, x.size() * 4), "malloc x") || !ck(cudaMalloc(&dmulti, ybytes), "malloc multi") ||
         !ck(cudaMalloc(&dsingle, ybytes), "malloc single"))
-        return -1;
+        return false;
     if (!ck(cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice), "copy w") ||
         !ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x"))
-        return -1;
+        return false;
 
     // ONE quantization, shared by both paths: the quantization is not under test
     basalt::kernels::quantize_q8_1_rows(dx, T, c.n_in, xq, s);
-    if (!ck(cudaStreamSynchronize(s), "quantize")) return -1;
+    if (!ck(cudaStreamSynchronize(s), "quantize")) return false;
 
     try {
         basalt::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
@@ -156,38 +171,57 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
                                          dsingle + (std::size_t) j * c.n_out, c.n_in, c.n_out, 1, s);
     } catch (const std::exception& e) {
         std::printf("%-12s T=%d: %s\n", c.name, T, e.what());
-        return -1;
+        return false;
     }
-    if (!ck(cudaStreamSynchronize(s), "mmvq")) return -1;
+    if (!ck(cudaStreamSynchronize(s), "mmvq")) return false;
 
     std::vector<uint32_t> a((std::size_t) T * c.n_out), b(a.size());
     if (!ck(cudaMemcpy(a.data(), dmulti, ybytes, cudaMemcpyDeviceToHost), "read multi") ||
         !ck(cudaMemcpy(b.data(), dsingle, ybytes, cudaMemcpyDeviceToHost), "read single"))
-        return -1;
+        return false;
 
-    long long diff = 0;
-    nonfinite = 0;
-    diff_finite = 0;
     for (std::size_t i = 0; i < a.size(); ++i) {
         float fa, fb;
         std::memcpy(&fa, &a[i], 4);
         std::memcpy(&fb, &b[i], 4);
         const bool both_finite = std::isfinite(fa) && std::isfinite(fb);
-        if (!both_finite) ++nonfinite;
-        if (a[i] != b[i]) {
-            ++diff;
-            if (both_finite) ++diff_finite;
+        found.nonfinite += !both_finite;
+        found.diff += a[i] != b[i];
+        if (both_finite && a[i] != b[i]) ++found.diff_finite;
+    }
+
+    found.control = true;
+    if (check_control) {
+        // the control: code 0 of the last column's first block, one off
+        uint8_t* const code = (uint8_t*) xq + (std::size_t) (T - 1) * qcol + 4;
+        uint8_t v = 0;
+        if (!ck(cudaMemcpy(&v, code, 1, cudaMemcpyDeviceToHost), "read a code")) return false;
+        v ^= 1;
+        if (!ck(cudaMemcpy(code, &v, 1, cudaMemcpyHostToDevice), "write a code")) return false;
+        basalt::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
+        std::vector<uint32_t> moved(a.size());
+        if (!ck(cudaStreamSynchronize(s), "control") ||
+            !ck(cudaMemcpy(moved.data(), dmulti, ybytes, cudaMemcpyDeviceToHost), "read control"))
+            return false;
+
+        const std::size_t last = (std::size_t) (T - 1) * c.n_out;
+        long long in_last = 0, elsewhere = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const bool changed = moved[i] != a[i];
+            if (i >= last) in_last += changed;
+            else elsewhere += changed;
         }
+        found.control = in_last > 0 && elsewhere == 0;
     }
     cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(dmulti); cudaFree(dsingle);
-    ran = true;
-    return diff;
+    return true;
 }
 
 struct Totals {
     long long checked = 0, diff = 0, diff_finite = 0, nonfinite = 0;   // all widths
     long long diff_finite_wide = 0;                                     // T > COINCIDE_MAX_T only
-    int powerless_cases = 0;   // cases where the control found no difference at any T > COINCIDE_MAX_T
+    int powerless = 0;        // exact calls whose activation-code control did not move its column alone
+    int powerless_cases = 0;  // cases where the control found no difference at any T > COINCIDE_MAX_T
 };
 
 int sweep(bool exact, cudaStream_t s, Totals& t) {
@@ -197,30 +231,33 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
         return 1;
     }
     std::printf("\n=== multi_exact %s ===\n", exact ? "ON (the default)" : "off (negative control)");
-    std::printf("%-12s %3s %10s %10s %14s %10s\n", "type", "T", "outputs", "bits diff", "finite diff", "nonfinite");
+    std::printf("%-14s %3s %10s %10s %14s %10s  %s\n", "type", "T", "outputs", "bits diff", "finite diff", "nonfinite",
+                "verdict");
     int bad = 0;
     for (const Case& c : CASES) {
+        if (!exact && !multi_exact_controls_type(c.type)) continue;
         long long case_wide = 0;
         for (int T : WIDTHS) {
-            long long nf = 0, dfin = 0;
-            bool ran = false;
-            const long long diff = compare(c, T, s, nf, dfin, ran);
-            if (!ran) { ++bad; continue; }
+            Found f;
+            if (!compare(c, T, s, f, exact)) { ++bad; continue; }
             const long long n = (long long) T * c.n_out;
             t.checked += n;
-            t.diff += diff;
-            t.diff_finite += dfin;
-            t.nonfinite += nf;
-            if (T > COINCIDE_MAX_T) { t.diff_finite_wide += dfin; case_wide += dfin; }
+            t.diff += f.diff;
+            t.diff_finite += f.diff_finite;
+            t.nonfinite += f.nonfinite;
+            if (T > COINCIDE_MAX_T) { t.diff_finite_wide += f.diff_finite; case_wide += f.diff_finite; }
+            if (exact) t.powerless += !f.control;
             const char* verdict;
-            if (exact) verdict = diff == 0 ? "ok" : "FAIL";
-            else if (dfin > 0) verdict = "control sees it";
+            if (exact) verdict = f.diff != 0 ? "FAIL" : f.control ? "ok" : "control did not move its column alone";
+            else if (f.diff_finite > 0) verdict = "control sees it";
             else verdict = T <= COINCIDE_MAX_T ? "layouts coincide here (NW = 4)" : "no power at this T";
-            std::printf("%-12s %3d %10lld %10lld %14lld %10lld  %s\n", c.name, T, n, diff, dfin, nf, verdict);
-            if (exact && diff != 0) ++bad;
+            std::printf("%-14s %3d %10lld %10lld %14lld %10lld  %s\n", c.name, T, n, f.diff, f.diff_finite,
+                        f.nonfinite, verdict);
+            if (exact && f.diff != 0) ++bad;
         }
         if (!exact && case_wide == 0) ++t.powerless_cases;
     }
+    if (!exact) basalt::kernels::native_mmvq_set_multi_exact(true);
     return bad;
 }
 
@@ -637,6 +674,45 @@ void bench(cudaStream_t s) {
     k::native_mmvq_set_mma(env);
 }
 
+
+// The Q4_K and Q5_K kernels' time per call by columns, at the shapes a decode window reads whole matrices of (weights
+// cycled past L2, as a window reads each matrix once).
+void bench_k45(cudaStream_t s) {
+    namespace k = basalt::kernels;
+    struct { const char* name; int type, n_in, n_out; } shapes[] = {
+        {"Q4_K", 12, 1280, 32768}, {"Q5_K", 13, 2304, 5120}, {"Q5_K", 13, 6144, 25600}};
+    std::printf("\n=== --bench: Q4_K and Q5_K, us per call by columns (weights cycled past L2) ===\n");
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    for (const auto& g : shapes) {
+        const std::size_t stride = (k::native_mmvq_weight_bytes(g.type, g.n_in, g.n_out) + 255) / 256 * 256;
+        const int copies = std::max<int>(2, (int) ((256u << 20) / stride)), N = copies * 4;
+        uint8_t *dw = nullptr, *dq = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        if (!ck(cudaMalloc(&dw, stride * copies), "malloc") || !ck(cudaMalloc(&dq, k::native_q8_1_bytes(g.n_in, 8)), "malloc") ||
+            !ck(cudaMalloc(&dx, (std::size_t) g.n_in * 8 * 4), "malloc") || !ck(cudaMalloc(&dy, (std::size_t) g.n_out * 8 * 4), "malloc"))
+            return;
+        cudaMemset(dw, 0x11, stride * copies);
+        cudaMemset(dx, 0, (std::size_t) g.n_in * 8 * 4);
+        k::quantize_q8_1_rows(dx, 8, g.n_in, dq, s);
+        std::printf("%s %5d -> %5d:", g.name, g.n_in, g.n_out);
+        for (int T = 1; T <= 8; ++T) {
+            for (int r = 0; r < copies; ++r) k::native_mmvq(g.type, dw + stride * r, dq, dy, g.n_in, g.n_out, T, s);
+            cudaEventRecord(e0, s);
+            for (int r = 0; r < N; ++r) k::native_mmvq(g.type, dw + stride * (r % copies), dq, dy, g.n_in, g.n_out, T, s);
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("  T%d %.1f", T, 1000.0 * ms / N);
+        }
+        std::printf("\n");
+        cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(dy);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+}
 
 // ---- the one-column Q8_0 kernel at the draft chain's projection and head shapes, and short rows (the small-K
 // layout): bitwise equal to column 0 of a two-column call and to the cache-streaming variant
@@ -1075,7 +1151,7 @@ int main(int argc, char** argv) {
     const int bad_pair = pair_section(s);
     const int bad_mma = mma_section(s);
     const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s) + q80_mma_edges_section(s);
-    if (do_bench) { bench(s); bench_q80(s); }
+    if (do_bench) { bench(s); bench_k45(s); bench_q80(s); }
     if (do_pair_bench) bench_pair(s, power_limit_w);
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
@@ -1110,6 +1186,11 @@ int main(int argc, char** argv) {
                     bad, bad_off);
         return 1;
     }
+    if (on.powerless != 0) {
+        std::printf("\nmmvq_multi_parity: FAILED (no power). In %d call(s) a changed activation code of the last column did not "
+                    "move that column alone, so their pass above proves nothing.\n", on.powerless);
+        return 1;
+    }
     // THE NEGATIVE CONTROL, asserted where it can see something: past T = 4 the generic layout is a different one,
     // so if it still finds no difference the comparison cannot tell the layouts apart and the pass proves nothing.
     if (off.powerless_cases != 0) {
@@ -1120,8 +1201,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("\nmmvq_multi_parity: ok. With multi_exact on every column is bitwise equal to a single-column "
-                "call; with it off the control finds differences at T > %d in every case, so the comparison has "
-                "power.\n",
+                "call and one changed code moves its own column alone; with it off the control finds differences "
+                "at T > %d in every layout it governs, so the comparison has power.\n",
                 COINCIDE_MAX_T);
     return 0;
 }

@@ -7,6 +7,7 @@
 #include "pool_floor_room.hpp"
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -56,19 +57,21 @@ bool Engine::hold_pool_floor(std::string& e) {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         const basalt::core::OnDevice on(sd.dev);
-        // the side's conversations are its slots' sessions (slot 0's is the solo session on one card: its state is its own
-        // and its draft K/V rides with it, so it maps differently from the others); what the side's other sessions keep
-        // backed beside them (a layer split's solo sessions) is held with the floor's first conversation
-        const basalt::core::SessionState* first = &stage_state((size_t) k, 0);
-        const basalt::core::SessionState* rest = &stage_state((size_t) k, n - 1);
+        std::unordered_set<unsigned long long> seen;
         uint64_t held = 0;
-        for (int b = 0; b < n; ++b) held += basalt::core::session_kv_mapped_bytes(stage_state((size_t) k, b));
+        for (int b = 0; b < n; ++b) held += basalt::core::session_kv_unique_mapped_bytes(stage_state((size_t) k, b), seen);
         const uint64_t out = kv_pools[(size_t) k]->reservoir.owned_bytes(), beside = out > held ? out - held : 0;
+        // A session owns all its arenas, including any draft stores. Their layout stays fixed when
+        // the runtime narrows a draft window after load. Count the pages they will actually map.
+        const auto bytes = [this, k, cells](int b, int64_t p) {
+            const auto& u = stage_state((size_t) k, b);
+            return basalt::core::session_kv_bytes_for(u, cells(u, p));
+        };
         basalt::core::KvFloorPlan plan;
         plan.slots = n;
         plan.context = o.max_context;
-        plan.conv = [rest, cells](int64_t p) { return basalt::core::session_kv_bytes_for(*rest, cells(*rest, p)); };
-        plan.first = [first, cells, beside](int64_t p) { return beside + basalt::core::session_kv_bytes_for(*first, cells(*first, p)); };
+        plan.conv = [bytes, n](int64_t p) { return bytes(n - 1, p); };
+        plan.first = [bytes, beside](int64_t p) { return beside + bytes(0, p); };
         const CacheTail tail = tail_of(*sd.cache);
         const int dev = k == 0 ? home_dev() : sd.dev;
         const int64_t room = free_room(sd);

@@ -11,6 +11,7 @@
 // [rows][n_embd] and the conditioner's delta [n_embd], float32.  The Python test diffs them against the reference.
 
 #include "basalt/core/loader.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 #include <cuda_runtime.h>
@@ -117,7 +118,7 @@ int main(int argc, char** argv) {
     int64_t ctx_cells = std::max<int64_t>(c.t_ctx + 64, cfg0.window + 64);   // the rings hold the window whatever the case's context
     for (size_t i = 0; i + 1 < pos.size(); ++i)   // diagnostic: mirror a run's ring size (the full layer's window is its capacity)
         if (std::strcmp(pos[i], "--ctx-cells") == 0) ctx_cells = std::atoll(pos[i + 1]);
-    if (!d.load(mf.range("dmtp"), meta, g, 1, ctx_cells, dmtp_weights_of(weights), err)) return fail("load: " + err);
+    if (!d.load(mf.range("dmtp"), mf.range("mtp/draft_vocab"), meta, g, 1, ctx_cells, dmtp_weights_of(weights), err)) return fail("load: " + err);
     const DmtpConfig& cfg = d.config();
     const int64_t N = g.n_embd, rows = cfg.scored_last - cfg.scored_first + 1;
     if ((int64_t) c.taps.size() != (int64_t) c.t_ctx * (int64_t) cfg.targets.size() * N)
@@ -125,11 +126,13 @@ int main(int argc, char** argv) {
 
     void *emb = nullptr, *h_mtp = nullptr, *taps = nullptr;
     if (cudaMalloc(&emb, c.emb.size() * 4) != cudaSuccess || cudaMalloc(&h_mtp, c.h_mtp.size() * 4) != cudaSuccess ||
-        cudaMalloc(&taps, c.taps.size() * 4) != cudaSuccess)
+        cudaMalloc(&taps, c.taps.size() * 2) != cudaSuccess)
         return fail("out of device memory for the case");
+    std::vector<uint16_t> taps_bf(c.taps.size());   // the case holds fp32, the drafter's staging bf16
+    std::transform(c.taps.begin(), c.taps.end(), taps_bf.begin(), basalt::kernels::bf16_from_f32);
     if (cudaMemcpy(emb, c.emb.data(), c.emb.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(h_mtp, c.h_mtp.data(), c.h_mtp.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(taps, c.taps.data(), c.taps.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        cudaMemcpy(taps, taps_bf.data(), taps_bf.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess)
         return fail("the case does not upload");
     // The context: its rows through the tap staging (kTapRows rows at a time, the same staging reused), committed from
     // position ctx_pos[0] on (a contiguous run); every layer's ring keeps them all.
@@ -138,7 +141,7 @@ int main(int argc, char** argv) {
     for (int64_t at = 0; at < c.t_ctx;) {
         cudaStream_t s = nullptr;
         const int64_t n = std::min<int64_t>(c.t_ctx - at, DmtpDrafter::kTapRows), ld = d.tap_ld();
-        if (cudaMemcpy(d.taps(0), (const char*) taps + (size_t) (at * ld) * 4, (size_t) (n * ld) * 4, cudaMemcpyDeviceToDevice) !=
+        if (cudaMemcpy(d.taps(0), (const char*) taps + (size_t) (at * ld) * 2, (size_t) (n * ld) * 2, cudaMemcpyDeviceToDevice) !=
             cudaSuccess)
             return fail("the taps do not upload");
         if (!d.commit(0, 0, 0, (int) n, c.ctx_pos[(size_t) at], s, err)) return fail("commit: " + err);

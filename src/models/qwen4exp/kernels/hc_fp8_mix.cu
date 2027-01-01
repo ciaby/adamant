@@ -170,8 +170,10 @@ __device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const floa
 // ---- outputs (mix/fp8/kernel/output.cuh) ----------------------------------------------------------------------------
 
 struct UpOutput {
-    const Bf* z;     // the normalized rows, BF16 [m][4H]
-    float* x;        // the mixed rows, FP32 [m][H]
+    const Bf* z;             // the normalized rows, BF16 [m][4H]
+    float* x;                // the mixed rows, FP32 [m][H]
+    std::uint16_t* tap_bf16; // optional BF16 tap output, [m][tap_ld]
+    std::int64_t tap_ld;
     int columns;
 };
 
@@ -210,9 +212,17 @@ struct PackedGateOutput {
                         acc[pair].y += __fmul_rn(gates[pair].y, x.y);
                     }
                 }
+                const float v[8]{acc[0].x * .25F, acc[0].y * .25F, acc[1].x * .25F, acc[1].y * .25F,
+                                 acc[2].x * .25F, acc[2].y * .25F, acc[3].x * .25F, acc[3].y * .25F};
                 float* out = o.x + token * G::kWidth + first / G::kStreams + d;
-                store_vec(out, make_float4(acc[0].x * .25F, acc[0].y * .25F, acc[1].x * .25F, acc[1].y * .25F));
-                store_vec(out + 4, make_float4(acc[2].x * .25F, acc[2].y * .25F, acc[3].x * .25F, acc[3].y * .25F));
+                store_vec(out, make_float4(v[0], v[1], v[2], v[3]));
+                store_vec(out + 4, make_float4(v[4], v[5], v[6], v[7]));
+                if (o.tap_bf16 != nullptr) {
+                    std::uint16_t* tap = o.tap_bf16 + token * o.tap_ld + first / G::kStreams + d;
+#pragma unroll
+                    for (int pair = 0; pair < 4; ++pair)
+                        *reinterpret_cast<Pair*>(tap + 2 * pair) = __floats2bfloat162_rn(v[2 * pair], v[2 * pair + 1]);
+                }
             }
         }
     }
@@ -275,8 +285,12 @@ struct A8UpEpilogue {
                     sum.x += x.x;
                     sum.y += x.y;
                 }
+                const float v0 = sum.x * .25F, v1 = sum.y * .25F;
                 *reinterpret_cast<float2*>(o.x + std::int64_t(token0 + t) * G::kWidth + first / 4 + d) =
-                    make_float2(sum.x * .25F, sum.y * .25F);
+                    make_float2(v0, v1);
+                if (o.tap_bf16 != nullptr)
+                    *reinterpret_cast<Pair*>(o.tap_bf16 + std::int64_t(token0 + t) * o.tap_ld + first / 4 + d) =
+                        __floats2bfloat162_rn(v0, v1);
             }
         }
     }
@@ -638,6 +652,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
         input_scales += (std::size_t) c0 * Groups;
         output.z += (std::int64_t) c0 * Sg::kTotal;
         output.x += (std::int64_t) c0 * Sg::kWidth;
+        if (output.tap_bf16 != nullptr) output.tap_bf16 += (std::int64_t) c0 * output.tap_ld;
         output.columns = min(Tokens, output.columns - c0);
     }
     const auto stage_weight = [&](int slot, int group) {
@@ -945,12 +960,25 @@ std::unordered_map<int, char*> g_scratch;   // by device
 int g_slot = 0;
 
 // the current device's scratch, allocated with its first copy (the reads may run inside a graph capture)
-char* scratch_base(bool allocate) {
+char* try_scratch_base(bool allocate, int* dev_out = nullptr) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (dev_out != nullptr) *dev_out = dev;
     std::lock_guard<std::mutex> lock(g_mu);
     char*& base = g_scratch[dev];
-    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) base = nullptr;
+    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        base = nullptr;
+    }
+    return base;
+}
+
+char* scratch_base() {
+    int dev = 0;
+    char* base = try_scratch_base(false, &dev);
     if (base == nullptr) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
@@ -959,7 +987,7 @@ char* scratch_base(bool allocate) {
 }
 
 Scratch scratch_at(int slot) {
-    char* p = scratch_base(false) + (std::size_t) slot * kSlotBytes;
+    char* p = scratch_base() + (std::size_t) slot * kSlotBytes;
     Scratch s;
     s.codes = reinterpret_cast<std::uint8_t*>(p);
     s.controls = reinterpret_cast<float*>(p + kCodesBytes);
@@ -997,6 +1025,8 @@ struct Read {
     const Bf* inject;    // [4][4H] or null
     float* inject_out;   // [m][4] raw dots
     float* mixed;        // [m][H]
+    std::uint16_t* tap_bf16;
+    std::int64_t tap_ld;
 };
 
 // whether the stream route stages R' for the up kernel to copy to R_out
@@ -1039,7 +1069,7 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel>();
     const dim3 grid(G::kTotal / S::kBlockRows);
-    const UpOutput output{s.normalized, r.mixed, m};
+    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m};
     const float* staged = stage ? s.staged : nullptr;
     if (plain)
         kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
@@ -1048,7 +1078,8 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     else
         FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
                                             (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
-                                            reinterpret_cast<const Bf*>(r.up.scales), output, values, staged, r.in.R_out));
+                                            reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
+                                            r.in.R_out));
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1081,9 +1112,9 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
     FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
-                                   finish_small_down<Sg, Inject, T>, (const float*) s.partials,
-                                   reinterpret_cast<const Bf*>(r.down.scales), (const float*) s.controls, s.codes,
-                                   s.controls + controls, r.inject_out, m));
+                                        finish_small_down<Sg, Inject, T>, (const float*) s.partials,
+                                        reinterpret_cast<const Bf*>(r.down.scales), (const float*) s.controls, s.codes,
+                                        s.controls + controls, r.inject_out, m));
 }
 
 void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool dependent_down) {
@@ -1107,7 +1138,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     const int controls = with_segments(m, [&]<class Sg, int>() { return down_control_elements<Sg>(m, inject); });
     const std::uint8_t* ucodes = s.codes;
     const float* uscales = s.controls + controls;
-    const UpOutput output{s.normalized, r.mixed, m};
+    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m};
     // the up product in tiles of 16 columns (blockIdx.y), for every window width the same kernel and bits a column
     using Sg = Segment<16, 16>;
     using S = GroupedUpSchedule<Sg, 16>;
@@ -1130,7 +1161,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     }
     if (a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
         (a.c_parts != nullptr && (a.c_k < 1 || a.c_k > kMaxParts)) ||
-        (a.w_inject != nullptr && a.inject_out == nullptr)) {
+        (a.w_inject != nullptr && a.inject_out == nullptr) ||
+        (a.tap_bf16 != nullptr && (a.tap_ld < a.n_embd || (a.tap_ld & 1) != 0 || ((std::uintptr_t) a.tap_bf16 & 3) != 0))) {
         basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
         std::abort();
     }
@@ -1138,16 +1170,21 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     r.inject = reinterpret_cast<const Bf*>(a.w_inject);
     r.inject_out = a.w_inject != nullptr ? a.inject_out : nullptr;
     r.mixed = a.mixed;
+    r.tap_bf16 = a.tap_bf16;
+    r.tap_ld = a.tap_ld;
     mode = !a.apply ? Mode::None : a.c_parts != nullptr ? Mode::Parts : Mode::Block;
     return true;
 }
 
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    scratch_base(true);
+std::uint64_t hc_fp8_mix_scratch_bytes() { return kSlots * kSlotBytes; }
+
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (try_scratch_base(true) == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {

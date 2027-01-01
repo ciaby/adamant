@@ -29,6 +29,8 @@ namespace basalt::models::qwen4exp {
 struct Options;
 namespace serve {
 
+/// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
+inline constexpr int kPipeReserveMib = 280;
 /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
 /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
@@ -43,6 +45,8 @@ inline constexpr uint64_t kBatchGraphBytes = 21ull << 18;
 /// The device memory the prompt path's cuBLAS handle and the verify windows' kernel tables take on the main card before
 /// its cache is sized (Gemm::prepare_handle, Verifier::prepare_device); the dry run counts this figure.
 inline constexpr uint64_t kPromptHandleBytes = 62ull << 20;
+/// The same on each card of tensor mode: 44 to 48 MiB as measured on Qwen4-35B-A3B.
+inline constexpr uint64_t kTensorHandleBytes = 48ull << 20;
 /// The penalty history's entries: a window of the widest penalty span for every row of the widest verify window.
 inline constexpr size_t kHistSlots = (size_t) basalt::program::serve::Runtime::kPenaltyWindowCap * (size_t) basalt::kernels::kVerifyMaxT;
 
@@ -56,10 +60,11 @@ struct Context {
     std::vector<int>& split_devs;
     bool& split_same;
     bool& multi_gpu;
-    const bool& pipe_want;
+    const bool& pipe_batch_want;
     const bool& no_spec;
     std::string& err;
     double& main_link_gbps;
+    double peer_link_gbps;
     basalt::core::ModelGeometry& g;
     int64_t& K;
     std::vector<std::pair<int32_t, int32_t>>& profile;
@@ -69,12 +74,12 @@ struct Context {
     basalt::core::WeightTable& wt;
     int32_t*& d_mrope;
     std::vector<int32_t>& mrope_host;
-    std::string& cvec_summary;
     basalt::core::SessionState& ss;
     cudaStream_t& main_stream;
     void* const& main_cs;
     basalt::kernels::PleTable& ple_table;
     basalt::vision::CudaEncoder& vis_enc;
+    basalt::vision::CudaEncoder* aux_vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
 #if BASALT_CUDA_CC >= 120

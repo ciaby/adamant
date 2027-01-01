@@ -1,19 +1,19 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 #if BASALT_CUDA_CC >= 120
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #endif
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "engine.hpp"
+#include "../cli/kv_batch.hpp"
+#include "../load/late_bytes.hpp"
 #include "../load/split_budget.hpp"
+#include "../load/tensor_budget.hpp"
+#include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
-
-namespace {
-// The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
-constexpr int kFullRing = 1 << 20;
-}  // namespace
 
 int64_t Engine::part_slots(const PfPart& p, int64_t c) {
     return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
@@ -47,7 +47,9 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
             return err.find("do not fit") != std::string::npos ? 2 : 1;
         }
     }
+    bool tp_active = false;
 #if BASALT_CUDA_CC >= 120
+    tp_active = tp.active;
     if (tp.active) {
         const basalt::core::OnDevice on_tp(tp.dev);
         tp.sp.set_tp(&tp.pf_sync[1]);
@@ -58,10 +60,6 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
         }
         sp.set_tp(&tp.pf_sync[0]);
     }
-#endif
-    bool tp_active = false;
-#if BASALT_CUDA_CC >= 120
-    tp_active = tp.active;
 #endif
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && !tp_active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
@@ -87,6 +85,10 @@ bool Engine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t
 }
 
 int Engine::init_prompt() {
+    bool tp_active = false;
+#if BASALT_CUDA_CC >= 120
+    tp_active = tp.active;
+#endif
     if ((!no_spec && (o.spec < 2 || (o.mtp.empty() && o.dflash2.empty()))) || o.prefill_chunk <= 0 ||
         (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
         basalt::log::error("basalt serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "
@@ -95,10 +97,6 @@ int Engine::init_prompt() {
         return 2;
     }
 
-    bool tp_active = false;
-#if BASALT_CUDA_CC >= 120
-    tp_active = tp.active;
-#endif
     borrow = nullptr;
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
@@ -227,20 +225,15 @@ int Engine::init_prompt() {
 #if BASALT_CUDA_CC >= 120
     const int dec_max_elems = tp.active ? std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd : 0;
     auto tp_pf_f32_elems = [&](int64_t c) -> int {
-        const int64_t pf_rows = std::min<int64_t>(16384, c);
-        return (int) ((std::max<int64_t>(16384, 3 * pf_rows * g.n_expert_used + 4) + 3) & ~3ll);
+        return generate::tensor_pf_f32_elems(c, g.n_expert_used);
     };
 #endif
     auto tp_sync_vram_bytes = [&](int64_t c) -> int64_t {
 #if BASALT_CUDA_CC >= 120
         if (!tp.active || tp.sync_ready) return 0;
-        const int64_t pf_rows = std::min<int64_t>(16384, c);
-        const int64_t half_elems = (pf_rows * (int64_t) g.n_embd) / 2;
-        if (tp.link == basalt::kernels::TpLink::Host)
-            return half_elems * (int64_t) sizeof(float) + (1ll << 20);
-        const int64_t f32_elems = (int64_t) dec_max_elems + (int64_t) tp_pf_f32_elems(c);
-        return (int64_t) basalt::kernels::TpSync::kSlots * f32_elems * (int64_t) sizeof(float) +
-               half_elems * (int64_t) (sizeof(float) + sizeof(uint16_t)) + (2ll << 20);
+        return (int64_t) generate::tensor_sync_vram_bytes(
+            c, g.n_embd, g.n_expert_used, basalt::models::qwen4exp::window_rows(o),
+            tp.link == basalt::kernels::TpLink::Host, basalt::kernels::TpSync::kSlots);
 #else
         (void) c;
         return 0;
@@ -265,9 +258,57 @@ int Engine::init_prompt() {
         // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave headroom
         // on that device (a chunk that fits to the last MiB leaves the GEMM library nothing: its GEMMs would then
         // fail to launch).  `bytes_needed` is the same count `init` makes.
-        // (tensor mode's GEMMs run on half-width products, so their library scratch is smaller)
+        // In tensor mode init_prompt runs before verify windows, graphs, checkpoints and the VRAM reserve are held,
+        // so both ranks keep their reserve and post-prompt startup allocations out of the chunk budget.
         const int64_t kHeadroom = tp_active ? (384ll << 20) : (512ll << 20);
-        auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
+        int64_t tp_keep0 = kHeadroom, tp_keep1 = kHeadroom;
+#if BASALT_CUDA_CC >= 120
+        if (tp.active) {
+            const int rows = basalt::models::qwen4exp::window_rows(o);
+            const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+            const uint64_t gran = basalt::core::vmm::granularity();
+            int64_t post0 = o.post_prompt_bytes;
+            if (post0 <= 0 && o.serve) {
+                const basalt::core::NativeHead::Form hf = native_head.loaded() ? native_head.form() : basalt::core::NativeHead::Form{};
+                generate::LateAsk a0;
+                a0.g = &g;
+                a0.head = native_head.loaded() ? &hf : nullptr;
+                a0.n_vocab = n_vocab;
+                a0.k = ss.k;
+                a0.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
+                a0.serve = true;
+                a0.one_card = true;
+                a0.slot0_is_solo = slot0_is_solo;
+                a0.mtp = mtp_on;
+                a0.prompt_reads = true;
+                a0.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+                a0.checkpoint_layers = o.prompt_cache > 0 ? g.n_layers : 0;
+                const generate::LateBytes lb0 = generate::late_bytes(a0, rows, (uint64_t) o.window_graph_bytes, true);
+                const uint64_t f0 = generate::batch_first_bytes(
+                    slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch,
+                    o.batch >= 2 && slot0_is_solo && df_on ? dflash2.ring_set_bytes() : 0, gran);
+                post0 = (int64_t) (lb0.held() + lb0.first + f0);
+            }
+            tp_keep0 = generate::tensor_prompt_headroom(kHeadroom, (int64_t) o.vram_reserve_mib << 20, post0);
+            int64_t post1 = 0;
+            if (o.serve) {
+                generate::LateAsk a1;
+                a1.g = &g;
+                a1.k = tp.ss.k;
+                a1.max_cells = tp.ss.qsa_states[tp.ss.qsa_primary()].max_cells;
+                a1.serve = true;
+                a1.one_card = true;
+                a1.slot0_is_solo = slot0_is_solo;
+                a1.prompt_reads = true;
+                a1.window_slots = slot_windows ? (int) tp.bslot_ss.size() : 0;
+                const generate::LateBytes lb1 = generate::late_bytes(a1, rows, (uint64_t) o.window_graph_bytes, true);
+                const uint64_t f1 = generate::batch_first_bytes(slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch, 0, gran);
+                post1 = (int64_t) (lb1.held() + lb1.first + f1);
+            }
+            tp_keep1 = generate::tensor_prompt_headroom(kHeadroom, (int64_t) std::max(0, o.peer_reserve_for(0)) << 20, post1);
+        }
+#endif
+        auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out, int64_t& keep_out) -> bool {
             const int64_t sync_bytes = tp_sync_vram_bytes(c);
             for (size_t i = 0; i <= stages.size(); ++i) {
                 const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
@@ -283,8 +324,9 @@ int Engine::init_prompt() {
                 const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c) +
                                      (i == 0 ? sync_bytes : 0);
 #endif
-                if (need + kHeadroom > (int64_t) fb) {
-                    dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
+                const int64_t headroom = (tp_active && i == 0) ? tp_keep0 : kHeadroom;
+                if (need + headroom > (int64_t) fb) {
+                    dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb; keep_out = headroom;
                     return false;
                 }
             }
@@ -294,8 +336,8 @@ int Engine::init_prompt() {
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
                 const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, tp.ss, c, true) + sync_bytes;
-                if (need + kHeadroom > (int64_t) fb) {
-                    dev_out = tp.dev; need_out = need; free_out = (int64_t) fb;
+                if (need + tp_keep1 > (int64_t) fb) {
+                    dev_out = tp.dev; need_out = need; free_out = (int64_t) fb; keep_out = tp_keep1;
                     return false;
                 }
             }
@@ -303,18 +345,28 @@ int Engine::init_prompt() {
             return true;
         };
         int dev = 0;
-        int64_t need = 0, fb = 0;
-        if (!own_fits(o.prefill_chunk, dev, need, fb)) {
+        int64_t need = 0, fb = 0, kept = 0;
+        if (!own_fits(o.prefill_chunk, dev, need, fb, kept)) {
             int64_t c = 0;
             for (const int64_t s : kStepChunks) {
                 int d2 = 0;
-                int64_t n2 = 0, f2 = 0;
-                if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
+                int64_t n2 = 0, f2 = 0, k2 = 0;
+                if (s < o.prefill_chunk && own_fits(s, d2, n2, f2, k2)) { c = s; break; }
             }
+            // If no chunk leaves the headroom on both cards, take the smallest before the sync buffers are allocated:
+            // later retries shrink only the prompt buffers and can leave too little room for the rest of startup.
+            constexpr int64_t kSmallest = kStepChunks[std::size(kStepChunks) - 1];
+            if (c == 0 && tp_active && o.prefill_chunk > kSmallest) c = kSmallest;
             if (c > 0) {
-                basalt::log::warn("basalt serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
-                                     "%lld MiB free: %lld-token chunks", (long long) o.prefill_chunk,
-                             (long long) (need >> 20), dev, (long long) (fb >> 20), (long long) c);
+                if (tp_active)
+                    basalt::log::warn("basalt serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
+                                         "%lld MiB free (%lld MiB kept): %lld-token chunks", (long long) o.prefill_chunk,
+                                 (long long) (need >> 20), dev, (long long) (fb >> 20), (long long) (kept >> 20),
+                                 (long long) c);
+                else
+                    basalt::log::warn("basalt serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
+                                         "%lld MiB free: %lld-token chunks", (long long) o.prefill_chunk,
+                                 (long long) (need >> 20), dev, (long long) (fb >> 20), (long long) c);
                 o.prefill_chunk = c;
             }
         }
@@ -326,7 +378,7 @@ int Engine::init_prompt() {
         const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
         const int pf_f32_elems = tp_pf_f32_elems(o.prefill_chunk);
         if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
-            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
+            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err, false, true)) {
             basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
             return 1;
         }
@@ -381,11 +433,26 @@ int Engine::init_prompt() {
     }
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
     if (peer.valid()) {
-        if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
-            basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
+        basalt::prefill::PeerOptions po;
+        po.main_link_gbps = main_link_gbps;
+        po.peer_link_gbps = peer_link_gbps;
+        po.measured_links = !o.reproducible;
+        if (!sp.set_peer(&peer, err, po)) {
+            // EXL3/STQ packs have no MMQ prompt plan, so the peer takes no prompt share
+            bool exl3 = false;
+            for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
+                if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.gu_type))
+                    exl3 = true;
+            if (exl3)
+                basalt::log::warn("basalt serve", "EXL3/STQ experts: the prompt path stays on the primary GPU, which "
+                                     "computes the peer's experts from their blobs");
+            else
+                basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
         }
-        split_peer_rows = sp.peer_routed_rows_max();
+        // Keep prompt-split deferral decoupled from PeerShare's buffer cap so layer-split chunks >= kSplitMinChunk
+        // keep splitting across cards.
+        split_peer_rows = sp.peer_split_defer_max();
     }
 
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0

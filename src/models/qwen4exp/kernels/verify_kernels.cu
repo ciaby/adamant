@@ -2,6 +2,7 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
@@ -21,6 +22,7 @@
 
 namespace basalt::kernels {
 using gdn_dev::CommitPre;
+using gdn_dev::CommitSmem;
 using gdn_dev::commit_pre_load;
 using gdn_dev::commit_pre_run;
 using gdn_dev::commit_layers_body;
@@ -312,6 +314,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
     if (total == 0) return;
     __shared__ uint32_t s_c[2];
+    __shared__ CommitSmem<MAXT> smem;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
     if (lead) {
         s_c[0] = atomicAdd(claim, 1u);
@@ -320,9 +323,11 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
-    CommitPre<MAXT> cur, nxt;
+    CommitPre cur, nxt;
+    int buf = 0;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
-    if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
+    if (cur_state) commit_pre_load(a, per_layer, n, i, cur, smem, buf);
+    __syncthreads();
     int unpub = 0;
     // The next claim travels through s_c[slot], and the slot alternates.  With one slot the lead's write of the
     // NEXT claim (below, before this iteration's barrier) could land before a slower warp had read the CURRENT one
@@ -335,9 +340,9 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
         const bool next_state = in < total && in % per_layer < per_state && !in_place_item(a, in, per_layer);
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state) commit_pre_load(a, per_layer, n, in, nxt, smem, buf ^ 1);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            commit_pre_run(a, per_layer, n, i, cur, smem, buf);
         } else if (i % per_layer >= per_state && !in_place_item(a, i, per_layer)) {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -358,6 +363,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         i = in;
         in = (int) s_c[slot];
         slot ^= 1;
+        buf ^= 1;
         cur_state = next_state;
         if (next_state) cur = nxt;
     }
@@ -436,7 +442,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     const int must = per_layer * must_layers;
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
+    __shared__ CommitSmem<MAXT> smem;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
+    int buf = 0;
     const int n = min(__ldcg(a.n_keep), MAXT);   // as above: MAXT bounds the rows this grid's commit holds
     for (;;) {
         if (lead) {
@@ -451,9 +459,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<MAXT> p;
-            commit_pre_load(a, per_layer, n, i, p);
-            commit_pre_run(a, per_layer, n, i, p);
+            CommitPre p;
+            commit_pre_load(a, per_layer, n, i, p, smem, buf);
+            __syncthreads();
+            commit_pre_run(a, per_layer, n, i, p, smem, buf);
+            buf ^= 1;
         } else {
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                               a.qkv + (size_t) l * a.h_stride, a.C, n,
@@ -524,7 +534,7 @@ struct SegCommitItem {
     int r = 0, i = 0, n = 0;
     bool state = false;
     GdnCommitLayers a;
-    CommitPre<MAXT> p;   // a segment keeps at most kSegMaxT rows; an eight-row window keeps half the rows
+    CommitPre p;   // a segment keeps at most kSegMaxT rows; an eight-row window keeps half the rows
 };
 
 __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
@@ -552,35 +562,41 @@ __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per
 }
 
 template <int MAXT>
-__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem<MAXT>& it) {
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem<MAXT>& it,
+                                                CommitSmem<MAXT>& smem, int buf) {
     const SegRow row = s.rows[it.r];
     it.a = seg_commit_args(s, row);
     it.n = min(row.n_keep, MAXT);
     it.state = it.i % per_layer < per_state;
-    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p);
+    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p, smem, buf);
 }
 
 template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
     const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
+    __shared__ CommitSmem<MAXT> smem;
     SegCommitItem<MAXT> cur, nxt;
+    int buf = 0;
     cur.r = 0;
     cur.i = (int) blockIdx.x;
     seg_commit_settle(s, per_state, per_layer, per_row, cur.r, cur.i);
-    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur);
+    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur, smem, buf);
+    __syncthreads();
     while (cur.r < s.n_rows) {
         nxt.r = cur.r;
         nxt.i = cur.i + (int) gridDim.x;
         seg_commit_settle(s, per_state, per_layer, per_row, nxt.r, nxt.i);
-        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt);
+        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt, smem, buf ^ 1);
         if (cur.state) {
-            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p);
+            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p, smem, buf);
         } else {
             const int l = cur.i / per_layer, j = cur.i - l * per_layer;
             gdn_conv_commit_n(cur.a.state + (size_t) l * cur.a.state_stride + (size_t) S * cur.a.h_v * S,
                               cur.a.qkv + (size_t) l * cur.a.h_stride, cur.a.C, cur.n,
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
+        __syncthreads();
+        buf ^= 1;
         cur = nxt;
     }
 }
@@ -845,17 +861,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     if (n < 1 || n > 1024) { basalt::log::error("basalt", "ident_hits: n out of range"); std::exit(1); }
     ident_hits_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(ids, n, slot, dst, count);
     check("ident_hits");
-}
-
-void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-    if (n <= 0) return;
-    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
-    check("map_ids");
-}
-
-void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
-    check("row_top_prob");
 }
 
 namespace {
@@ -1224,15 +1229,18 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
                         plan_err, tally);
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip,
+                                    unsigned long long* abort) {
     if (*skip == value) return;
-    while (*flag < value) spin_pause();
+    host_wait([&] { return *flag >= value; }, abort, 2u);
     __threadfence_system();
 }
-__global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
-                                       const uint32_t* skip, uint32_t value) {
-    if (*skip == value) return;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+// One block: its threads agree on whether the wait before gave up, so a plan is copied whole or is all zeros.
+__global__ void copy_plan_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n, const uint32_t* skip,
+                                 uint32_t value, const volatile unsigned long long* abort) {
+    if (skip != nullptr && *skip == value) return;
+    const bool ended = __syncthreads_or(threadIdx.x == 0 && abort != nullptr && *abort != 0) != 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = ended ? 0 : src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
@@ -1250,14 +1258,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
-    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip, wait_abort_device_word());
     check("wait_flag_ge_or");
 }
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream) {
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
-    check("copy_i32_from_mapped_unless");
+    copy_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value,
+                                                           wait_abort_device_word());
+    check("copy_plan_from_mapped");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {
@@ -1323,6 +1332,41 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+
+namespace {
+// *done = seq, after every earlier write of this thread is visible to the host
+__device__ __forceinline__ void release_sys(uint32_t* done, uint32_t seq) {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(done), "r"(seq) : "memory");
+}
+__global__ void copy_bytes_from_mapped_kernel(unsigned char* dst, const unsigned char* src, size_t n) {
+    pdl_wait();
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+__global__ void draft_finish_signal_kernel(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n,
+                                           uint32_t* done, const uint32_t* seq_src) {
+    pdl_wait();
+    for (int i = 0; i < n; ++i) {
+        ids_dst[i] = ids_src[i];
+        conf_dst[i] = conf_src[i];
+    }
+    release_sys(done, *(const volatile uint32_t*) seq_src);
+}
+}  // namespace
+
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream) {
+    if (n == 0) return;
+    launch_pdl(copy_bytes_from_mapped_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, static_cast<unsigned char*>(dst),
+               static_cast<const unsigned char*>(src), n);
+    check("copy_bytes_from_mapped");
+}
+
+void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
+                         const uint32_t* seq_src, void* stream) {
+    launch_pdl(draft_finish_signal_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, ids_src, conf_src, ids_dst, conf_dst, n, done,
+               seq_src);
+    check("draft_finish_signal");
 }
 
 }  // namespace basalt::kernels

@@ -49,6 +49,13 @@ int model(Context& context) {
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
     }
+    basalt::adapter::Bank adapters;
+    bool tp_active = false;
+#if BASALT_CUDA_CC >= 120
+    tp_active = context.tp != nullptr && context.tp->active;
+#endif
+    if (const int code = read_adapters(o, *context.split_same, tp_active, *context.multi_gpu, g, adapters)) return code;
+    if (g.adapters != nullptr) context.adapters = &adapters;
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
     basalt::core::Loader loader;

@@ -3,7 +3,7 @@ add_library(museglimmer_gguf_kernels STATIC src/models/museglimmer_gguf/kernels/
   src/models/museglimmer_gguf/kernels/attn_mma.cu src/models/museglimmer_gguf/kernels/attn_prompt.cu
   src/models/museglimmer_gguf/kernels/glue.cu)
 target_include_directories(museglimmer_gguf_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_gguf_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(museglimmer_gguf_kernels PUBLIC core ${_gpu_runtime_target})
 
 add_library(model_museglimmer_gguf STATIC src/models/museglimmer_gguf/adapter.cpp
   src/models/museglimmer_gguf/pack.cpp src/models/museglimmer_gguf/model.cpp

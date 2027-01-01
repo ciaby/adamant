@@ -19,6 +19,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
@@ -68,23 +69,25 @@ public:
     static uint64_t plan_bytes(const DmtpConfig& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes, int64_t ctx_cells, DmtpWeights wf);
     /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets; the
-    /// full-attention layers' rings hold `ctx_cells` positions.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells,
-              DmtpWeights wf, std::string& err);
+    /// full-attention layers' rings hold `ctx_cells` positions; `vocab`: the draft vocabulary (int32 ids), empty for none.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
+              int64_t ctx_cells, DmtpWeights wf, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
-    /// The device bytes `bind` allocates after a `load` of this config, for a head of this form and `n_vocab` rows: the
-    /// int8 head's top-k scratch, the Q8_0 2-bit screen, or the logits and their log-prob scratch. From the pack and the
-    /// flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
-    static uint64_t bind_bytes(const DmtpConfig& c, int64_t n_embd, const NativeHead::Form& head, int64_t n_vocab);
+    /// The device bytes `bind` allocates after a `load` of this config and draft vocabulary, for a head of this form and
+    /// `n_vocab` rows: the int8 head's top-k scratch (and map), the Q8_0 2-bit screen, or the logits and their log-prob
+    /// scratch. From the pack and the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const DmtpConfig& c, const FileRange& vocab, int64_t n_embd, const NativeHead::Form& head, int64_t n_vocab);
+    /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
+    void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return loaded_; }
     const DmtpConfig& config() const { return c_; }
     int drafts() const { return c_.block - 2; }   // T1 comes from the MTP, not this drafter
 
-    /// The taps: [kTapRows][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving thread's
+    /// The taps: [kTapRows][targets][n_embd] bf16 on the device, one set a lane: lane 0 the windows' (the serving thread's
     /// drafts), lane 1 the prompt reads'.  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
-    float* taps(int lane) const { return lane_[lane].taps; }
+    uint16_t* taps(int lane) const { return lane_[lane].taps; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
     int tap_slot(int64_t l) const;
@@ -182,7 +185,7 @@ private:
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
-        float* taps = nullptr;
+        uint16_t* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;
         int32_t* pos3 = nullptr;
@@ -211,6 +214,8 @@ private:
     void* topk_scr_ = nullptr;   // head_i8 top-k scratch
     const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
     const float* i8_scales_ = nullptr;
+    FileRange vocab_;
+    Dflash2VocabMap vocab_map_;
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
@@ -228,7 +233,7 @@ private:
     // the case dump (--exp dmtp_case=PATH): the context rows' taps and positions shadowed on the host while it waits
     // for the trigger round, then that round's rows beside them, written once
     std::string case_path_;
-    float* case_hist_ = nullptr;      // pinned [kCaseRows][tap_ld()]
+    uint16_t* case_hist_ = nullptr;      // pinned [kCaseRows][tap_ld()]
     std::vector<int64_t> case_pos_;
     float *case_emb_ = nullptr, *case_h_ = nullptr;   // pinned, the trigger round's block rows and h_mtp
     int32_t* case_tok_ = nullptr;    // pinned, the trigger round's tokens (T1 comes from the device)

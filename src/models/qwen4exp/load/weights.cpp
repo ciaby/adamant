@@ -338,23 +338,16 @@ int weights(Context& context) {
         }
 #endif
     }
-    // before session_init: every graph captured from here on has the vector's kernels where it applies
-    std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
-        std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
-            basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
-            return 2;
+    if (context.adapters != nullptr) {   // a layer split's cards take their layers' experts once the cut is known (sessions)
+        bool ok = *context.multi_gpu ? context.adapters->upload(err) : context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);
+        for (const int d : o.peer_devices) {
+            const basalt::core::OnDevice on(d);
+            ok = ok && context.adapters->upload_experts(0, g.n_layers, err);
         }
-#if BASALT_CUDA_CC >= 120
-        if (tp_on) {
-            const basalt::core::OnDevice on1(context.tp->dev);
-            if (!basalt::kernels::cvec_replicate(ce)) {
-                basalt::log::error("basalt generate", "TP=2 rank 1 control vector: %s", ce.c_str());
-                return 1;
-            }
+        if (!ok) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
         }
-#endif
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
@@ -397,7 +390,6 @@ int weights(Context& context) {
     context.wt = &wt;
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
-    context.cvec_summary = &cvec_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;
